@@ -3,6 +3,7 @@
 // Pure static-vs-dynamic eligibility classifier and slot allocator for Tier 3 Ring-0 retained cells.
 // Shared between src/core/Ring0World.h and tests/audit_stability_tests.cpp (zero D3D9/Vulkan deps).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -170,6 +171,121 @@ namespace Ring0Classifier {
 		uint32_t highWater_ = 0u;
 		uint32_t liveCount_ = 0u;
 		std::vector<uint32_t> freeList_;
+	};
+
+	// Open-addressed pointer->ref lookup table for O(1) whole-ref bypass in FadeOnVisibleHook.
+	// Zero heap allocation after construction; tombstone-safe within kMaxProbe steps.
+	class FlatNodeMap {
+	public:
+		static constexpr uint32_t kCap = 8192u;
+		static constexpr uint32_t kMask = kCap - 1u;
+		static constexpr uint32_t kMaxProbe = 64u;
+
+		struct Entry {
+			const void* key = nullptr;
+			uint32_t    gen = 0u;
+			uint32_t    cellIdx = 0u;
+			uint32_t    refIdx = 0u;
+			uint32_t    refFid = 0u;
+			bool        active = false;
+		};
+
+		FlatNodeMap() : table_(kCap) {}
+
+		void Clear() noexcept {
+			std::fill(table_.begin(), table_.end(), Entry{});
+			count_ = 0u;
+		}
+
+		bool Insert(const void* key, uint32_t cellIdx, uint32_t refIdx, uint32_t refFid) noexcept {
+			if (!key) return false;
+			const uint32_t start = HashPtr(key) & kMask;
+			uint32_t firstDead = kCap;
+			for (uint32_t p = 0u; p < kMaxProbe; p++) {
+				const uint32_t idx = (start + p) & kMask;
+				Entry& e = table_[idx];
+				if (e.key == key) {
+					e.cellIdx = cellIdx;
+					e.refIdx = refIdx;
+					e.refFid = refFid;
+					e.gen++;
+					if (!e.active) {
+						e.active = true;
+						count_++;
+					}
+					return true;
+				}
+				if (e.key == nullptr) {
+					Entry& dst = (firstDead < kCap) ? table_[firstDead] : e;
+					dst.key = key;
+					dst.cellIdx = cellIdx;
+					dst.refIdx = refIdx;
+					dst.refFid = refFid;
+					dst.gen++;
+					dst.active = true;
+					count_++;
+					return true;
+				}
+				if (!e.active && firstDead == kCap) {
+					firstDead = idx;
+				}
+			}
+			if (firstDead < kCap) {
+				Entry& dst = table_[firstDead];
+				dst.key = key;
+				dst.cellIdx = cellIdx;
+				dst.refIdx = refIdx;
+				dst.refFid = refFid;
+				dst.gen++;
+				dst.active = true;
+				count_++;
+				return true;
+			}
+			return false;
+		}
+
+		const Entry* Find(const void* key) const noexcept {
+			if (!key || count_ == 0u) return nullptr;
+			const uint32_t start = HashPtr(key) & kMask;
+			for (uint32_t p = 0u; p < kMaxProbe; p++) {
+				const Entry& e = table_[(start + p) & kMask];
+				if (e.key == nullptr) return nullptr;
+				if (e.key == key) return e.active ? &e : nullptr;
+			}
+			return nullptr;
+		}
+
+		bool Deactivate(const void* key) noexcept {
+			if (!key || count_ == 0u) return false;
+			const uint32_t start = HashPtr(key) & kMask;
+			for (uint32_t p = 0u; p < kMaxProbe; p++) {
+				Entry& e = table_[(start + p) & kMask];
+				if (e.key == nullptr) return false;
+				if (e.key == key) {
+					if (!e.active) return false;
+					e.active = false;
+					if (count_ > 0u) count_--;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		uint32_t Count() const noexcept { return count_; }
+
+	private:
+		static uint32_t HashPtr(const void* p) noexcept {
+			uint32_t x = (uint32_t)(uintptr_t)p;
+			x ^= x >> 16;
+			x *= 0x7feb352du;
+			x ^= x >> 15;
+			x *= 0x846ca68bu;
+			x ^= x >> 16;
+			return x;
+		}
+
+		std::vector<Entry> table_;
+		uint32_t count_ = 0u;
 	};
 
 } // namespace Ring0Classifier

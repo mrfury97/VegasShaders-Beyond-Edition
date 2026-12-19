@@ -24,7 +24,7 @@ namespace Ring0World {
 	constexpr uint32_t kMaxRing0Instances = 32768u; // 32768 * 144 B = 4.5 MiB persistent SSBO
 	constexpr uint32_t kMaxRefsPerFrame   = 64u;
 	constexpr double   kIngestBudgetMs    = 1.5;
-	constexpr uint32_t kPollRefsPerFrame  = 128u;
+	constexpr uint32_t kPollRefsPerFrame  = 32u;
 	constexpr double   kReanchorDist      = 8192.0;
 
 	struct CellKey {
@@ -123,7 +123,10 @@ namespace Ring0World {
 	namespace detail {
 		inline Ring0Classifier::SlotAllocator sSlots;
 		inline std::vector<Ring0Cell>         sCells;
+		inline std::vector<TESObjectCELL*>    sLastGridCells;
 		inline std::unordered_map<const NiGeometry*, OwnedInfo> sOwned;
+		inline Ring0Classifier::FlatNodeMap   sWholeNodeMap;
+		inline bool                           sWholeNodeMapDirty = false;
 		inline std::vector<uint32_t>          sDirtySlots;
 		inline std::vector<uint8_t>           sDirtyMark; // dedup dirty slot uploads within a frame
 		inline double   sAnchor[3]      = {};
@@ -289,12 +292,14 @@ namespace Ring0World {
 			c.pendingRefs.clear();
 			c.ingested = false;
 			c.alive = false;
+			sWholeNodeMapDirty = true;
 		}
 
 		inline void DemoteRefInternal(Ring0Cell& c, uint32_t refIdx) {
 			if (refIdx >= c.refs.size()) return;
 			Ring0RefEntry& r = c.refs[refIdx];
 			if (r.demoted) return;
+			sWholeNodeMap.Deactivate(r.node);
 			r.demoted = true;
 			r.wholeRefRetained = false;
 			sDemotedTotal++;
@@ -322,7 +327,10 @@ namespace Ring0World {
 
 	inline void InvalidateAll() {
 		detail::sOwned.clear();
+		detail::sWholeNodeMap.Clear();
+		detail::sWholeNodeMapDirty = false;
 		detail::sCells.clear();
+		detail::sLastGridCells.clear();
 		detail::sDirtySlots.clear();
 		if (!detail::sDirtyMark.empty()) std::fill(detail::sDirtyMark.begin(), detail::sDirtyMark.end(), 0u);
 		detail::sSlots.Reset(kMaxRing0Instances);
@@ -335,6 +343,83 @@ namespace Ring0World {
 
 	inline uint32_t HighWaterSlots() noexcept {
 		return detail::sSlots.HighWater();
+	}
+
+	inline uint32_t WholeNodeCount() noexcept {
+		return detail::sWholeNodeMap.Count();
+	}
+
+	inline bool HasPendingIngest() noexcept {
+		if (detail::sCells.empty()) return true;
+		for (const auto& c : detail::sCells) {
+			if (c.alive && !c.ingested) return true;
+		}
+		return false;
+	}
+
+	template <typename FlushSlotFn>
+	inline bool FlushDirtySlots(FlushSlotFn&& flushSlot) {
+		if (detail::sDirtySlots.empty()) return true;
+		// Build quick slot->RawInstance lookup only for dirty slots (typically 0..few dozen/frame)
+		std::unordered_map<uint32_t, const RawInstance*> dirtyMap;
+		dirtyMap.reserve(detail::sDirtySlots.size() * 2u + 8u);
+		for (const auto& c : detail::sCells) {
+			if (!c.alive) continue;
+			for (const auto& ge : c.geoms) {
+				if (ge.slotIdx < detail::sDirtyMark.size() && detail::sDirtyMark[ge.slotIdx])
+					dirtyMap[ge.slotIdx] = &ge.instTemplate;
+			}
+		}
+		RawInstance zero = {};
+		bool ok = true;
+		for (uint32_t s : detail::sDirtySlots) {
+			auto it = dirtyMap.find(s);
+			const RawInstance& inst = (it != dirtyMap.end()) ? *it->second : zero;
+			if (!flushSlot(s, inst)) { ok = false; break; }
+		}
+		for (uint32_t ds : detail::sDirtySlots) {
+			if (ds < detail::sDirtyMark.size()) detail::sDirtyMark[ds] = 0u;
+		}
+		detail::sDirtySlots.clear();
+		return ok;
+	}
+
+	inline bool TryBypassFadeNode(void* fadeNode, uint32_t& outRefFid) {
+		outRefFid = 0u;
+		if (!fadeNode) return false;
+		const auto* e = detail::sWholeNodeMap.Find(fadeNode);
+		if (!e) return false;
+		if (e->cellIdx >= detail::sCells.size()) return false;
+		Ring0Cell& c = detail::sCells[e->cellIdx];
+		if (!c.alive || e->refIdx >= c.refs.size()) return false;
+		Ring0RefEntry& r = c.refs[e->refIdx];
+		if (r.demoted || !r.wholeRefRetained || r.node != fadeNode || !r.refr) return false;
+
+		__try {
+			TESObjectREFR* refr = r.refr;
+			if ((refr->flags & Ring0Classifier::kFlagDeleted) != 0u ||
+				Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap)) {
+				detail::DemoteRefInternal(c, e->refIdx);
+				return false;
+			}
+			const bool nodeCulled = (r.node->m_flags & NiAVObject::APP_CULLED) != 0u;
+			bool hasPar = false;
+			uint32_t parFlags = 0u;
+			if (r.xespParentFid) {
+				TESForm* par = CdeclCall<TESForm*>(0x004839C0u, r.xespParentFid);
+				if (par) { hasPar = true; parFlags = par->flags; }
+			}
+			const bool wantVis = !nodeCulled && Ring0Classifier::EvalEnableState(refr->flags, hasPar, parFlags, r.xespFlags);
+			if (wantVis != !r.disabledCached) {
+				r.disabledCached = !wantVis;
+				detail::SetRefVisibleInternal(c, e->refIdx, wantVis);
+			}
+			outRefFid = r.refFid;
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			detail::DemoteRefInternal(c, e->refIdx);
+			return false;
+		}
 	}
 
 	inline void GetAnchor(double outAnchor[3]) noexcept {
@@ -381,7 +466,7 @@ namespace Ring0World {
 		return st;
 	}
 
-	// BuildGeomFn: bool(NiGeometry* g, const double anchor[3], RawInstance& outInst, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow)
+	// BuildGeomFn: bool(NiGeometry* g, const double anchor[3], RawInstance& outInst, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass)
 	// FlushSlotFn: bool(uint32_t slotIdx, const RawInstance& inst)
 	// FlushAllFn:  bool(const RawInstance* src, uint32_t count)
 	template <typename BuildGeomFn, typename FlushSlotFn, typename FlushAllFn>
@@ -434,50 +519,55 @@ namespace Ring0World {
 			}
 		}
 
-		// Sync loaded gridCellArray cells
+		// Sync loaded gridCellArray cells (fast memcmp skip in steady state: zero heap alloc)
 		const GridCellArray* grid = Tes->gridCellArray;
 		const uint32_t totalGrid = (uint32_t)grid->size * (uint32_t)grid->size;
-		std::unordered_set<CellKey, CellKeyHash> liveKeys;
-		liveKeys.reserve(totalGrid * 2u + 8u);
-		for (uint32_t i = 0u; i < totalGrid; i++) {
-			TESObjectCELL* cell = grid->gridCells[i];
-			if (!cell || cell->IsInterior() || !cell->coords) continue;
-			CellKey k = { wsFid, cell->coords->x, cell->coords->y };
-			liveKeys.insert(k);
-			bool found = false;
-			for (auto& ec : detail::sCells) {
-				if (ec.alive && ec.key == k) {
-					if (ec.cellPtr != cell) {
-						detail::ReleaseCell(ec);
-						ec.key = k;
-						ec.cellPtr = cell;
-						ec.alive = true;
-						detail::CollectCellRefPtrs(cell, ec.pendingRefs);
+		const bool gridUnchanged = (totalGrid > 0u && totalGrid == detail::sLastGridCells.size() &&
+			std::memcmp(detail::sLastGridCells.data(), grid->gridCells, totalGrid * sizeof(TESObjectCELL*)) == 0);
+		if (!gridUnchanged) {
+			std::unordered_set<CellKey, CellKeyHash> liveKeys;
+			liveKeys.reserve(totalGrid * 2u + 8u);
+			for (uint32_t i = 0u; i < totalGrid; i++) {
+				TESObjectCELL* cell = grid->gridCells[i];
+				if (!cell || cell->IsInterior() || !cell->coords) continue;
+				CellKey k = { wsFid, cell->coords->x, cell->coords->y };
+				liveKeys.insert(k);
+				bool found = false;
+				for (auto& ec : detail::sCells) {
+					if (ec.alive && ec.key == k) {
+						if (ec.cellPtr != cell) {
+							detail::ReleaseCell(ec);
+							ec.key = k;
+							ec.cellPtr = cell;
+							ec.alive = true;
+							detail::CollectCellRefPtrs(cell, ec.pendingRefs);
+						}
+						found = true;
+						break;
 					}
-					found = true;
-					break;
+				}
+				if (!found) {
+					uint32_t dstIdx = (uint32_t)detail::sCells.size();
+					for (uint32_t ci = 0u; ci < (uint32_t)detail::sCells.size(); ci++) {
+						if (!detail::sCells[ci].alive) { dstIdx = ci; break; }
+					}
+					if (dstIdx == (uint32_t)detail::sCells.size()) detail::sCells.emplace_back();
+					Ring0Cell& nc = detail::sCells[dstIdx];
+					nc.key = k;
+					nc.cellPtr = cell;
+					nc.ingestCursor = 0u;
+					nc.ingested = false;
+					nc.alive = true;
+					detail::CollectCellRefPtrs(cell, nc.pendingRefs);
 				}
 			}
-			if (!found) {
-				uint32_t dstIdx = (uint32_t)detail::sCells.size();
-				for (uint32_t ci = 0u; ci < (uint32_t)detail::sCells.size(); ci++) {
-					if (!detail::sCells[ci].alive) { dstIdx = ci; break; }
-				}
-				if (dstIdx == (uint32_t)detail::sCells.size()) detail::sCells.emplace_back();
-				Ring0Cell& nc = detail::sCells[dstIdx];
-				nc.key = k;
-				nc.cellPtr = cell;
-				nc.ingestCursor = 0u;
-				nc.ingested = false;
-				nc.alive = true;
-				detail::CollectCellRefPtrs(cell, nc.pendingRefs);
-			}
-		}
 
-		// Evict cells no longer in gridCellArray
-		for (auto& c : detail::sCells) {
-			if (c.alive && liveKeys.find(c.key) == liveKeys.end())
-				detail::ReleaseCell(c);
+			// Evict cells no longer in gridCellArray
+			for (auto& c : detail::sCells) {
+				if (c.alive && liveKeys.find(c.key) == liveKeys.end())
+					detail::ReleaseCell(c);
+			}
+			detail::sLastGridCells.assign(grid->gridCells, grid->gridCells + totalGrid);
 		}
 
 		// Incremental budgeted cell ingestion
@@ -535,12 +625,13 @@ namespace Ring0World {
 					if (slot == Ring0Classifier::SlotAllocator::kInvalid) { allOk = false; break; }
 					RawInstance raw = {};
 					uint32_t idxCnt = 0u;
-					bool isSpec = false, hasRmaos = false, castsSh = false;
-					if (!buildGeom(g, detail::sAnchor, raw, idxCnt, isSpec, hasRmaos, castsSh) || idxCnt < 3u) {
+					bool isSpec = false, hasRmaos = false, castsSh = false, needsLegacyEnvPass = false;
+					if (!buildGeom(g, detail::sAnchor, raw, idxCnt, isSpec, hasRmaos, castsSh, needsLegacyEnvPass) || idxCnt < 3u) {
 						detail::sSlots.Free(slot);
 						allOk = false;
 						continue;
 					}
+					if (needsLegacyEnvPass) allOk = false;
 					if (!isVis) detail::WriteInstIndexCount(raw, 0u);
 					const uint32_t gIdx = (uint32_t)c.geoms.size();
 					Ring0GeomEntry ge = {};
@@ -596,6 +687,8 @@ namespace Ring0World {
 					re.demoted = false;
 					re.wholeRefRetained = allOk;
 					c.refs.push_back(re);
+					if (re.wholeRefRetained)
+						detail::sWholeNodeMap.Insert(re.node, ci, refIdx, re.refFid);
 				}
 			}
 			if (c.ingestCursor >= (uint32_t)c.pendingRefs.size()) {
@@ -654,6 +747,21 @@ namespace Ring0World {
 			}
 		}
 
+		// Rebuild whole-node lookup after any cell eviction or replacement so indices stay exact
+		if (detail::sWholeNodeMapDirty) {
+			detail::sWholeNodeMap.Clear();
+			for (uint32_t ci = 0u; ci < (uint32_t)detail::sCells.size(); ci++) {
+				const Ring0Cell& c = detail::sCells[ci];
+				if (!c.alive) continue;
+				for (uint32_t ri = 0u; ri < (uint32_t)c.refs.size(); ri++) {
+					const Ring0RefEntry& r = c.refs[ri];
+					if (!r.demoted && r.wholeRefRetained && r.node)
+						detail::sWholeNodeMap.Insert(r.node, ci, ri, r.refFid);
+				}
+			}
+			detail::sWholeNodeMapDirty = false;
+		}
+
 		// Flush either full re-anchor or only dirty slots
 		const uint32_t hw = detail::sSlots.HighWater();
 		if (hw == 0u) return false;
@@ -673,32 +781,7 @@ namespace Ring0World {
 			}
 			detail::sDirtySlots.clear();
 		} else if (!detail::sDirtySlots.empty()) {
-			// Build quick slot->RawInstance lookup only for dirty slots (typically 0..few dozen/frame)
-			std::unordered_map<uint32_t, const RawInstance*> dirtyMap;
-			dirtyMap.reserve(detail::sDirtySlots.size() * 2u + 8u);
-			for (const auto& c : detail::sCells) {
-				if (!c.alive) continue;
-				for (const auto& ge : c.geoms) {
-					if (ge.slotIdx < detail::sDirtyMark.size() && detail::sDirtyMark[ge.slotIdx])
-						dirtyMap[ge.slotIdx] = &ge.instTemplate;
-				}
-			}
-			RawInstance zero = {};
-			for (uint32_t s : detail::sDirtySlots) {
-				auto it = dirtyMap.find(s);
-				const RawInstance& inst = (it != dirtyMap.end()) ? *it->second : zero;
-				if (!flushSlot(s, inst)) {
-					for (uint32_t ds : detail::sDirtySlots) {
-						if (ds < detail::sDirtyMark.size()) detail::sDirtyMark[ds] = 0u;
-					}
-					detail::sDirtySlots.clear();
-					return false;
-				}
-			}
-			for (uint32_t s : detail::sDirtySlots) {
-				if (s < detail::sDirtyMark.size()) detail::sDirtyMark[s] = 0u;
-			}
-			detail::sDirtySlots.clear();
+			if (!FlushDirtySlots(flushSlot)) return false;
 		}
 
 		return !detail::sOwned.empty();

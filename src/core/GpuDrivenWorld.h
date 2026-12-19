@@ -15,6 +15,7 @@
 #include "MaterialResolver.h"
 
 class GameSetting;
+class NiCamera;
 
 namespace GpuDrivenWorld {
 	inline bool Active = false;
@@ -101,6 +102,7 @@ namespace GpuDrivenWorld {
 		unsigned ring0WholeRefs = 0;
 		unsigned ring0Geoms = 0;
 		unsigned ring0Claimed = 0;
+		unsigned ring0AccumSkipped = 0;
 		unsigned ring0Demoted = 0;
 		float    ring0Ms = 0.0f;
 		unsigned unclaimedCount = 0;
@@ -109,6 +111,8 @@ namespace GpuDrivenWorld {
 	inline LiveStats Stats = {};
 
 	void OnFrameStart();
+	bool BeginRing0Accumulate(NiCamera* camera);
+	bool ShouldBypassAccumulateFadeNode(void* fadeNode);
 	void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 last, SInt32 group, bool world);
 	void EndList();
 	bool ShouldSkipPass(const void* pass);

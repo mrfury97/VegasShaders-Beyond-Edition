@@ -1840,6 +1840,69 @@ static void TestRing0ClassifierAndEscapeHatch() {
 	std::printf("PASS: TestRing0ClassifierAndEscapeHatch\n");
 }
 
+static void TestRing0FlatNodeMapAndBypass() {
+	using namespace Ring0Classifier;
+	FlatNodeMap map;
+	CHECK(map.Count() == 0u, "FlatNodeMap starts empty");
+	CHECK(map.Find(nullptr) == nullptr, "FlatNodeMap rejects null lookup");
+	CHECK(!map.Insert(nullptr, 0u, 0u, 0u), "FlatNodeMap rejects null insert");
+
+	const void* kA = (const void*)(uintptr_t)0x10010000u;
+	const void* kB = (const void*)(uintptr_t)0x10020000u;
+	CHECK(map.Insert(kA, 2u, 10u, 0x00012345u), "Insert A");
+	CHECK(map.Insert(kB, 3u, 20u, 0x00067890u), "Insert B");
+	CHECK(map.Count() == 2u, "Count after 2 inserts");
+	const auto* ea = map.Find(kA);
+	CHECK(ea != nullptr && ea->cellIdx == 2u && ea->refIdx == 10u && ea->refFid == 0x00012345u && ea->active, "Find A exact");
+	const uint32_t genA0 = ea ? ea->gen : 0u;
+
+	// Update existing key keeps count and bumps gen
+	CHECK(map.Insert(kA, 4u, 11u, 0x000ABCDEu), "Update A");
+	CHECK(map.Count() == 2u, "Count unchanged after update");
+	ea = map.Find(kA);
+	CHECK(ea != nullptr && ea->cellIdx == 4u && ea->refIdx == 11u && ea->gen > genA0, "Update A fields & gen");
+
+	// Deactivate A leaves B intact and allows re-insert of A
+	CHECK(map.Deactivate(kA), "Deactivate A");
+	CHECK(!map.Deactivate(kA), "Double deactivate A returns false");
+	CHECK(map.Count() == 1u && map.Find(kA) == nullptr, "A hidden after deactivate");
+	CHECK(map.Find(kB) != nullptr && map.Find(kB)->refFid == 0x00067890u, "B survives A tombstone");
+	CHECK(map.Insert(kA, 5u, 12u, 0x00099999u), "Re-insert A");
+	CHECK(map.Count() == 2u && map.Find(kA) != nullptr && map.Find(kA)->cellIdx == 5u, "Re-insert A restores entry");
+
+	// Clear wipes table
+	map.Clear();
+	CHECK(map.Count() == 0u && map.Find(kA) == nullptr && map.Find(kB) == nullptr, "Clear empties FlatNodeMap");
+
+	// Dense stress: 2000 pointers, deactivate evens, verify odds, re-insert evens, verify all
+	constexpr uint32_t kN = 2000u;
+	uint32_t inserted = 0u;
+	for (uint32_t i = 0u; i < kN; i++) {
+		const void* p = (const void*)(uintptr_t)(0x20000000u + i * 0x100u);
+		if (map.Insert(p, i % 25u, i, 0x100000u + i)) inserted++;
+	}
+	CHECK(inserted == kN && map.Count() == kN, "All 2000 dense entries inserted");
+	for (uint32_t i = 0u; i < kN; i += 2u) {
+		const void* p = (const void*)(uintptr_t)(0x20000000u + i * 0x100u);
+		CHECK(map.Deactivate(p), "Deactivate even dense entry");
+	}
+	CHECK(map.Count() == kN / 2u, "Count halved after even deactivations");
+	bool oddsOk = true;
+	for (uint32_t i = 1u; i < kN; i += 2u) {
+		const void* p = (const void*)(uintptr_t)(0x20000000u + i * 0x100u);
+		const auto* e = map.Find(p);
+		if (!e || e->refIdx != i || e->refFid != 0x100000u + i) oddsOk = false;
+	}
+	CHECK(oddsOk, "All odd dense entries survive tombstones");
+	for (uint32_t i = 0u; i < kN; i += 2u) {
+		const void* p = (const void*)(uintptr_t)(0x20000000u + i * 0x100u);
+		CHECK(map.Insert(p, i % 25u, i, 0x200000u + i), "Re-insert even dense entry");
+	}
+	CHECK(map.Count() == kN, "Count back to 2000 after re-insert");
+
+	std::printf("PASS: TestRing0FlatNodeMapAndBypass\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -1866,6 +1929,7 @@ int main() {
 	TestGdwStep1Eligibility();
 	TestStep1bCompanionAndNoLight();
 	TestRing0ClassifierAndEscapeHatch();
+	TestRing0FlatNodeMapAndBypass();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

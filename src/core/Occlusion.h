@@ -30,7 +30,7 @@
 #include "RenderRect.h"
 #include "DxvkCompute.h"
 
-namespace GpuDrivenWorld { bool IsOuterActive(); bool IsOuterRefCovered(UInt32 refFid); void NotifyNearRefDrawn(UInt32 refFid); }
+namespace GpuDrivenWorld { bool IsOuterActive(); bool IsOuterRefCovered(UInt32 refFid); void NotifyNearRefDrawn(UInt32 refFid); bool BeginRing0Accumulate(NiCamera* camera); bool ShouldBypassAccumulateFadeNode(void* fadeNode); }
 
 namespace Occlusion {
 
@@ -1712,6 +1712,7 @@ namespace Occlusion {
 	inline int FadeDepth = 0;
 
 	inline bool Active(void* culler) { return InMain && culler == MainCuller && !Faulted && (DWORD)__readfsdword(0x24) == MainThread; }
+	inline bool Ring0BypassNow = false;
 
 	struct TestTimer {
 		bool on; LARGE_INTEGER t0;
@@ -1768,7 +1769,15 @@ namespace Occlusion {
 				Logger::Log("UNOFFICIAL OuterRingLod: NiLODNode locked to LOD0 inside 5x5 (NiCamera::LODAdjust 0.05) so mid-range canyon rocks match outer-ring geometry without popping");
 			}
 		}
+		const bool ring0Bypass = (GetCurrentThreadId() == MainThread && camera && culler) &&
+			GpuDrivenWorld::BeginRing0Accumulate((NiCamera*)camera);
+		Ring0BypassNow = ring0Bypass;
+		if (ring0Bypass) {
+			MainCuller = culler;
+			FadeDepth = 0;
+		}
 		OrigAccumulate(camera, scene, culler);
+		Ring0BypassNow = false;
 		if (lockLod0) ((NiCamera*)camera)->LODAdjust = savedLodAdj;
 		InMain = false;
 	}
@@ -1811,8 +1820,16 @@ namespace Occlusion {
 	inline void __fastcall FadeOnVisibleHook(void* node, void*, void* culler) {
 		if (FadeDepth == 0 && node && At<float>(node, Game::Fade_Alpha) < 1.0f && GpuDrivenWorld::IsOuterActive())
 			SafeSnapFadeAlphaIfOuterSlow(node);
+		if (Ring0BypassNow && FadeDepth == 0 && node && culler == MainCuller && (DWORD)__readfsdword(0x24) == MainThread &&
+			At<float>(node, Game::Fade_Alpha) >= 0.999f && GpuDrivenWorld::ShouldBypassAccumulateFadeNode(node)) {
+			return;
+		}
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, false)) return;
+			++FadeDepth; OrigFade(node, culler); --FadeDepth;
+			return;
+		}
+		if (Ring0BypassNow && culler == MainCuller && (DWORD)__readfsdword(0x24) == MainThread) {
 			++FadeDepth; OrigFade(node, culler); --FadeDepth;
 			return;
 		}

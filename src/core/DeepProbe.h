@@ -2149,13 +2149,13 @@ namespace DeepProbe {
 			appendf("Actors       : High %u | Mid-High %u | Mid-Low %u | Low %u\n",
 				sum.actorsHigh, sum.actorsMidHigh, sum.actorsMidLow, sum.actorsLow);
 			if (sum.gdw.available) {
-				appendf("GpuDrivenWld : %s | claimed %u (skinned %u/%u, p1 %u/%u, p2 %u/%u, frustum %u, hiz %u) | fog %u env %u nolight %u | ring0 %uc/%ur(%uw)/%ug(hit %u, dem %u) | grass %u (%u tufts, fb %u) | leaves %u (fb %u) | shadows %u (c=%u) | cube %u (f=%u) | fb %u\n",
+				appendf("GpuDrivenWld : %s | claimed %u (skinned %u/%u, p1 %u/%u, p2 %u/%u, frustum %u, hiz %u) | fog %u env %u nolight %u | ring0 %uc/%ur(%uw)/%ug(hit %u, skip %u, dem %u) | grass %u (%u tufts, fb %u) | leaves %u (fb %u) | shadows %u (c=%u) | cube %u (f=%u) | fb %u\n",
 					sum.gdw.active ? "active" : "idle", sum.gdw.claimed, sum.gdw.skinnedClaimed, sum.gdw.skinnedParts,
 					sum.gdw.pass1Back, sum.gdw.pass1TwoSided, sum.gdw.pass2Back, sum.gdw.pass2TwoSided,
 					sum.gdw.frustumCulled, sum.gdw.hizOccluded,
 					sum.gdw.companionFogClaimed, sum.gdw.companionEnvClaimed, sum.gdw.noLightClaimed,
 					sum.gdw.ring0Cells, sum.gdw.ring0Refs, sum.gdw.ring0WholeRefs, sum.gdw.ring0Geoms,
-					sum.gdw.ring0Claimed, sum.gdw.ring0Demoted,
+					sum.gdw.ring0Claimed, sum.gdw.ring0AccumSkipped, sum.gdw.ring0Demoted,
 					sum.gdw.grassClaimed, sum.gdw.grassTufts, sum.gdw.grassFallback,
 					sum.gdw.leafClaimed, sum.gdw.leafFallback,
 					sum.gdw.shadowClaimed, sum.gdw.shadowCascades, sum.gdw.cubeClaimed, sum.gdw.cubeFaces, sum.gdw.fallbackPasses);
