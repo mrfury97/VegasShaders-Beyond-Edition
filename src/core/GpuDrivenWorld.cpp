@@ -575,6 +575,7 @@ namespace {
 	ID3D9NvrExtBuffer*           sRing0FrameBuf    = nullptr;
 	ID3D9NvrExtBuffer*           sRing0IndirectBuf = nullptr;
 	ID3D9NvrExtBuffer*           sRing0CountBuf    = nullptr;
+	ID3D9NvrExtBuffer*           sRing0RejectedBuf = nullptr;
 	ID3D9NvrExtBuffer*           sRing0ShadowFrameBuf = nullptr;
 	ID3D9NvrExtBuffer*           sRing0ShadowIndBuf   = nullptr;
 	ID3D9NvrExtBuffer*           sRing0ShadowCountBuf = nullptr;
@@ -591,6 +592,7 @@ namespace {
 	UInt32                       sLandFadeSkipped     = 0u;
 	UInt32                       sRing0Claimed        = 0u;
 	UInt32                       sRing0AccumSkipped   = 0u;
+	UInt32                       sRing0HizActive      = 0u;
 	UInt32                       sRing0ShadowCascades = 0u;
 	UInt32                       sRing0ShadowSkipped  = 0u;
 	double                       sRing0MsSum          = 0.0;
@@ -1741,11 +1743,13 @@ namespace {
 				createBuf(Ring0World::kMaxRing0Instances * (UINT)sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0InstBuf", &sRing0InstBuf) &&
 				createBuf((UINT)sizeof(GpuWorldFrame), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0FrameBuf", &sRing0FrameBuf) &&
 				createBuf(8u * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0IndirectBuf", &sRing0IndirectBuf) &&
-				createBuf(kStatsBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0CountBuf", &sRing0CountBuf);
+				createBuf(kStatsBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0CountBuf", &sRing0CountBuf) &&
+				createBuf(Ring0World::kMaxRing0Instances * (UINT)sizeof(UInt32), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0RejectedBuf", &sRing0RejectedBuf);
 			if (r0Ok && sRing0IndirectBuf) {
 				ext->ClearBuffer(sRing0IndirectBuf, 0, 8u * Ring0World::kMaxRing0Instances * sizeof(DrawIndexedIndirectCmd), 0);
 				sRing0Ready = true;
 			} else {
+				DxvkCompute::Drop(sRing0RejectedBuf);
 				DxvkCompute::Drop(sRing0CountBuf);
 				DxvkCompute::Drop(sRing0IndirectBuf);
 				DxvkCompute::Drop(sRing0FrameBuf);
@@ -3442,7 +3446,7 @@ namespace {
 		return 0u;
 	}
 
-	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool hasRmaos) {
+	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass) {
 		if (!g || !prop) return;
 		const FoldFog::PassArrayView* pa = (const FoldFog::PassArrayView*)prop->pRenderPassArray;
 		if (!pa || !pa->base || pa->count == 0u || pa->count > 32u) return;
@@ -3453,7 +3457,7 @@ namespace {
 				FoldFog::Find(g, true);
 				sClaimedPasses.Insert(cp);
 				sCompanionFogClaimed++;
-			} else if (hasRmaos && GpuWorldEligibility::IsCompanionEnvPass(cp->passEnum)) {
+			} else if (skipEnvPass && GpuWorldEligibility::IsCompanionEnvPass(cp->passEnum)) {
 				const UInt32 flags = prop->ulFlags[0];
 				if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) == 0u) {
 					sClaimedPasses.Insert(cp);
@@ -3660,8 +3664,9 @@ namespace {
 		if (!isEnvMapped && (tex[5] && *tex[5]) && matInfo.metalMode != 2u) return false;
 
 		const bool hasRmaos = (matInfo.rmaosTex != nullptr);
-		outNeedsLegacyEnvPass = isEnvMapped && !hasRmaos;
 		const bool useEnvMap = isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
+		// Keep legacy 0x248 cubemap pass only when neither _rmaos nor FromGameData PBR env shading handles it.
+		outNeedsLegacyEnvPass = isEnvMapped && !hasRmaos && !useEnvMap;
 		bool isParallax = false;
 		if (!GpuWorldEligibility::ResolveParallaxState(wantParallax, false, isStaticDecal, (tex[3] && *tex[3]), isParallax))
 			return false;
@@ -3760,7 +3765,7 @@ namespace {
 		std::memcpy(outRaw.data, &inst, sizeof(GpuWorldInstance));
 		outIdxCount = mesh->indexCount;
 		outSpec = isSpecular;
-		outHasRmaos = hasRmaos;
+		outHasRmaos = hasRmaos || useEnvMap; // carries skipEnvPass for ClaimCompanionPasses
 		outCastsShadow = !isStaticDecal;
 		if (outTexSlots) {
 			outTexSlots[0] = diffSlot;
@@ -4208,7 +4213,7 @@ namespace {
 		}
 
 		sClaimedPasses.Insert(pass);
-		ClaimCompanionPasses(g, pp, hasRmaos);
+		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap);
 		if (passId >= 0xD7u && passId <= 0xFAu) sClaimedAdGeom.Insert(g);
 		if (passId >= 0x17Fu && passId <= 0x1BAu) sClaimedL30Geom.Insert(g);
 		sClaimedCount++;
@@ -5565,7 +5570,11 @@ void RenderWorld(IDirect3DDevice9* dev) {
 
 	frame.misc2[0] = 1.0f;
 	frame.misc2[1] = pbr && pbr->Constants.Data.y > 0.0f ? pbr->Constants.Data.y : 1.0f;
-	const bool runTwoPass = hasNear && TwoPass && reversed && prevHiz.active && TheTextureManager && TheTextureManager->DepthTexture && (instCount >= 32u);
+	const float prevHizFlag = frame.hizOrigin[3];
+	const bool canTwoPassBase = TwoPass && reversed && prevHiz.active && TheTextureManager && TheTextureManager->DepthTexture && sHizBasePipe && sHizMipPipe;
+	const bool runTwoPass = hasNear && canTwoPassBase && (instCount >= 32u);
+	const bool runRing0TwoPass = hasRing0 && canTwoPassBase && (sRing0RejectedBuf != nullptr);
+	sRing0HizActive = runRing0TwoPass ? 1u : 0u;
 	if (!runTwoPass) frame.hizOrigin[3] = 0.0f;
 	frame.misc2[2] = runTwoPass ? 1.0f : 0.0f;
 	frame.misc2[3] = (float)kMaxInstances;
@@ -5766,7 +5775,11 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			sInnerMatDescs.data(), (UINT)(sInnerMatDescs.size() * sizeof(MaterialResolver::GpuMaterialDesc)));
 	}
 
-	// Tier 3 Step 4: Draw retained Ring-0 world ahead of Near Pass 1/Pass 2 Hi-Z so buildings & rocks act as Early-Z & Hi-Z occluders.
+	// Tier 3 Step 4 + Phase 4: Draw retained Ring-0 world (2-pass prev-frame + mid-frame Hi-Z when available).
+	bool r0DrawnP1 = false;
+	UINT r0HighWaterSaved = 0u;
+	NVR_EXT_RESOURCE_BINDING r0CullBindingsSaved[7] = {};
+	NVR_EXT_BINDLESS_DRAW_DESC r0ddSaved = {};
 	if (hasRing0) {
 		auto flushSlot = [&](uint32_t slotIdx, const Ring0World::RawInstance& raw) -> bool {
 			return sRing0InstBuf && SUCCEEDED(ext->UpdateBuffer(sRing0InstBuf, slotIdx * (UINT)sizeof(GpuWorldInstance), (UINT)sizeof(GpuWorldInstance), raw.data));
@@ -5778,9 +5791,10 @@ void RenderWorld(IDirect3DDevice9* dev) {
 		double r0Anchor[3] = {};
 		Ring0World::GetAnchor(r0Anchor);
 		const UINT r0HighWater = Ring0World::HighWaterSlots();
+		r0HighWaterSaved = r0HighWater;
 		GpuWorldFrame r0Frame = frame;
-		r0Frame.hizOrigin[3]   = 0.0f; // single-pass frustum cull (zero disocclusion pop)
-		r0Frame.misc2[2]       = 0.0f;
+		r0Frame.hizOrigin[3]   = runRing0TwoPass ? prevHizFlag : 0.0f;
+		r0Frame.misc2[2]       = runRing0TwoPass ? 1.0f : 0.0f;
 		r0Frame.misc2[3]       = (float)Ring0World::kMaxRing0Instances;
 		r0Frame.camWorldPos[3] = 0.0f; // near-world shading (not outer-ring)
 		r0Frame.outerDelta[0]  = (float)(sCamOrigin[0] - r0Anchor[0]);
@@ -5796,8 +5810,9 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			{ 3, NVR_EXT_BIND_STORAGE_BUFFER, sMidHizBuf,        0, 0, 0, FALSE },
 			{ 4, NVR_EXT_BIND_STORAGE_BUFFER, sRing0IndirectBuf, 0, 0, 0, FALSE },
 			{ 5, NVR_EXT_BIND_STORAGE_BUFFER, sRing0CountBuf,    0, 0, 0, FALSE },
-			{ 6, NVR_EXT_BIND_STORAGE_BUFFER, sRejectedBuf,      0, 0, 0, FALSE },
+			{ 6, NVR_EXT_BIND_STORAGE_BUFFER, sRing0RejectedBuf ? sRing0RejectedBuf : sRejectedBuf, 0, 0, 0, FALSE },
 		};
+		std::memcpy(r0CullBindingsSaved, r0CullBindings, sizeof(r0CullBindings));
 		if (UploadBufferChunked(ext, sRing0FrameBuf, 0u, &r0Frame, sizeof(r0Frame)) &&
 			UploadBufferChunked(ext, sRing0CountBuf, 0u, zeros, kStatsBytes)) {
 			NVR_EXT_DISPATCH_DESC ddr0 = {};
@@ -5820,6 +5835,7 @@ void RenderWorld(IDirect3DDevice9* dev) {
 				r0dd.pCountBuffer       = sRing0CountBuf;
 				r0dd.pPushData          = pushR0;
 				r0dd.PushDataSize       = sizeof(pushR0);
+				r0ddSaved = r0dd;
 				auto emitR0 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo) -> bool {
 					r0dd.pPipeline = pipe;
 					r0dd.MaxDrawCount = r0HighWater;
@@ -5836,6 +5852,7 @@ void RenderWorld(IDirect3DDevice9* dev) {
 					unclaimWorld();
 					return;
 				}
+				r0DrawnP1 = true;
 			} else {
 				unclaimWorld();
 				return;
@@ -5979,6 +5996,81 @@ void RenderWorld(IDirect3DDevice9* dev) {
 					sRbPending[slot] = true;
 			}
 			sFrameCounter++;
+		}
+	}
+
+	// Shared mid-frame Hi-Z recovery for Ring-0 when hasNear is false (otherwise built inside hasNear above)
+	if (r0DrawnP1 && runRing0TwoPass && !(hasNear && runTwoPass)) {
+		IDirect3DTexture9* depthTex = TheTextureManager->DepthTexture;
+		TheRenderManager->ResolveDepthBuffer(depthTex);
+
+		struct HizBasePush { UInt32 size[4]; UInt32 origin[4]; };
+		const HizBasePush hizBasePush = {
+			{ activeW, activeH, curLvl[0].w, curLvl[0].h },
+			{ activeX, activeY, 0u, 0u }
+		};
+		const NVR_EXT_RESOURCE_BINDING hb[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  depthTex,   0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sMidHizBuf, 0, 0, 0, FALSE },
+		};
+		NVR_EXT_DISPATCH_DESC dBase = {};
+		dBase.pPipeline    = sHizBasePipe;
+		dBase.BindingCount = _countof(hb);
+		dBase.pBindings    = hb;
+		dBase.pPushData    = &hizBasePush;
+		dBase.PushDataSize = sizeof(hizBasePush);
+		dBase.GroupsX      = curLvl[0].w;
+		dBase.GroupsY      = curLvl[0].h;
+		dBase.GroupsZ      = 1u;
+		ext->Dispatch(&dBase);
+
+		const NVR_EXT_RESOURCE_BINDING hm[] = {
+			{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sMidHizBuf, 0, 0, 0, FALSE },
+		};
+		for (UINT L = 1u; L < kHizLevels; L++) {
+			const UInt32 mipPush[8] = {
+				curLvl[L - 1u].off, curLvl[L - 1u].w, curLvl[L - 1u].h, 0u,
+				curLvl[L].off,      curLvl[L].w,      curLvl[L].h,      0u
+			};
+			NVR_EXT_DISPATCH_DESC dMip = {};
+			dMip.pPipeline    = sHizMipPipe;
+			dMip.BindingCount = _countof(hm);
+			dMip.pBindings    = hm;
+			dMip.pPushData    = mipPush;
+			dMip.PushDataSize = sizeof(mipPush);
+			dMip.GroupsX      = (curLvl[L].w + 7u) / 8u;
+			dMip.GroupsY      = (curLvl[L].h + 7u) / 8u;
+			dMip.GroupsZ      = 1u;
+			ext->Dispatch(&dMip);
+		}
+	}
+	if (r0DrawnP1 && runRing0TwoPass) {
+		NVR_EXT_DISPATCH_DESC dd2r0 = {};
+		dd2r0.pPipeline    = sCull2Pipe;
+		dd2r0.BindingCount = _countof(r0CullBindingsSaved);
+		dd2r0.pBindings    = r0CullBindingsSaved;
+		dd2r0.GroupsX      = (r0HighWaterSaved + 63u) / 64u;
+		dd2r0.GroupsY      = 1u;
+		dd2r0.GroupsZ      = 1u;
+		if (SUCCEEDED(ext->Dispatch(&dd2r0))) {
+			const UInt32 pushR02[4] = { 2u, 0u, 0u, 0u };
+			NVR_EXT_BINDLESS_DRAW_DESC r0dd2 = r0ddSaved;
+			r0dd2.pPushData    = pushR02;
+			r0dd2.PushDataSize = sizeof(pushR02);
+			auto emitR02 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo) {
+				r0dd2.pPipeline = pipe;
+				r0dd2.MaxDrawCount = r0HighWaterSaved;
+				r0dd2.CullMode = NVR_EXT_CULL_BACK;
+				r0dd2.IndirectOffset = rBack * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+				r0dd2.CountOffset = cBack * 4u;
+				sBindless->DrawBindlessIndirectCount(&r0dd2);
+				r0dd2.CullMode = NVR_EXT_CULL_NONE;
+				r0dd2.IndirectOffset = rTwo * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+				r0dd2.CountOffset = cTwo * 4u;
+				sBindless->DrawBindlessIndirectCount(&r0dd2);
+			};
+			emitR02(sDrawOpaquePipe, 2u, 3u,  3u, 4u);
+			emitR02(sDrawPipe,       6u, 10u, 7u, 11u);
 		}
 	}
 
@@ -8409,13 +8501,13 @@ void OnFrameEnd() {
 			FormatFlagBits(Stats.skipFl0Bits, Stats.skipFl1Bits, flBuf, sizeof(flBuf));
 			const UInt32 grassSkipsLogged = sGrassUploadSkips;
 			sGrassUploadSkips = 0u;
-			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u lfade=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
+			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u lfade=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0hiz=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
 				Stats.claimed, Stats.skinnedClaimed, Stats.skinnedParts,
 				Stats.pass1Back, Stats.pass1TwoSided, Stats.pass2Back, Stats.pass2TwoSided,
 				Stats.frustumCulled, Stats.hizOccluded,
 				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed, sLandFadeSkipped,
 				Stats.ring0Cells, Stats.ring0Refs, Stats.ring0WholeRefs, Stats.ring0Geoms,
-				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted,
+				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted, sRing0HizActive,
 				Stats.ring0ShadowCascades, Stats.ring0ShadowSkipped, avgRing0Ms,
 				Stats.grassClaimed, Stats.grassTufts, Stats.grassFallback, grassSkipsLogged, avgGrassMs,
 				Stats.leafClaimed, Stats.leafFallback, avgLeafMs,
@@ -8552,6 +8644,7 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sRing0ShadowCountBuf);
 	DxvkCompute::Drop(sRing0ShadowIndBuf);
 	DxvkCompute::Drop(sRing0ShadowFrameBuf);
+	DxvkCompute::Drop(sRing0RejectedBuf);
 	DxvkCompute::Drop(sRing0CountBuf);
 	DxvkCompute::Drop(sRing0IndirectBuf);
 	DxvkCompute::Drop(sRing0FrameBuf);
