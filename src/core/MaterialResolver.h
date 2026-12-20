@@ -28,7 +28,10 @@ namespace MaterialResolver {
 	constexpr uint32_t kMatFlagRuleReflective    = 1u << 4;
 	constexpr uint32_t kMatFlagHasCoat           = 1u << 5;
 	constexpr uint32_t kMatFlagUnlit             = 1u << 6;
-	constexpr uint32_t kMatMetalModeShift        = 8u;
+	constexpr uint32_t kMatFlagLegacyEnv         = 1u << 7;
+	constexpr uint32_t kMatMetalModeShift        = 8u; // bits 8..11
+	constexpr uint32_t kMatFlagSkin              = 1u << 12;
+	constexpr uint32_t kMatFlagFaceGen           = 1u << 13;
 
 	struct alignas(16) GpuMaterialDesc {
 		uint32_t rmaosSlot;     // bindless slot of _rmaos.dds (0 = none)
@@ -43,8 +46,13 @@ namespace MaterialResolver {
 		float    rmaosAoStr;    // _rmaos occlusion strength (0..4)
 		float    reflMult;      // rule reflections multiplier
 		float    clearcoat;     // clearcoat strength
+		// Row 3 (shared extension slot for Phase B legacy cubemaps & Phase C Skin/FaceGen):
+		uint32_t extSlot0;      // Legacy env: cubeSlot | Skin/FaceGen: FaceGenMap0 slot
+		uint32_t extSlot1;      // Legacy env: flags (bit0=NEGATE_VIEW, bit1=tintVColor) | Skin/FaceGen: FaceGenMap1 slot
+		float    extVal0;       // Legacy env: raw fEnvMapScale | Skin: skin spec/rough helper
+		uint32_t extSlot2;      // Skin/FaceGen: _sk.dds subsurface slot | reserved
 	};
-	static_assert(sizeof(GpuMaterialDesc) == 48, "GpuMaterialDesc must match GpuWorldCommon.glsl (48 bytes)");
+	static_assert(sizeof(GpuMaterialDesc) == 64, "GpuMaterialDesc must match GpuWorldCommon.glsl (64 bytes)");
 
 	struct GlobalSettings {
 		bool  rulesEnabled      = false;

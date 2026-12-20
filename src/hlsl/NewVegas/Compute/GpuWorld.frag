@@ -11,6 +11,7 @@ layout(early_fragment_tests) in;
 
 layout(set = 0, binding = 0) uniform sampler u_samplers[4];
 layout(set = 0, binding = 1) uniform texture2D u_textures[];
+layout(set = 0, binding = 2) uniform textureCube u_cubes[];
 
 layout(set = 1, binding = 0, std430) readonly buffer FrameBuf     { GpuWorldFrame f; };
 layout(set = 1, binding = 1, std430) readonly buffer InstancesBuf { GpuWorldInstance instances[]; };
@@ -612,6 +613,33 @@ void main() {
     }
 
     vec3 outColor = (f.misc.z > 0.5 && gamma > 1.0) ? pow(max(shaded, vec3(0.0)), vec3(gamma)) : shaded;
+    if (dbg != 1 && dbg != 2 && !isTerrainSplat && (matFlags & GW_MAT_LEGACY_ENV) != 0u && mat.env.x != 0u) {
+        // Match EnvTemplate.hlsl:77-78 (10x bump flatten) and :280-286 (0.75 soft-knee, fogKeep, LinearSceneOut additive).
+        const vec3 envN = hasNormTex ? safeNormalize(mix(smoothN, shadeN, 0.1), smoothN) : smoothN;
+        vec3 toEye = safeNormalize(-v_worldPos, vec3(0.0, 0.0, 1.0));
+        if ((mat.env.y & 1u) != 0u) toEye = -toEye;
+        const vec3 reflDir = reflect(-toEye, envN);
+        const vec3 cubeCol = texture(samplerCube(u_cubes[nonuniformEXT(mat.env.x)], u_samplers[0]), reflDir).rgb;
+        const float envMaskVal = (envMaskSlot != 0u)
+            ? sampleBindlessGrad(envMaskSlot, smpIdx, objUV, objGx, objGy).r
+            : (hasNormTex ? normSample.a : 1.0);
+        const float rawEnvScale = uintBitsToFloat(mat.env.z);
+        vec3 refl = cubeCol * (envMaskVal * rawEnvScale);
+        if ((mat.env.y & 2u) != 0u) refl *= v_color.rgb;
+        const vec3 skyRefl = skyAmbientRadiance(reflDir);
+        const vec3 surr = f.ambientColor.rgb * f.misc2.x + skyRefl * f.sunDir.w;
+        refl *= min(mix(vec3(1.0), surr * f.legacyEnvParams.y, f.legacyEnvParams.x), vec3(1.0));
+        refl *= mix(1.0, f.legacyEnvParams.z, clamp(f.pbrMetal.x, 0.0, 1.0));
+        refl *= f.legacyEnvParams.w;
+        refl = max(refl, vec3(0.0));
+        const float reflPeak = max(refl.r, max(refl.g, refl.b));
+        if (reflPeak > 1.0) {
+            const float ex = reflPeak - 1.0;
+            refl *= (1.0 + 0.75 * (ex / (ex + 0.75))) / reflPeak;
+        }
+        const vec3 reflFog = refl * fogKeep;
+        outColor += (f.misc.z > 0.5 && gamma > 1.0) ? pow(max(reflFog, vec3(0.0)), vec3(gamma)) : reflFog;
+    }
 
     const vec3 outAlbedo = baseColor * (1.0 - glowDecouple);
     rough = mix(rough, 1.0, glowDecouple);

@@ -2036,6 +2036,23 @@ static void TestPhaseAGrassSpanAllocator() {
 	std::printf("PASS: TestPhaseAGrassSpanAllocator\n");
 }
 
+static void TestPhaseBLegacyEnvLayout() {
+	static_assert(sizeof(MaterialResolver::GpuMaterialDesc) == 64, "GpuMaterialDesc must be 64 bytes");
+	static_assert(offsetof(MaterialResolver::GpuMaterialDesc, extSlot0) == 48, "extSlot0 offset");
+	static_assert(offsetof(MaterialResolver::GpuMaterialDesc, extSlot1) == 52, "extSlot1 offset");
+	static_assert(offsetof(MaterialResolver::GpuMaterialDesc, extVal0) == 56, "extVal0 offset");
+	static_assert(offsetof(MaterialResolver::GpuMaterialDesc, extSlot2) == 60, "extSlot2 offset");
+	static_assert((MaterialResolver::kMatFlagLegacyEnv & (MaterialResolver::kMatFlagSkin | MaterialResolver::kMatFlagFaceGen)) == 0u, "Phase B/C flags disjoint");
+	static_assert(MaterialResolver::kMatFlagLegacyEnv == (1u << 7), "kMatFlagLegacyEnv bit");
+	MaterialResolver::GpuMaterialDesc d = {};
+	d.flags |= MaterialResolver::kMatFlagLegacyEnv;
+	d.extSlot0 = 7u;
+	d.extSlot1 = 2u;
+	d.extVal0 = 1.5f;
+	CHECK(MaterialResolver::HashGpuDesc(d) != MaterialResolver::HashGpuDesc(MaterialResolver::GpuMaterialDesc{}), "hash covers ext slots");
+	std::printf("PASS: TestPhaseBLegacyEnvLayout\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -2068,6 +2085,7 @@ int main() {
 	TestRing0Phase2MsttAndWorldSnap();
 	TestPhase3LandFadeAndStripCoalesce();
 	TestPhaseAGrassSpanAllocator();
+	TestPhaseBLegacyEnvLayout();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

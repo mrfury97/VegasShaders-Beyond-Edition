@@ -1338,6 +1338,28 @@ __CRT_UUID_DECL(ID3D9NvrExtBindlessPipeline, 0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,
 #endif
 
 /**
+ * UNOFFICIAL 2026-12-20 (1.10-bindless-cubemaps): bindless textureCube[] array
+ * at set 0 binding 2 for GPU-driven legacy envmap (0x248 BSSM_2x_ENVMAP) rendering.
+ */
+MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33e")
+ID3D9NvrExtBindless2 : public IUnknown {
+  virtual void STDMETHODCALLTYPE GetBindlessCubeInfo(
+          UINT*                                 pMaxCubeTextures) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE RegisterCubeTexture(
+          IUnknown*                             pCubeTexture,
+          BOOL                                  Srgb,
+          UINT*                                 pSlot) = 0;
+
+  virtual HRESULT STDMETHODCALLTYPE UnregisterCubeSlot(
+          UINT                                  Slot) = 0;
+};
+
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ID3D9NvrExtBindless2,        0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3e);
+#endif
+
+/**
  * UNOFFICIAL 2026-12-06 (1.10-assetbank): import external Win32 Vulkan images & buffers
  * created by the 64-bit helper process, bind them to 1.9-gpuworld bindless slots (with slot
  * free/reuse), and attach D3D9 texture overrides without consuming 32-bit VA.

@@ -46,6 +46,7 @@
 #include "ObjectMotion.h"
 #include "RtCore.h"
 #include "GrassSpanAllocator.h"
+#include "EyeMesh.h"
 
 namespace RtPathTrace { bool Replacing(); }
 
@@ -264,8 +265,9 @@ namespace {
 		float  parallaxData[4];
 		float  outerDelta[4];
 		float  pbrMetal[4];
+		float  legacyEnvParams[4];
 	};
-	static_assert(sizeof(GpuWorldFrame) == 1152, "GpuWorldFrame must match GpuWorldCommon.glsl (1152 bytes)");
+	static_assert(sizeof(GpuWorldFrame) == 1168, "GpuWorldFrame must match GpuWorldCommon.glsl (1168 bytes)");
 
 	struct alignas(16) GpuGrassFrame {
 		float  vpRows[4][4];
@@ -528,6 +530,10 @@ namespace {
 
 	// Extension & GPU resource state
 	ID3D9NvrExtBindless*         sBindless         = nullptr;
+	ID3D9NvrExtBindless2*        sBindless2        = nullptr;
+	bool                         sBindlessCubeReady = false;
+	std::unordered_map<IDirect3DBaseTexture9*, UINT> sCubeTexSlots;
+	UInt32                       sCubeSlotCount    = 0u;
 	ID3D9NvrExtAsset*            sAssetExt         = nullptr;
 	ID3D9NvrExtAsset2*           sAsset2           = nullptr;
 	ID3D9NvrExtReadback*         sReadback         = nullptr;
@@ -1594,6 +1600,8 @@ namespace {
 		InitMatDefault(sOuterMatDescs, sOuterMatMap);
 		sOuterMatDirty = true;
 		if (sBindless) sBindless->ResetTextures();
+		sCubeTexSlots.clear();
+		sCubeSlotCount = 0u;
 		if (clearAlphaMips && !sAlphaMipByKey.empty()) {
 			for (auto& kv : sAlphaMipByKey) {
 				if (kv.second.tex) {
@@ -1716,7 +1724,11 @@ namespace {
 				sWarnedUnavail = true;
 				Logger::Log("[WARNING] GpuDrivenWorld requires updated d3d9.dll (1.9-gpuworld): %s", info.Reason[0] ? info.Reason : "unsupported device features");
 			}
-			DxvkCompute::Drop(sBindless);
+			DxvkCompute::Drop(sBindless2);
+	sBindlessCubeReady = false;
+	sCubeTexSlots.clear();
+	sCubeSlotCount = 0u;
+	DxvkCompute::Drop(sBindless);
 			Stats.available = false;
 			return false;
 		}
@@ -1724,6 +1736,15 @@ namespace {
 		ext->QueryInterface(__uuidof(ID3D9NvrExtReadback), (void**)&sReadback);
 		ext->QueryInterface(__uuidof(ID3D9NvrExtAsset), (void**)&sAssetExt);
 		ext->QueryInterface(__uuidof(ID3D9NvrExtAsset2), (void**)&sAsset2);
+		sBindlessCubeReady = false;
+		if (SUCCEEDED(ext->QueryInterface(__uuidof(ID3D9NvrExtBindless2), (void**)&sBindless2)) && sBindless2) {
+			UINT maxCubes = 0u;
+			sBindless2->GetBindlessCubeInfo(&maxCubes);
+			if (maxCubes > 0u) {
+				sBindlessCubeReady = true;
+				Logger::Log("UNOFFICIAL GpuDrivenWorld: ID3D9NvrExtBindless2 active (maxCubeTextures=%u)", (unsigned)maxCubes);
+			}
+		}
 
 		auto createBuf = [&](UINT size, UINT flags, const char* dbg, ID3D9NvrExtBuffer** out) -> bool {
 			NVR_EXT_BUFFER_DESC bd = { size, flags, dbg };
@@ -2825,6 +2846,34 @@ namespace {
 		return true;
 	}
 
+	bool RegisterCubeSourceTexture(NiSourceTexture* tex, UINT& outSlot) {
+		outSlot = 0u;
+		if (!tex || !sBindless2 || !sBindlessCubeReady) return false;
+		NiDX9TextureData* rd = tex->GetDX9RendererData();
+		IDirect3DBaseTexture9* dTex = rd ? rd->dTexture : nullptr;
+		if (!dTex) return false;
+		auto it = sCubeTexSlots.find(dTex);
+		if (it != sCubeTexSlots.end()) {
+			outSlot = it->second;
+			sTexCacheHits++;
+			return outSlot != 0u;
+		}
+		sTexRegCalls++;
+		const HRESULT hr = sBindless2->RegisterCubeTexture(dTex, FALSE, &outSlot);
+		if (FAILED(hr) || outSlot == 0u) {
+			static int sCubeFailLogs = 0;
+			if (sCubeFailLogs < 8) {
+				sCubeFailLogs++;
+				Logger::Log("UNOFFICIAL GpuDrivenWorld: RegisterCubeTexture failed hr=0x%08X slot=%u tex=%s", (unsigned)hr, (unsigned)outSlot, tex->ddsPath1 ? tex->ddsPath1 : "?");
+			}
+			outSlot = 0u;
+			return false;
+		}
+		sCubeTexSlots[dTex] = outSlot;
+		sCubeSlotCount = (UInt32)sCubeTexSlots.size();
+		return true;
+	}
+
 	bool RegisterRawTexture(IDirect3DTexture9* tex, UINT& outSlot) {
 		outSlot = 0;
 		if (!tex || !sBindless) return false;
@@ -3468,7 +3517,8 @@ namespace {
 				sCompanionFogClaimed++;
 			} else if (skipEnvPass && GpuWorldEligibility::IsCompanionEnvPass(cp->passEnum)) {
 				const UInt32 flags = prop->ulFlags[0];
-				if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) == 0u) {
+				if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) == 0u &&
+					!EyeMesh::Is(prop)) {
 					sClaimedPasses.Insert(cp);
 					sCompanionEnvClaimed++;
 				}
@@ -3674,8 +3724,14 @@ namespace {
 
 		const bool hasRmaos = (matInfo.rmaosTex != nullptr);
 		const bool useEnvMap = isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
-		// Keep legacy 0x248 cubemap pass only when neither _rmaos nor FromGameData PBR env shading handles it.
-		outNeedsLegacyEnvPass = isEnvMapped && !hasRmaos && !useEnvMap;
+		const bool hasVColorInit = (fl1 & BSShaderProperty::Vertex_Colors) != 0u;
+		UINT envCubeSlot = 0u;
+		bool wantsLegacyEnv = false;
+		if (isEnvMapped && !hasRmaos && !useEnvMap && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
+			wantsLegacyEnv = RegisterCubeSourceTexture(*tex[4], envCubeSlot);
+		}
+		// Keep legacy 0x248 cubemap pass only when neither _rmaos, FromGameData PBR, nor bindless cube handles it.
+		outNeedsLegacyEnvPass = isEnvMapped && !hasRmaos && !useEnvMap && !wantsLegacyEnv;
 		bool isParallax = false;
 		if (!GpuWorldEligibility::ResolveParallaxState(wantParallax, false, isStaticDecal, (tex[3] && *tex[3]), isParallax))
 			return false;
@@ -3686,13 +3742,19 @@ namespace {
 		if (rawGlowTex && !RegisterSourceTexture(rawGlowTex, glowSlot)) return false;
 		if (hasRmaos && !RegisterRawTexture(matInfo.rmaosTex, rmaosSlot)) return false;
 		if (isParallax && !RegisterSourceTexture(*tex[3], parallaxSlot)) return false;
-		if ((useEnvMap || matInfo.metalMode == 2u) && tex[5] && *tex[5] && !RegisterSourceTexture(*tex[5], envMaskSlot)) return false;
+		if ((useEnvMap || wantsLegacyEnv || matInfo.metalMode == 2u) && tex[5] && *tex[5] && !RegisterSourceTexture(*tex[5], envMaskSlot)) return false;
 
 		UInt32 bMeshes = kMeshBudgetCount, bBytes = kMeshBudgetBytes;
 		const CachedMesh* mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, bMeshes, bBytes, true);
 		if (!mesh || mesh->indexCount < 3u) return false;
 
-		const auto matDesc = MaterialResolver::BuildGpuDesc(matInfo.resolved, matInfo.globals, rmaosSlot, envMaskSlot, 0u);
+		auto matDesc = MaterialResolver::BuildGpuDesc(matInfo.resolved, matInfo.globals, rmaosSlot, envMaskSlot, 0u);
+		if (wantsLegacyEnv) {
+			matDesc.flags |= MaterialResolver::kMatFlagLegacyEnv;
+			matDesc.extSlot0 = envCubeSlot;
+			matDesc.extSlot1 = hasVColorInit ? 2u : 0u;
+			matDesc.extVal0  = std::clamp(pp->fEnvMapScale, 0.0f, 16.0f);
+		}
 		const UInt32 matIdx = AllocOuterMaterial(matDesc);
 		if (matIdx == 0u && sOuterMatDescs.size() >= kMaxOuterMaterials) return false;
 
@@ -3774,7 +3836,7 @@ namespace {
 		std::memcpy(outRaw.data, &inst, sizeof(GpuWorldInstance));
 		outIdxCount = mesh->indexCount;
 		outSpec = isSpecular;
-		outHasRmaos = hasRmaos || useEnvMap; // carries skipEnvPass for ClaimCompanionPasses
+		outHasRmaos = hasRmaos || useEnvMap || wantsLegacyEnv; // carries skipEnvPass for ClaimCompanionPasses
 		outCastsShadow = !isStaticDecal;
 		if (outTexSlots) {
 			outTexSlots[0] = diffSlot;
@@ -4034,6 +4096,11 @@ namespace {
 		const bool hasRmaos = (matInfo.rmaosTex != nullptr);
 		const bool hasCoat  = (matInfo.coatTex != nullptr);
 		const bool useEnvMap = isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
+		UINT envCubeSlot = 0u;
+		bool wantsLegacyEnv = false;
+		if (isEnvMapped && !hasRmaos && !useEnvMap && !isSkinned && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
+			wantsLegacyEnv = RegisterCubeSourceTexture(*tex[4], envCubeSlot);
+		}
 		bool isParallax = false;
 		if (!GpuWorldEligibility::ResolveParallaxState(wantParallax, isSkinned, isStaticDecal, (tex[3] && *tex[3]), isParallax))
 			return FailPass(FbParallax);
@@ -4050,7 +4117,7 @@ namespace {
 		if (isParallax) {
 			if (!RegisterSourceTexture(*tex[3], parallaxSlot)) return FailPass(FbTexReg);
 		}
-		if ((useEnvMap || matInfo.metalMode == 2u) && tex[5] && *tex[5]) {
+		if ((useEnvMap || wantsLegacyEnv || matInfo.metalMode == 2u) && tex[5] && *tex[5]) {
 			if (!RegisterSourceTexture(*tex[5], envMaskSlot)) return FailPass(FbTexReg);
 		}
 
@@ -4164,7 +4231,13 @@ namespace {
 
 		// Mark claimed object and allocate inner material only after all early fallbacks succeed
 		if (!DeferredRenderer::Marked(g, true)) return FailPass(FbCapOrMark);
-		const auto matDesc = MaterialResolver::BuildGpuDesc(matInfo.resolved, matInfo.globals, rmaosSlot, envMaskSlot, coatSlot);
+		auto matDesc = MaterialResolver::BuildGpuDesc(matInfo.resolved, matInfo.globals, rmaosSlot, envMaskSlot, coatSlot);
+		if (wantsLegacyEnv) {
+			matDesc.flags |= MaterialResolver::kMatFlagLegacyEnv;
+			matDesc.extSlot0 = envCubeSlot;
+			matDesc.extSlot1 = hasVColor ? 2u : 0u;
+			matDesc.extVal0  = std::clamp(pp->fEnvMapScale, 0.0f, 16.0f);
+		}
 		inst.matParams2[1] = (float)AllocInnerMaterial(matDesc);
 		if (DeferredRenderer::PlainOf)
 			*DeferredRenderer::PlainOf = !isSpecular && !DeferredRenderer::SheenCompiled();
@@ -4222,7 +4295,7 @@ namespace {
 		}
 
 		sClaimedPasses.Insert(pass);
-		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap);
+		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap || wantsLegacyEnv);
 		if (passId >= 0xD7u && passId <= 0xFAu) sClaimedAdGeom.Insert(g);
 		if (passId >= 0x17Fu && passId <= 0x1BAu) sClaimedL30Geom.Insert(g);
 		sClaimedCount++;
@@ -5608,6 +5681,10 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	frame.pbrMetal[1] = pbr ? pbr->Constants.Metal.y      : 0.0f;
 	frame.pbrMetal[2] = pbr ? pbr->Constants.Metal.z      : 0.15f;
 	frame.pbrMetal[3] = pbr ? pbr->Constants.Metal.w      : 0.35f;
+	frame.legacyEnvParams[0] = pbr ? pbr->Constants.Env.x : 1.0f;
+	frame.legacyEnvParams[1] = pbr ? pbr->Constants.Env.y : 1.0f;
+	frame.legacyEnvParams[2] = pbr ? pbr->Constants.Env.z : 1.0f;
+	frame.legacyEnvParams[3] = pbr ? (1.0f + pbr->Constants.Env.w) : 1.0f;
 
 	const TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
 	const float mipBias = taa ? (std::clamp)(taa->WorldMipBias(), -3.0f, 0.0f) : 0.0f;
@@ -8766,6 +8843,10 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sReadback);
 	OuterRingLod::Shutdown();
 	if (sBindless) sBindless->ResetTextures();
+	DxvkCompute::Drop(sBindless2);
+	sBindlessCubeReady = false;
+	sCubeTexSlots.clear();
+	sCubeSlotCount = 0u;
 	DxvkCompute::Drop(sBindless);
 	DxvkCompute::Drop(sAssetExt);
 	DxvkCompute::Drop(sAsset2);
@@ -8859,12 +8940,22 @@ void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 		QueueRetireBindlessSlot(slot);
 		Ring0World::InvalidateCellsUsingSlot(slot);
 	}
+	auto cit = sCubeTexSlots.find(dTex);
+	if (cit != sCubeTexSlots.end()) {
+		const UINT slot = cit->second;
+		sCubeTexSlots.erase(cit);
+		sCubeSlotCount = (UInt32)sCubeTexSlots.size();
+		if (sBindless2) sBindless2->UnregisterCubeSlot(slot);
+		Ring0World::InvalidateAll();
+	}
 	if (changed) UpdateLiveTexSlots();
 }
 
 void ResetBindlessForTrim() {
 	if (!sBindless) return;
 	sBindless->ResetTextures();
+	sCubeTexSlots.clear();
+	sCubeSlotCount = 0u;
 	sSourceTexSlots.clear();
 	sGrassNormalTexSlots.clear();
 	sSteadyTexSlots.clear();

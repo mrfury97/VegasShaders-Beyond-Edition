@@ -87,14 +87,16 @@ struct GpuWorldFrame {
     vec4  terrainVarExtra; // TESR_TerrainVariationExtra: x=normalMapsOn
     vec4  parallaxData;    // TESR_ParallaxData: x=heightScale (0 off), y=pbrOn, z=0, w=parallaxLite
     vec4  outerDelta;      // xyz = curCam - anchor, w = applyDelta (>0.5 applies outerDelta even when camWorldPos.w <= 0.5, used by Ring-0)
-    vec4  pbrMetal;        // TESR_PBRMetal (x=worldStrength, y=worldGreyMetal, z=colourStart, w=colourEnd) (total 1152 bytes)
+    vec4  pbrMetal;        // TESR_PBRMetal (x=worldStrength, y=worldGreyMetal, z=colourStart, w=colourEnd)
+    vec4  legacyEnvParams; // TESR_PBREnv (x=Lighting, y=Strength, z=WithMetal, w=1+Reflectivity) (total 1168 bytes)
 };
 
-// Canonical GPU material descriptor (std430, 48 bytes = 3 x 16B, matching C++ MaterialResolver::GpuMaterialDesc)
+// Canonical GPU material descriptor (std430, 64 bytes = 4 x 16B, matching C++ MaterialResolver::GpuMaterialDesc)
 struct GpuMaterialDesc {
     uvec4 meta; // x=rmaosSlot, y=envMaskSlot, z=coatSlot, w=flags | (metalMode << 8)
     vec4  pbr0; // x=roughMin, y=roughMax, z=metalStrength, w=envScale
     vec4  pbr1; // x=envNoMask, y=rmaosAoStr, z=reflMult, w=clearcoat
+    uvec4 env;  // x=extSlot0 (cubeSlot|fg0), y=extSlot1 (envFlags|fg1), z=floatBits(extVal0), w=extSlot2 (skSlot)
 };
 
 #define GW_MAT_HAS_RULE           0x0001u
@@ -104,6 +106,9 @@ struct GpuMaterialDesc {
 #define GW_MAT_RULE_REFLECTIVE    0x0010u
 #define GW_MAT_HAS_COAT           0x0020u
 #define GW_MAT_UNLIT              0x0040u
+#define GW_MAT_LEGACY_ENV         0x0080u
+#define GW_MAT_SKIN               0x1000u
+#define GW_MAT_FACEGEN            0x2000u
 
 // geom.w flags:
 // bit 0: twoSided

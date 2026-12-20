@@ -1,0 +1,577 @@
+From 06217f91f7b9f0fa2e3990c67723036698e92741 Mon Sep 17 00:00:00 2001
+From: mrfury97 <mrfury97@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:35:44 +1300
+Subject: [PATCH] NVR extension 1.10-bindless-cubemaps: set 0 binding 2
+ textureCube[] (ID3D9NvrExtBindless2)
+
+---
+ src/d3d9/d3d9_device.cpp       |   5 +
+ src/d3d9/d3d9_nvr_bindless.cpp | 263 +++++++++++++++++++++++++++++++--
+ src/d3d9/d3d9_nvr_bindless.h   |  28 +++-
+ src/d3d9/d3d9_nvr_ext.cpp      |  20 ++-
+ src/d3d9/d3d9_nvr_ext.h        |   2 +
+ src/d3d9/d3d9_nvr_ext_api.h    |  24 +++
+ 6 files changed, 328 insertions(+), 14 deletions(-)
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index b9efcacb..c5f33018 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -222,6 +222,11 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(ID3D9NvrExtBindless2)) {
++      *ppvObject = ref(m_nvrExt.EnsureBindless2());
++      return S_OK;
++    }
++
+     if (riid == __uuidof(ID3D9NvrExtHdr)) {
+       *ppvObject = ref(&m_nvrExtHdr);
+       return S_OK;
+diff --git a/src/d3d9/d3d9_nvr_bindless.cpp b/src/d3d9/d3d9_nvr_bindless.cpp
+index 6d1da209..74ba0924 100755
+--- a/src/d3d9/d3d9_nvr_bindless.cpp
++++ b/src/d3d9/d3d9_nvr_bindless.cpp
+@@ -229,6 +229,17 @@ namespace dxvk {
+     }
+     m_csRetiredPins.clear();
+     m_hasCsRetiredPins.store(false, std::memory_order_relaxed);
++    for (auto& cs : m_csCubeSlots) {
++      if (cs.image != nullptr)
++        cs.image->decBindlessPin();
++    }
++    m_csCubeSlots.clear();
++    for (auto& rp : m_csCubeRetiredPins) {
++      if (rp.image != nullptr)
++        rp.image->decBindlessPin();
++    }
++    m_csCubeRetiredPins.clear();
++    m_hasCsCubeRetiredPins.store(false, std::memory_order_relaxed);
+ 
+     if (m_vkd != nullptr) {
+       for (uint32_t i = 0u; i < kSamplerCount; i++) {
+@@ -293,7 +304,10 @@ namespace dxvk {
+     }
+ 
+     uint32_t cap = std::min(8192u, maxSampled > 64u ? maxSampled - 64u : maxSampled);
++    uint32_t availCube = (maxSampled > cap + 64u) ? (maxSampled - cap - 64u) : 0u;
++    uint32_t cubeCap = std::min(1024u, availCube);
+     m_info.MaxTextures = cap;
++    m_maxCubeTextures = cubeCap;
+ 
+     struct SmpSpec { VkFilter minMag; VkSamplerMipmapMode mip; VkSamplerAddressMode addrU; VkSamplerAddressMode addrV; VkBool32 aniso; float maxLod; };
+     const SmpSpec specs[kSamplerCount] = {
+@@ -337,7 +351,8 @@ namespace dxvk {
+       }
+     }
+ 
+-    VkDescriptorSetLayoutBinding s0Bindings[2] = { };
++    uint32_t s0BindCount = (cubeCap > 0u) ? 3u : 2u;
++    VkDescriptorSetLayoutBinding s0Bindings[3] = { };
+     s0Bindings[0].binding         = 0u;
+     s0Bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLER;
+     s0Bindings[0].descriptorCount = kSamplerCount;
+@@ -348,19 +363,25 @@ namespace dxvk {
+     s0Bindings[1].descriptorCount = cap;
+     s0Bindings[1].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+ 
+-    VkDescriptorBindingFlags s0Flags[2] = {
++    s0Bindings[2].binding         = 2u;
++    s0Bindings[2].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    s0Bindings[2].descriptorCount = cubeCap > 0u ? cubeCap : 1u;
++    s0Bindings[2].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
++
++    VkDescriptorBindingFlags s0Flags[3] = {
+       0u,
++      VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT
+     };
+ 
+     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+-    s0FlagInfo.bindingCount  = 2u;
++    s0FlagInfo.bindingCount  = s0BindCount;
+     s0FlagInfo.pBindingFlags = s0Flags;
+ 
+     VkDescriptorSetLayoutCreateInfo s0Lci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+     s0Lci.pNext        = &s0FlagInfo;
+     s0Lci.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+-    s0Lci.bindingCount = 2u;
++    s0Lci.bindingCount = s0BindCount;
+     s0Lci.pBindings    = s0Bindings;
+ 
+     if (m_vkd->vkCreateDescriptorSetLayout(m_vkd->device(), &s0Lci, nullptr, &m_set0Layout) != VK_SUCCESS) {
+@@ -370,7 +391,7 @@ namespace dxvk {
+ 
+     VkDescriptorPoolSize s0Sizes[2] = {
+       { VK_DESCRIPTOR_TYPE_SAMPLER, kSamplerCount },
+-      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, cap },
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, cap + cubeCap },
+     };
+     VkDescriptorPoolCreateInfo s0Pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+     s0Pci.flags         = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+@@ -621,6 +642,118 @@ namespace dxvk {
+     return D3D_OK;
+   }
+ 
++  void STDMETHODCALLTYPE D3D9NvrBindless::GetBindlessCubeInfo(UINT* pMaxCubeTextures) {
++    if (!pMaxCubeTextures)
++      return;
++    D3D9DeviceLock lock = m_device->LockDevice();
++    if (!EnsureInitialized()) {
++      *pMaxCubeTextures = 0u;
++      return;
++    }
++    *pMaxCubeTextures = m_maxCubeTextures;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrBindless::RegisterCubeTexture(IUnknown* pCubeTexture, BOOL Srgb, UINT* pSlot) {
++    if (!pSlot)
++      return E_POINTER;
++    *pSlot = 0u;
++
++    D3D9DeviceLock lock = m_device->LockDevice();
++    if (!EnsureInitialized() || m_maxCubeTextures == 0u)
++      return D3DERR_NOTAVAILABLE;
++
++    D3D9NvrExt::TextureRef ref;
++    if (!D3D9NvrExt::ResolveTexture(pCubeTexture, 0u, 0u, ref))
++      return D3DERR_INVALIDCALL;
++
++    const auto& desc = *ref.texture->Desc();
++    if (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_DYNAMIC))
++      return D3DERR_INVALIDCALL;
++
++    const bool hasOverride = ref.texture->HasNvrOverride();
++    const bool didUpload = hasOverride ? false : m_ext->UploadAndGenMipsExt(ref.texture);
++
++    Rc<DxvkImage> image = ref.texture->GetEffectiveImage();
++    const Rc<DxvkImageView>& sampleView = ref.texture->GetSampleView(Srgb != FALSE);
++    if (image == nullptr || sampleView == nullptr)
++      return D3DERR_INVALIDCALL;
++    if (image->info().type != VK_IMAGE_TYPE_2D || image->info().numLayers != 6u)
++      return D3DERR_INVALIDCALL;
++
++    std::lock_guard<std::mutex> texLock(m_texMutex);
++    const TextureKey key { image.ptr(), Srgb != FALSE };
++    auto it = m_cubeToSlot.find(key);
++    if (it != m_cubeToSlot.end()) {
++      if (didUpload && it->second < m_cubeSlots.size() && m_cubeSlots[it->second].slot != 0u)
++        m_pendingCubeTransitions.push_back(m_cubeSlots[it->second]);
++      *pSlot = it->second;
++      return D3D_OK;
++    }
++
++    DxvkImageViewKey vk = { };
++    vk.format   = sampleView->info().format;
++    vk.aspects  = VK_IMAGE_ASPECT_COLOR_BIT;
++    vk.mipCount = std::min<uint32_t>(sampleView->info().mipCount, image->info().mipLevels);
++    vk.viewType          = VK_IMAGE_VIEW_TYPE_CUBE;
++    vk.mipIndex          = 0u;
++    vk.layerIndex        = 0u;
++    vk.layerCount        = 6u;
++    vk.usage             = VK_IMAGE_USAGE_SAMPLED_BIT;
++    vk.allowTypeMismatch = VK_FALSE;
++    vk.layout            = image->pickLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++
++    Rc<DxvkImageView> view = image->createView(vk);
++    if (view == nullptr)
++      return D3DERR_INVALIDCALL;
++
++    uint32_t slot = 0u;
++    if (!m_freeCubeSlots.empty()) {
++      slot = m_freeCubeSlots.back();
++      m_freeCubeSlots.pop_back();
++    } else {
++      if (m_nextCubeSlot >= m_maxCubeTextures)
++        return D3DERR_OUTOFVIDEOMEMORY;
++      slot = m_nextCubeSlot++;
++    }
++
++    if (slot >= m_cubeSlots.size())
++      m_cubeSlots.resize(slot + 1u);
++
++    m_cubeSlots[slot] = RegisteredSlot { image, view, vk.layout, slot };
++    m_pendingCubeTransitions.push_back(m_cubeSlots[slot]);
++    m_cubeToSlot.emplace(key, slot);
++
++    *pSlot = slot;
++    return D3D_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9NvrBindless::UnregisterCubeSlot(UINT Slot) {
++    D3D9DeviceLock lock = m_device->LockDevice();
++    if (!m_initialized)
++      return D3D_OK;
++
++    std::lock_guard<std::mutex> texLock(m_texMutex);
++    if (Slot == 0u || Slot >= m_cubeSlots.size() || m_cubeSlots[Slot].slot == 0u)
++      return D3DERR_INVALIDCALL;
++
++    for (auto it = m_cubeToSlot.begin(); it != m_cubeToSlot.end(); ++it) {
++      if (it->second == Slot) {
++        m_cubeToSlot.erase(it);
++        break;
++      }
++    }
++
++    m_retiredCubeSlots.push_back(RetiredSlot {
++      std::move(m_cubeSlots[Slot].image),
++      std::move(m_cubeSlots[Slot].view),
++      Slot,
++      m_presentEpoch
++    });
++    m_cubeSlots[Slot] = RegisteredSlot { };
++    m_pendingCubeClears.push_back(Slot);
++    return D3D_OK;
++  }
++
+   void D3D9NvrBindless::OnPresent() {
+     if (!m_initialized)
+       return;
+@@ -638,8 +771,17 @@ namespace dxvk {
+           i++;
+         }
+       }
++      for (size_t i = 0u; i < m_retiredCubeSlots.size(); ) {
++        if (m_presentEpoch - m_retiredCubeSlots[i].epoch >= 6u) {
++          m_freeCubeSlots.push_back(m_retiredCubeSlots[i].slot);
++          m_retiredCubeSlots[i] = std::move(m_retiredCubeSlots.back());
++          m_retiredCubeSlots.pop_back();
++        } else {
++          i++;
++        }
++      }
+     }
+-    if (m_hasCsRetiredPins.load(std::memory_order_acquire)) {
++    if (m_hasCsRetiredPins.load(std::memory_order_acquire) || m_hasCsCubeRetiredPins.load(std::memory_order_acquire)) {
+       m_ext->EmitCsExt([this, nowEpoch] (DxvkContext*) {
+         for (size_t i = 0u; i < m_csRetiredPins.size(); ) {
+           if (nowEpoch - m_csRetiredPins[i].epoch >= 6u) {
+@@ -653,6 +795,18 @@ namespace dxvk {
+         }
+         if (m_csRetiredPins.empty())
+           m_hasCsRetiredPins.store(false, std::memory_order_release);
++        for (size_t i = 0u; i < m_csCubeRetiredPins.size(); ) {
++          if (nowEpoch - m_csCubeRetiredPins[i].epoch >= 6u) {
++            if (m_csCubeRetiredPins[i].image != nullptr)
++              m_csCubeRetiredPins[i].image->decBindlessPin();
++            m_csCubeRetiredPins[i] = std::move(m_csCubeRetiredPins.back());
++            m_csCubeRetiredPins.pop_back();
++          } else {
++            i++;
++          }
++        }
++        if (m_csCubeRetiredPins.empty())
++          m_hasCsCubeRetiredPins.store(false, std::memory_order_release);
+       });
+     }
+   }
+@@ -680,6 +834,18 @@ namespace dxvk {
+     }
+     m_csRetiredPins.clear();
+     m_hasCsRetiredPins.store(false, std::memory_order_release);
++    for (auto& cs : m_csCubeSlots) {
++      if (cs.image != nullptr)
++        cs.image->decBindlessPin();
++    }
++    m_csCubeSlots.clear();
++    m_csActiveCubeSlots.clear();
++    for (auto& rp : m_csCubeRetiredPins) {
++      if (rp.image != nullptr)
++        rp.image->decBindlessPin();
++    }
++    m_csCubeRetiredPins.clear();
++    m_hasCsCubeRetiredPins.store(false, std::memory_order_release);
+     m_csTrackedCmdSeq = 0u;
+ 
+     std::lock_guard<std::mutex> texLock(m_texMutex);
+@@ -691,6 +857,14 @@ namespace dxvk {
+     m_slots.clear();
+     m_slots.resize(1u);
+     m_nextSlot = 1u;
++    m_pendingCubeTransitions.clear();
++    m_pendingCubeClears.clear();
++    m_freeCubeSlots.clear();
++    m_retiredCubeSlots.clear();
++    m_cubeToSlot.clear();
++    m_cubeSlots.clear();
++    m_cubeSlots.resize(1u);
++    m_nextCubeSlot = 1u;
+     return D3D_OK;
+   }
+ 
+@@ -903,11 +1077,15 @@ namespace dxvk {
+ 
+     std::vector<RegisteredSlot> pendingTex;
+     std::vector<uint32_t> pendingClears;
++    std::vector<RegisteredSlot> pendingCube;
++    std::vector<uint32_t> pendingCubeClears;
+     uint32_t clearEpoch = 0u;
+     {
+       std::lock_guard<std::mutex> texLock(m_texMutex);
+       pendingTex.swap(m_pendingTransitions);
+       pendingClears.swap(m_pendingClears);
++      pendingCube.swap(m_pendingCubeTransitions);
++      pendingCubeClears.swap(m_pendingCubeClears);
+       clearEpoch = m_presentEpoch;
+     }
+ 
+@@ -946,6 +1124,8 @@ namespace dxvk {
+       cPushData     = pushData,
+       cPendingTex   = std::move(pendingTex),
+       cPendingClear = std::move(pendingClears),
++      cPendingCube  = std::move(pendingCube),
++      cPendingCubeClear = std::move(pendingCubeClears),
+       cClearEpoch   = clearEpoch
+     ] (DxvkContext* ctx) {
+       DxvkContextState savedState = ctx->nvrGetState();
+@@ -971,12 +1151,13 @@ namespace dxvk {
+       layoutTracks.reserve(cPendingTex.size() + NVR_EXT_MAX_TARGETS + 1u);
+ 
+       struct PendingWrite {
++        uint32_t              binding;
+         uint32_t              slot;
+         VkDescriptorImageInfo info;
+       };
+       std::vector<PendingWrite> pendingWrites;
+       std::vector<VkWriteDescriptorSet> texWrites;
+-      pendingWrites.reserve(cPendingTex.size());
++      pendingWrites.reserve(cPendingTex.size() + cPendingCube.size());
+ 
+       auto ensureImageLayout = [&](const Rc<DxvkImage>& img, const VkImageSubresourceRange& rng, VkImageLayout expectedLayout) {
+         for (uint32_t m = 0u; m < rng.levelCount; m++) {
+@@ -1026,7 +1207,7 @@ namespace dxvk {
+           VkDescriptorImageInfo ii = { };
+           ii.imageView   = h;
+           ii.imageLayout = pt.expectedLayout;
+-          pendingWrites.push_back(PendingWrite { pt.slot, ii });
++          pendingWrites.push_back(PendingWrite { 1u, pt.slot, ii });
+ 
+           if (pt.slot >= m_csSlots.size())
+             m_csSlots.resize(pt.slot + 1u);
+@@ -1045,6 +1226,51 @@ namespace dxvk {
+         ctx->nvrTrack(pt.view);
+       }
+ 
++      for (uint32_t clearSlot : cPendingCubeClear) {
++        if (clearSlot < m_csCubeSlots.size()) {
++          uint32_t actIdx = m_csCubeSlots[clearSlot].activeIdx;
++          if (actIdx < m_csActiveCubeSlots.size() && m_csActiveCubeSlots[actIdx] == clearSlot) {
++            uint32_t backSlot = m_csActiveCubeSlots.back();
++            m_csActiveCubeSlots[actIdx] = backSlot;
++            m_csActiveCubeSlots.pop_back();
++            if (backSlot != clearSlot && backSlot < m_csCubeSlots.size())
++              m_csCubeSlots[backSlot].activeIdx = actIdx;
++          }
++          if (m_csCubeSlots[clearSlot].image != nullptr) {
++            m_csCubeRetiredPins.push_back(CsRetiredPin { std::move(m_csCubeSlots[clearSlot].image), cClearEpoch });
++            m_hasCsCubeRetiredPins.store(true, std::memory_order_release);
++          }
++          m_csCubeSlots[clearSlot] = CsBoundSlot { };
++        }
++      }
++
++      for (const auto& pt : cPendingCube) {
++        if (pt.image == nullptr || pt.view == nullptr)
++          continue;
++        VkImageView h = pt.view->handle();
++        if (pt.slot > 0u && h != VK_NULL_HANDLE) {
++          VkDescriptorImageInfo ii = { };
++          ii.imageView   = h;
++          ii.imageLayout = pt.expectedLayout;
++          pendingWrites.push_back(PendingWrite { 2u, pt.slot, ii });
++
++          if (pt.slot >= m_csCubeSlots.size())
++            m_csCubeSlots.resize(pt.slot + 1u);
++          if (m_csCubeSlots[pt.slot].image != nullptr)
++            m_csCubeSlots[pt.slot].image->decBindlessPin();
++          pt.image->incBindlessPin();
++          uint32_t actIdx = m_csCubeSlots[pt.slot].activeIdx;
++          if (actIdx == UINT32_MAX) {
++            actIdx = uint32_t(m_csActiveCubeSlots.size());
++            m_csActiveCubeSlots.push_back(pt.slot);
++          }
++          m_csCubeSlots[pt.slot] = CsBoundSlot { pt.image, pt.view, h, pt.expectedLayout, pt.slot, actIdx };
++        }
++        ensureImageLayout(pt.image, pt.view->imageSubresources(), pt.expectedLayout);
++        ctx->nvrTrackResource(pt.image, DxvkAccess::Read);
++        ctx->nvrTrack(pt.view);
++      }
++
+       const uint64_t cmdSeq = ctx->nvrCmdListSeq();
+       if (cmdSeq != m_csTrackedCmdSeq) {
+         for (uint32_t slotIdx : m_csActiveSlots) {
+@@ -1058,7 +1284,24 @@ namespace dxvk {
+             VkDescriptorImageInfo ii = { };
+             ii.imageView   = curH;
+             ii.imageLayout = cs.expectedLayout;
+-            pendingWrites.push_back(PendingWrite { cs.slot, ii });
++            pendingWrites.push_back(PendingWrite { 1u, cs.slot, ii });
++            cs.writtenView = curH;
++            ensureImageLayout(cs.image, cs.view->imageSubresources(), cs.expectedLayout);
++            ctx->nvrTrack(cs.view);
++          }
++        }
++        for (uint32_t slotIdx : m_csActiveCubeSlots) {
++          CsBoundSlot& cs = m_csCubeSlots[slotIdx];
++          if (cs.slot == 0u || cs.image == nullptr || cs.view == nullptr)
++            continue;
++          ctx->nvrTrackResource(cs.image, DxvkAccess::Read);
++          VkImageView curH = cs.view->handle();
++          if (curH != VK_NULL_HANDLE && curH != cs.writtenView) {
++            Logger::warn(str::format("NVR bindless: cube slot ", cs.slot, " image view changed after pin; updating descriptor"));
++            VkDescriptorImageInfo ii = { };
++            ii.imageView   = curH;
++            ii.imageLayout = cs.expectedLayout;
++            pendingWrites.push_back(PendingWrite { 2u, cs.slot, ii });
+             cs.writtenView = curH;
+             ensureImageLayout(cs.image, cs.view->imageSubresources(), cs.expectedLayout);
+             ctx->nvrTrack(cs.view);
+@@ -1073,7 +1316,7 @@ namespace dxvk {
+           VkWriteDescriptorSet& w = texWrites[i];
+           w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+           w.dstSet          = m_set0;
+-          w.dstBinding      = 1u;
++          w.dstBinding      = pendingWrites[i].binding;
+           w.dstArrayElement = pendingWrites[i].slot;
+           w.descriptorCount = 1u;
+           w.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+diff --git a/src/d3d9/d3d9_nvr_bindless.h b/src/d3d9/d3d9_nvr_bindless.h
+index dfbe7b9e..dba00f8c 100755
+--- a/src/d3d9/d3d9_nvr_bindless.h
++++ b/src/d3d9/d3d9_nvr_bindless.h
+@@ -78,7 +78,7 @@ namespace dxvk {
+     Rc<D3D9NvrBindlessPipeState> m_state;
+   };
+ 
+-  class D3D9NvrBindless final : public ID3D9NvrExtBindless {
++  class D3D9NvrBindless final : public ID3D9NvrExtBindless, public ID3D9NvrExtBindless2 {
+   public:
+     explicit D3D9NvrBindless(D3D9DeviceEx* pDevice, D3D9NvrExt* pExt);
+     ~D3D9NvrBindless();
+@@ -102,6 +102,18 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE UnregisterBindlessSlot(
+             UINT                    Slot);
+ 
++    // 1.10-bindless-cubemaps: ID3D9NvrExtBindless2
++    void STDMETHODCALLTYPE GetBindlessCubeInfo(
++            UINT*                   pMaxCubeTextures);
++
++    HRESULT STDMETHODCALLTYPE RegisterCubeTexture(
++            IUnknown*               pCubeTexture,
++            BOOL                    Srgb,
++            UINT*                   pSlot);
++
++    HRESULT STDMETHODCALLTYPE UnregisterCubeSlot(
++            UINT                    Slot);
++
+     void OnPresent();
+ 
+     HRESULT STDMETHODCALLTYPE ResetTextures();
+@@ -206,6 +218,20 @@ namespace dxvk {
+     uint64_t              m_csTrackedCmdSeq = 0u;
+     uint32_t              m_nextSlot = 1u;
+     uint32_t              m_presentEpoch = 0u;
++
++    // 1.10-bindless-cubemaps: set 0 binding 2 (textureCube u_cubes[])
++    uint32_t                    m_maxCubeTextures = 0u;
++    std::unordered_map<TextureKey, uint32_t, TextureKeyHash> m_cubeToSlot;
++    std::vector<RegisteredSlot> m_cubeSlots;
++    std::vector<RegisteredSlot> m_pendingCubeTransitions;
++    std::vector<uint32_t>       m_pendingCubeClears;
++    std::vector<uint32_t>       m_freeCubeSlots;
++    std::vector<RetiredSlot>    m_retiredCubeSlots;
++    std::vector<CsBoundSlot>    m_csCubeSlots;
++    std::vector<uint32_t>       m_csActiveCubeSlots;
++    std::vector<CsRetiredPin>   m_csCubeRetiredPins;
++    std::atomic<bool>           m_hasCsCubeRetiredPins = { false };
++    uint32_t                    m_nextCubeSlot = 1u;
+   };
+ 
+ }
+diff --git a/src/d3d9/d3d9_nvr_ext.cpp b/src/d3d9/d3d9_nvr_ext.cpp
+index 8bd0e9b9..6ad93c50 100644
+--- a/src/d3d9/d3d9_nvr_ext.cpp
++++ b/src/d3d9/d3d9_nvr_ext.cpp
+@@ -245,15 +245,29 @@ namespace dxvk {
+ 
+     // 1.9-gpuworld: bindless textures + indirect count into GBufferV2
+     if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtBindless)) {
+-      if (!m_bindless)
+-        m_bindless = std::make_unique<D3D9NvrBindless>(m_device, this);
+-      *ppvObject = ref(static_cast<ID3D9NvrExtBindless*>(m_bindless.get()));
++      *ppvObject = ref(static_cast<ID3D9NvrExtBindless*>(EnsureBindless()));
++      return S_OK;
++    }
++
++    // 1.10-bindless-cubemaps: set 0 binding 2 (textureCube u_cubes[])
++    if (ppvObject != nullptr && riid == __uuidof(ID3D9NvrExtBindless2)) {
++      *ppvObject = ref(static_cast<ID3D9NvrExtBindless2*>(EnsureBindless()));
+       return S_OK;
+     }
+ 
+     return m_device->QueryInterface(riid, ppvObject);
+   }
+ 
++  D3D9NvrBindless* D3D9NvrExt::EnsureBindless() {
++    if (!m_bindless)
++      m_bindless = std::make_unique<D3D9NvrBindless>(m_device, this);
++    return m_bindless.get();
++  }
++
++  ID3D9NvrExtBindless2* D3D9NvrExt::EnsureBindless2() {
++    return static_cast<ID3D9NvrExtBindless2*>(EnsureBindless());
++  }
++
+ 
+   void STDMETHODCALLTYPE D3D9NvrExt::GetInfo(NVR_EXT_INFO* pInfo) {
+     if (pInfo == nullptr)
+diff --git a/src/d3d9/d3d9_nvr_ext.h b/src/d3d9/d3d9_nvr_ext.h
+index b576e002..b939a001 100644
+--- a/src/d3d9/d3d9_nvr_ext.h
++++ b/src/d3d9/d3d9_nvr_ext.h
+@@ -443,6 +443,8 @@ namespace dxvk {
+             NVR_EXT_VRAM_STATS*             pAfter);
+ 
+     friend class D3D9NvrBindless;
++    D3D9NvrBindless* EnsureBindless();
++    ID3D9NvrExtBindless2* EnsureBindless2();
+ 
+     template<typename Fn>
+     inline void EmitCsExt(Fn&& fn);
+diff --git a/src/d3d9/d3d9_nvr_ext_api.h b/src/d3d9/d3d9_nvr_ext_api.h
+index fb2efb10..cd59d6b0 100644
+--- a/src/d3d9/d3d9_nvr_ext_api.h
++++ b/src/d3d9/d3d9_nvr_ext_api.h
+@@ -1493,3 +1493,27 @@ ID3D9NvrExtAsset3 : public IUnknown {
+ #ifndef _MSC_VER
+ __CRT_UUID_DECL(ID3D9NvrExtAsset3,       0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3d);
+ #endif
++
++/**
++ * UNOFFICIAL 2026-12-20 (1.10-bindless-cubemaps): bindless textureCube[] array
++ * at set 0 binding 2 for GPU-driven legacy envmap (0x248 BSSM_2x_ENVMAP) rendering.
++ * Query ID3D9NvrExtBindless2 from ID3D9NvrExt or IDirect3DDevice9 with QueryInterface.
++ * Keeps ID3D9NvrExtBindless 100% ABI-compatible.
++ */
++MIDL_INTERFACE("6e2b0f3a-9c14-4d57-8a41-b2f0c7a9d33e")
++ID3D9NvrExtBindless2 : public IUnknown {
++  virtual void STDMETHODCALLTYPE GetBindlessCubeInfo(
++          UINT*                       pMaxCubeTextures) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE RegisterCubeTexture(
++          IUnknown*                   pCubeTexture,
++          BOOL                        Srgb,
++          UINT*                       pSlot) = 0;
++
++  virtual HRESULT STDMETHODCALLTYPE UnregisterCubeSlot(
++          UINT                        Slot) = 0;
++};
++
++#ifndef _MSC_VER
++__CRT_UUID_DECL(ID3D9NvrExtBindless2,    0x6e2b0f3a,0x9c14,0x4d57,0x8a,0x41,0xb2,0xf0,0xc7,0xa9,0xd3,0x3e);
++#endif
+-- 
+2.56.0.windows.1
+
