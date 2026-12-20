@@ -588,6 +588,7 @@ namespace {
 	UInt32                       sCompanionFogClaimed = 0u;
 	UInt32                       sCompanionEnvClaimed = 0u;
 	UInt32                       sNoLightClaimed      = 0u;
+	UInt32                       sLandFadeSkipped     = 0u;
 	UInt32                       sRing0Claimed        = 0u;
 	UInt32                       sRing0AccumSkipped   = 0u;
 	UInt32                       sRing0ShadowCascades = 0u;
@@ -4674,6 +4675,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sCompanionFogClaimed = 0u;
 	sCompanionEnvClaimed = 0u;
 	sNoLightClaimed = 0u;
+	sLandFadeSkipped = 0u;
 	sRing0Claimed = 0u;
 	if (!sRing0TickedThisFrame) {
 		sRing0Active = false;
@@ -4875,6 +4877,10 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		sRing0TickedThisFrame = false;
 	}
 
+	float landClipTmp[4] = {};
+	const bool skipLandFade = isExterior && OuterRingLod::HasRenderableData() &&
+		OuterRingLod::GetActiveTerrainClipParams(0.0f, landClipTmp) && landClipTmp[0] > 0.0f;
+
 	const UInt32 count = *(const UInt32*)(acc + 0x18C);
 	for (UInt32 r = 0; r < count && r < 2u; r++) {
 		UInt8* renderer = *(UInt8* const*)(acc + 0x174 + 4u * r);
@@ -4882,6 +4888,22 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		PassSort::PassIdNode* list = (PassSort::PassIdNode*)(renderer + 0x2C);
 		if (!list->next && !list->id) continue;
 		for (PassSort::PassIdNode* p = list; p; p = p->next) {
+			if (skipLandFade && GpuWorldEligibility::IsLandFadePassId(p->id)) {
+				UInt32 lfIdx = 0;
+				if ((UInt8)ThisCall(0x00853130, renderer + 0x0C, (UInt32)p->id, &lfIdx)) {
+					UInt8* grp = *(UInt8**)(renderer + 8) + lfIdx * 0x68u;
+					for (unsigned b = 0; b < 5u; b++) {
+						for (UInt32* node = *(UInt32**)(grp + b * 0x14u + 4u); node; node = (UInt32*)node[0]) {
+							const UInt8* pass = (const UInt8*)node[2];
+							if (pass) {
+								sClaimedPasses.Insert(pass);
+								sLandFadeSkipped++;
+							}
+						}
+					}
+				}
+				continue;
+			}
 			const bool isClaimable = IsClaimablePassId(p->id);
 			const bool isNoLight   = GpuWorldEligibility::IsClaimableNoLightPassId(p->id);
 			const bool isGrass = wantGrass && (p->id >= 0x25Cu && p->id <= 0x287u);
@@ -5335,7 +5357,7 @@ void RegisterGrassIniSetting(GameSetting* setting) {
 
 bool ShouldSkipPass(const void* pass) {
 	if (!pass) return false;
-	if (Active && sClaimedPasses.Contains(pass)) return true;
+	if ((Active || sRing0Active || sLandFadeSkipped > 0u) && sClaimedPasses.Contains(pass)) return true;
 	if (Active) {
 		const auto* rpv = (const PointShadowForward::RenderPassView*)pass;
 		if (rpv->geometry) {
@@ -8387,11 +8409,11 @@ void OnFrameEnd() {
 			FormatFlagBits(Stats.skipFl0Bits, Stats.skipFl1Bits, flBuf, sizeof(flBuf));
 			const UInt32 grassSkipsLogged = sGrassUploadSkips;
 			sGrassUploadSkips = 0u;
-			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
+			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u lfade=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
 				Stats.claimed, Stats.skinnedClaimed, Stats.skinnedParts,
 				Stats.pass1Back, Stats.pass1TwoSided, Stats.pass2Back, Stats.pass2TwoSided,
 				Stats.frustumCulled, Stats.hizOccluded,
-				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed,
+				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed, sLandFadeSkipped,
 				Stats.ring0Cells, Stats.ring0Refs, Stats.ring0WholeRefs, Stats.ring0Geoms,
 				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted,
 				Stats.ring0ShadowCascades, Stats.ring0ShadowSkipped, avgRing0Ms,
@@ -8419,6 +8441,7 @@ void OnFrameEnd() {
 }
 
 void ReleaseResources() {
+	StripCoalesce::ReleaseResources();
 	Active = false;
 	sPendingPayload = {};
 	sGrassActive = false;

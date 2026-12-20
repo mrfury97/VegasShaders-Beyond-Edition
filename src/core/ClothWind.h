@@ -47,6 +47,8 @@
 #include "ClothStatic.h"	// 2026-10-20: per-vertex weights of still cloth (mask 6: tents, flags, banners)
 #include "TestTools.h"		// NVR_TEST_TOOLS (2026-10-21 diagnostic DiagStillDraw)
 #include "LeanHooks.h"		// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): TexVerdict's tag (ForGeometry)
+#define STRIP_COALESCE_RUNTIME 1
+#include "StripCoalesce.h"
 
 namespace ClothWind {
 
@@ -1052,7 +1054,11 @@ namespace ClothWind {
 #if NVR_TEST_TOOLS
 		DiagStillDraw(device, geometry, m);
 #endif
-		if (!m || !device || !geometry || geometry->geomData != m->data) { original(renderer, geometry); return; }
+		if (!m || !device || !geometry || geometry->geomData != m->data) {
+			if (strips && device && geometry && StripCoalesce::TryDraw(device, geometry)) return;
+			original(renderer, geometry);
+			return;
+		}
 		const NiGeometryBufferData* buffer = geometry->geomData->m_pkBuffData;
 		IDirect3DVertexDeclaration9* decl = nullptr;
 		IDirect3DVertexDeclaration9* aug = nullptr;

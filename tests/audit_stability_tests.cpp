@@ -18,6 +18,7 @@
 #include "../src/core/DeepProbeVerdict.h"
 #include "../src/core/GpuWorldEligibility.h"
 #include "../src/core/Ring0Classifier.h"
+#include "../src/core/StripCoalesce.h"
 #include "../tools/nvr-dlss-helper/NvrDlssProtocol.h"
 #include "../tools/nvr-rt-helper/NvrAssetProtocol.h"
 #include "../src/core/NvrDxvkExt.h"
@@ -1985,6 +1986,28 @@ static void TestRing0Phase2MsttAndWorldSnap() {
 	std::printf("PASS: TestRing0Phase2MsttAndWorldSnap\n");
 }
 
+static void TestPhase3LandFadeAndStripCoalesce() {
+	CHECK(GpuWorldEligibility::IsLandFadePassId(0x230u), "0x230 must be land fade pass");
+	CHECK(!GpuWorldEligibility::IsLandFadePassId(0x22Fu), "0x22F must not be land fade pass");
+	CHECK(!GpuWorldEligibility::IsLandFadePassId(0x231u), "0x231 must not be land fade pass");
+
+	// Two strips: strip 0 = [0,1,2,3] (2 tris: (0,1,2), (1,3,2)), strip 1 = [4,4,5,6] (1 degen + 1 tri (4,6,5))
+	const uint16_t idx[] = { 0, 1, 2, 3,  4, 4, 5, 6 };
+	const uint16_t lens[] = { 4, 4 };
+	std::vector<uint16_t> out;
+	const uint32_t tris = StripCoalesce::ExpandStripsToTriList(idx, 8u, lens, 2u, out);
+	CHECK(tris == 3u && out.size() == 9u, "expected 3 non-degenerate tris");
+	CHECK(out[0] == 0 && out[1] == 1 && out[2] == 2, "even strip winding");
+	CHECK(out[3] == 1 && out[4] == 3 && out[5] == 2, "odd strip winding");
+	CHECK(out[6] == 4 && out[7] == 6 && out[8] == 5, "second strip odd tri winding after degen skip");
+
+	// Malformed length exceeding indexCount must clamp cleanly without OOB read
+	const uint16_t badLens[] = { 4, 99 };
+	const uint32_t badTris = StripCoalesce::ExpandStripsToTriList(idx, 8u, badLens, 2u, out);
+	CHECK(badTris == 2u && out.size() == 6u, "out-of-bounds strip length must stop safely");
+	std::printf("PASS: TestPhase3LandFadeAndStripCoalesce\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -2015,6 +2038,7 @@ int main() {
 	TestRing0BindlessInvalidationAndMeshPin();
 	TestRing0SunShadowFlagsAndLayout();
 	TestRing0Phase2MsttAndWorldSnap();
+	TestPhase3LandFadeAndStripCoalesce();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

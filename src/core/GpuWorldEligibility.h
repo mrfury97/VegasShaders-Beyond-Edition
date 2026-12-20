@@ -81,6 +81,11 @@ namespace GpuWorldEligibility {
 		return id >= 0x42u && id <= 0x45u;
 	}
 
+	// BSSM_LANDLO_A (TerrainFadeTemplate.hlsl): 100% clipped when OuterRingLod active.
+	inline bool IsLandFadePassId(uint16_t id) noexcept {
+		return id == 0x230u;
+	}
+
 	inline bool IsClaimableNoLightShader(uint32_t propVt, uint32_t shaderVt, bool isSkinned) noexcept {
 		return !isSkinned && propVt == kVtblNoLightingProp && shaderVt == kVtblNoLightingShader;
 	}
