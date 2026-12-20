@@ -247,10 +247,16 @@ namespace ObjectMotion {
 		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
 	}
 
+	inline IDirect3DTexture9* CachedDepthPtr = nullptr;
+	inline UINT CachedDepthW = 0, CachedDepthH = 0;
+	inline bool ClearedEmpty = false;
 	inline void Release() {
 		if (Surface) { Surface->Release(); Surface = nullptr; }
 		if (Texture) { Texture->Release(); Texture = nullptr; }
 		MadeW = MadeH = 0;
+		CachedDepthPtr = nullptr;
+		CachedDepthW = CachedDepthH = 0;
+		ClearedEmpty = false;
 	}
 
 	inline bool Compile(IDirect3DDevice9* d) {
@@ -305,11 +311,20 @@ namespace ObjectMotion {
 	// The bone rows a partition draws with, from a palette of 12-float bones, to vertex register base (as UploadShadowBones does at 9).
 	inline void UploadBones(IDirect3DDevice9* d, UINT base, const float* bones, size_t boneCount, const unsigned short* map, unsigned count) {
 		if (count > 18) count = 18;	// the shader's palette (the game's partitions hold up to 18)
+		if (count == 0) return;
+		D3DXVECTOR4 packed[54];
+		unsigned maxWritten = 0;
 		for (unsigned i = 0; i < count; i++) {
 			const unsigned b = map ? map[i] : i;
-			if (b >= boneCount) continue;
-			d->SetVertexShaderConstantF(base + i * 3, bones + b * 12, 3);
+			if (b >= boneCount) {
+				memset(&packed[i * 3], 0, sizeof(D3DXVECTOR4) * 3);
+				continue;
+			}
+			memcpy(&packed[i * 3], bones + b * 12, sizeof(float) * 12);
+			maxWritten = i + 1;
 		}
+		if (maxWritten > 0)
+			d->SetVertexShaderConstantF(base, &packed[0].x, maxWritten * 3);
 	}
 
 	// A world transform as a camera-relative row-vector matrix (RenderManager::CreateD3DMatrix with a given camera).
@@ -330,6 +345,7 @@ namespace ObjectMotion {
 	}
 
 	// One moved geometry into the motion target (shaders, view-projection and states already set). kind: 0 nothing drawn, 1 rigid, 2 skinned.
+	inline std::vector<float> PrevBonesScratch;
 	__declspec(noinline) inline void DrawOne(IDirect3DDevice9* d, NiGeometry* geo, int& kind) {
 		kind = 0;
 		auto found = Map.find(geo);
@@ -342,9 +358,9 @@ namespace ObjectMotion {
 			d->SetVertexShaderConstantF(8, flag, 1);
 			// Last frame's bones are relative to last frame's camera: moved to this frame's, so both palettes sit in one space and the
 			// difference is the move in the world (no camera term).
-			std::vector<float> before = e.prevBones;
+			PrevBonesScratch.assign(e.prevBones.begin(), e.prevBones.end());
 			const D3DXVECTOR3 shift = e.camPrev - e.camCur;
-			for (size_t b = 0; b + 12 <= before.size(); b += 12) { before[b + 3] += shift.x; before[b + 7] += shift.y; before[b + 11] += shift.z; }
+			for (size_t b = 0; b + 12 <= PrevBonesScratch.size(); b += 12) { PrevBonesScratch[b + 3] += shift.x; PrevBonesScratch[b + 7] += shift.y; PrevBonesScratch[b + 11] += shift.z; }
 			const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			d->SetVertexShaderConstantF(122, none, 1);
 			DismemberPartition* dismember = skin->IsKindOf<BSDismemberSkinInstance>() ? ((BSDismemberSkinInstance*)skin)->partitions : nullptr;
@@ -354,7 +370,7 @@ namespace ObjectMotion {
 				NiSkinPartition::Partition* part = &skin->SkinPartition->Partitions[p];
 				if (!part->BuffData) continue;
 				UploadBones(d, 9, e.bones.data(), boneCount, part->pBones, part->Bones);
-				UploadBones(d, 64, before.data(), boneCount, part->pBones, part->Bones);
+				UploadBones(d, 64, PrevBonesScratch.data(), boneCount, part->pBones, part->Bones);
 				Drawer->DrawSkinnedGeometryBuffer(geo, part->BuffData, part);
 			}
 			kind = 2;
@@ -388,24 +404,41 @@ namespace ObjectMotion {
 		Data.y = 0.0f;
 		if (!Live || !depth) return;
 		if (TheShaderManager->GameState.isCameraCut || !CamPrevKnown) { CamPrevKnown = true; return; }	// no last frame to come from
-		D3DSURFACE_DESC dd = {};
-		depth->GetLevelDesc(0, &dd);
-		if (!Texture || MadeW != dd.Width || MadeH != dd.Height) {
+		UINT depthW = CachedDepthW, depthH = CachedDepthH;
+		if (depth != CachedDepthPtr || !depthW || !depthH) {
+			D3DSURFACE_DESC dd = {};
+			depth->GetLevelDesc(0, &dd);
+			CachedDepthPtr = depth;
+			CachedDepthW = depthW = dd.Width;
+			CachedDepthH = depthH = dd.Height;
+		}
+		if (!Texture || MadeW != depthW || MadeH != depthH) {
 			Release();
-			if (FAILED(d->CreateTexture(dd.Width, dd.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &Texture, NULL)) ||
+			if (FAILED(d->CreateTexture(depthW, depthH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &Texture, NULL)) ||
 				FAILED(Texture->GetSurfaceLevel(0, &Surface))) {
-				Logger::Log("[ERROR] ObjectMotion: could not make the %ux%u motion target: off for the session", dd.Width, dd.Height);
+				Logger::Log("[ERROR] ObjectMotion: could not make the %ux%u motion target: off for the session", depthW, depthH);
 				Release();
 				Failed = true;
 				return;
 			}
-			MadeW = dd.Width; MadeH = dd.Height;
-			Logger::Log("ObjectMotion: motion target %ux%u", dd.Width, dd.Height);
+			MadeW = depthW; MadeH = depthH;
+			ClearedEmpty = false;
+			Logger::Log("ObjectMotion: motion target %ux%u", depthW, depthH);
 		}
+		if (Moving.empty()) {
+			if (!ClearedEmpty) {
+				d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+				ClearedEmpty = true;
+			}
+			Data.x = 0.0f;
+			MadeFrame = TheFrameRateManager->FrameNumber;
+			return;
+		}
+		ClearedEmpty = false;
 		d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));	// "moved with the world"
 		Data.x = 1.0f;
 		MadeFrame = TheFrameRateManager->FrameNumber;
-		if (Moving.empty() || !Compile(d)) { if (Failed) Data.x = 0.0f; return; }
+		if (!Compile(d)) { if (Failed) Data.x = 0.0f; return; }
 		if (!Drawer) Drawer = new DrawPass();
 
 		const D3DXVECTOR4* scale = Constant("TESR_RenderScale");
@@ -434,14 +467,14 @@ namespace ObjectMotion {
 
 		d->SetRenderTarget(0, Surface);
 		// RenderScale v2: the world was drawn into the target's top-left share; draw where it drew (the depth texture is read per pixel).
-		D3DVIEWPORT9 drawn = { 0, 0, (DWORD)(dd.Width * (scale ? scale->x : 1.0f) + 0.5f), (DWORD)(dd.Height * (scale ? scale->y : 1.0f) + 0.5f), 0.0f, 1.0f };
-		if (!drawn.Width || drawn.Width > dd.Width) drawn.Width = dd.Width;
-		if (!drawn.Height || drawn.Height > dd.Height) drawn.Height = dd.Height;
+		D3DVIEWPORT9 drawn = { 0, 0, (DWORD)(depthW * (scale ? scale->x : 1.0f) + 0.5f), (DWORD)(depthH * (scale ? scale->y : 1.0f) + 0.5f), 0.0f, 1.0f };
+		if (!drawn.Width || drawn.Width > depthW) drawn.Width = depthW;
+		if (!drawn.Height || drawn.Height > depthH) drawn.Height = depthH;
 		d->SetViewport(&drawn);
 		state->SetVertexShader(VS, false);
 		state->SetPixelShader(PS, false);
 		d->SetTexture(0, depth);
-		const float pc[2][4] = { { farZ, 0.02f, 4.0f, 512.0f }, { 1.0f / dd.Width, 1.0f / dd.Height, 0.0f, 0.0f } };
+		const float pc[2][4] = { { farZ, 0.02f, 4.0f, 512.0f }, { 1.0f / depthW, 1.0f / depthH, 0.0f, 0.0f } };
 		d->SetPixelShaderConstantF(0, &pc[0][0], 2);
 
 		// The camera-relative view-projection without the jitter (only the projection's scales; the effects' camera is unjittered by now).

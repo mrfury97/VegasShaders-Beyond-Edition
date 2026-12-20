@@ -19,6 +19,7 @@
 #include "../src/core/GpuWorldEligibility.h"
 #include "../src/core/Ring0Classifier.h"
 #include "../src/core/StripCoalesce.h"
+#include "../src/core/GrassSpanAllocator.h"
 #include "../tools/nvr-dlss-helper/NvrDlssProtocol.h"
 #include "../tools/nvr-rt-helper/NvrAssetProtocol.h"
 #include "../src/core/NvrDxvkExt.h"
@@ -2008,6 +2009,33 @@ static void TestPhase3LandFadeAndStripCoalesce() {
 	std::printf("PASS: TestPhase3LandFadeAndStripCoalesce\n");
 }
 
+static void TestPhaseAGrassSpanAllocator() {
+	GrassSpanAllocator a;
+	a.Reset(1000u);
+	uint32_t o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+	CHECK(a.Alloc(200u, o0) && o0 == 0u, "first alloc");
+	CHECK(a.Alloc(150u, o1) && o1 == 200u, "second alloc");
+	CHECK(a.Alloc(250u, o2) && o2 == 350u, "third alloc");
+	CHECK(a.used == 600u && a.cursor == 600u, "cursor/used after 3 allocs");
+
+	// Free middle span -> reusable via first-fit without advancing cursor
+	a.Free(o1, 150u);
+	CHECK(a.used == 450u && a.cursor == 600u && a.freeSpans.size() == 1u, "middle free");
+	CHECK(a.Alloc(100u, o3) && o3 == 200u && a.cursor == 600u, "reuse from middle span");
+	CHECK(a.freeSpans.size() == 1u && a.freeSpans[0].offset == 300u && a.freeSpans[0].count == 50u, "split remainder");
+
+	// Free tail + coalesce with remaining middle span -> cursor shrinks cleanly
+	a.Free(o2, 250u);
+	CHECK(a.cursor == 300u && a.freeSpans.empty(), "tail shrink + coalesce");
+
+	// Free remaining -> back to 0
+	a.Free(o3, 100u);
+	a.Free(o0, 200u);
+	CHECK(a.used == 0u && a.cursor == 0u && a.freeSpans.empty(), "full reclaim");
+	CHECK(!a.Alloc(1001u, o0) && !a.Alloc(0u, o0), "invalid sizes rejected");
+	std::printf("PASS: TestPhaseAGrassSpanAllocator\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -2039,6 +2067,7 @@ int main() {
 	TestRing0SunShadowFlagsAndLayout();
 	TestRing0Phase2MsttAndWorldSnap();
 	TestPhase3LandFadeAndStripCoalesce();
+	TestPhaseAGrassSpanAllocator();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

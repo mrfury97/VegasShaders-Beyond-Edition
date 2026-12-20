@@ -45,6 +45,7 @@
 #include "FlashlightDeferred.h"
 #include "ObjectMotion.h"
 #include "RtCore.h"
+#include "GrassSpanAllocator.h"
 
 namespace RtPathTrace { bool Replacing(); }
 
@@ -1255,6 +1256,7 @@ namespace {
 		UInt32                      lod2VertexOffset = 0;
 		UInt32                      tuftOffset = 0;
 		UInt32                      tuftCount  = 0;
+		UInt32                      allocTuftCount = 0;
 		float                       scaleMask[3] = {};
 		float                       tuftBoundRadius = 0.0f;
 		float                       patchRadius = 0.0f;
@@ -1327,6 +1329,9 @@ namespace {
 	GameSetting*                 sIniGrassRange          = nullptr;
 	float                        sGrassAddlX             = 1.0f;
 	UInt32                       sGrassTuftCursor        = 0;
+	GrassSpanAllocator           sGrassTuftAlloc;
+	UInt32                       sAlphaMipRebuiltThisFrame = 0;
+	constexpr UInt32             kMaxAlphaMipRebuildsPerFrame = 2u;
 	UInt32                       sGrassMaxBatchTufts     = 0;
 	UInt32                       sGrassClaimed           = 0;
 	UInt32                       sGrassTufts             = 0;
@@ -1391,6 +1396,7 @@ namespace {
 		sGrassTuftCpu.clear();
 		sGrassTuftCpu.shrink_to_fit();
 		sGrassTuftCursor = 0u;
+		sGrassTuftAlloc.Reset(kMaxGrassTufts);
 		UInt32 retiredGrass = 0u;
 		for (auto it = sMeshCache.begin(); it != sMeshCache.end(); ) {
 			if (it->first.isSkinned == 2u || it->first.isSkinned == 3u) {
@@ -1529,6 +1535,7 @@ namespace {
 		sRetiredVerts = 0u;
 		sRetiredIndices = 0u;
 		sGrassTuftCursor = 0;
+		sGrassTuftAlloc.Reset(kMaxGrassTufts);
 		sFramesSinceReset = 0;
 		sGeomPoolHitFull = false;
 		if (sTmpVerts.capacity() > 262144u) std::vector<GpuWorldVertex>().swap(sTmpVerts);
@@ -1575,6 +1582,7 @@ namespace {
 		sRetiredVerts = 0u;
 		sRetiredIndices = 0u;
 		sGrassTuftCursor = 0;
+		sGrassTuftAlloc.Reset(kMaxGrassTufts);
 		sSmoothedGrassTufts = 0.0f;
 		sSmoothedGrassAvgTris = 0.0f;
 		sLastGrassThinLod = {};
@@ -2882,8 +2890,9 @@ namespace {
 				sAlphaMipFastCache[fastKey] = { std::string(tex->ddsPath1), cit->second.tex };
 			return cit->second.tex;
 		}
-		if (sAlphaMipByKey.size() >= kMaxAlphaMipCache)
+		if (sAlphaMipByKey.size() >= kMaxAlphaMipCache || sAlphaMipRebuiltThisFrame >= kMaxAlphaMipRebuildsPerFrame)
 			return nullptr;
+		sAlphaMipRebuiltThisFrame++;
 
 		AlphaMipCacheEntry& entry = sAlphaMipByKey[cacheKey];
 		entry.attempted = true;
@@ -4586,7 +4595,7 @@ namespace {
 					AssetBank::NotifyWorldSpaceChanged();
 				}
 				ResetPools(wsChanged);
-			} else if (sGrassTuftCursor > (kMaxGrassTufts * 80u) / 100u) {
+			} else if (sGrassTuftAlloc.used > (kMaxGrassTufts * 85u) / 100u) {
 				ResetGrassTuftPool();
 			}
 			sLastCell = cell;
@@ -4822,6 +4831,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	UInt32 budgetBytes  = 0;
 
 	const GrassShaders* grass = TheShaderManager->Shaders.Grass;
+	sAlphaMipRebuiltThisFrame = 0u;
 	const bool wantGrass = isExterior && sGrassReady && sGrassFadeStart > 0.0f && grass && grass->Enabled &&
 		!sGpuGrassWanted && !NewGrass::S.Enabled && !RtPathTrace::Replacing();
 	const bool wantRtGrass = wantGrass && RtCore::GrassWanted();
@@ -4936,7 +4946,9 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 					const UInt8* pass = (const UInt8*)node[2];
 					if (!pass) continue;
 					if (isClaimable) {
-						TryClaimPass(pass, p->id, budgetMeshes, budgetBytes, isExterior);
+						if (!TryClaimPass(pass, p->id, budgetMeshes, budgetBytes, isExterior)) {
+							if (!sClaimedPasses.Contains(pass)) RecordUnclaimed(p->id, pass);
+						}
 						continue;
 					}
 					if (isNoLight) {
@@ -5178,10 +5190,14 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	if (wantGrass) {
 		if ((sInnerFrameSeq % 120u) == 0u && sGrassPatchCache.size() > 64u) {
 			for (auto it = sGrassPatchCache.begin(); it != sGrassPatchCache.end(); ) {
-				if (sInnerFrameSeq - it->second.lastSeenFrame > 300u)
+				if (sInnerFrameSeq - it->second.lastSeenFrame > 300u) {
+					const UInt32 freeCnt = it->second.allocTuftCount ? it->second.allocTuftCount : it->second.tuftCount;
+					sGrassTuftAlloc.Free(it->second.tuftOffset, freeCnt);
+					sGrassTuftCursor = sGrassTuftAlloc.cursor;
 					it = sGrassPatchCache.erase(it);
-				else
+				} else {
 					++it;
+				}
 			}
 		}
 		if (!sGrassBatches.empty()) {
@@ -5780,7 +5796,9 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	UINT r0HighWaterSaved = 0u;
 	NVR_EXT_RESOURCE_BINDING r0CullBindingsSaved[7] = {};
 	NVR_EXT_BINDLESS_DRAW_DESC r0ddSaved = {};
-	if (hasRing0) {
+	uint8_t r0MainMask = 0xFu, r0ShadowMask = 0xFu;
+	if (sRing0Active) Ring0World::GetBucketMasks(r0MainMask, r0ShadowMask);
+	if (hasRing0 && r0MainMask != 0u) {
 		auto flushSlot = [&](uint32_t slotIdx, const Ring0World::RawInstance& raw) -> bool {
 			return sRing0InstBuf && SUCCEEDED(ext->UpdateBuffer(sRing0InstBuf, slotIdx * (UINT)sizeof(GpuWorldInstance), (UINT)sizeof(GpuWorldInstance), raw.data));
 		};
@@ -5836,19 +5854,24 @@ void RenderWorld(IDirect3DDevice9* dev) {
 				r0dd.pPushData          = pushR0;
 				r0dd.PushDataSize       = sizeof(pushR0);
 				r0ddSaved = r0dd;
-				auto emitR0 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo) -> bool {
+				auto emitR0 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo, UINT bitBase) -> bool {
 					r0dd.pPipeline = pipe;
 					r0dd.MaxDrawCount = r0HighWater;
-					r0dd.CullMode = NVR_EXT_CULL_BACK;
-					r0dd.IndirectOffset = rBack * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
-					r0dd.CountOffset = cBack * 4u;
-					if (FAILED(sBindless->DrawBindlessIndirectCount(&r0dd))) return false;
-					r0dd.CullMode = NVR_EXT_CULL_NONE;
-					r0dd.IndirectOffset = rTwo * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
-					r0dd.CountOffset = cTwo * 4u;
-					return SUCCEEDED(sBindless->DrawBindlessIndirectCount(&r0dd));
+					if (r0MainMask & (1u << bitBase)) {
+						r0dd.CullMode = NVR_EXT_CULL_BACK;
+						r0dd.IndirectOffset = rBack * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+						r0dd.CountOffset = cBack * 4u;
+						if (FAILED(sBindless->DrawBindlessIndirectCount(&r0dd))) return false;
+					}
+					if (r0MainMask & (1u << (bitBase + 1u))) {
+						r0dd.CullMode = NVR_EXT_CULL_NONE;
+						r0dd.IndirectOffset = rTwo * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+						r0dd.CountOffset = cTwo * 4u;
+						if (FAILED(sBindless->DrawBindlessIndirectCount(&r0dd))) return false;
+					}
+					return true;
 				};
-				if (!emitR0(sDrawOpaquePipe, 0u, 0u, 1u, 1u) || !emitR0(sDrawPipe, 4u, 8u, 5u, 9u)) {
+				if (!emitR0(sDrawOpaquePipe, 0u, 0u, 1u, 1u, 0u) || !emitR0(sDrawPipe, 4u, 8u, 5u, 9u, 2u)) {
 					unclaimWorld();
 					return;
 				}
@@ -6057,20 +6080,24 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			NVR_EXT_BINDLESS_DRAW_DESC r0dd2 = r0ddSaved;
 			r0dd2.pPushData    = pushR02;
 			r0dd2.PushDataSize = sizeof(pushR02);
-			auto emitR02 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo) {
+			auto emitR02 = [&](ID3D9NvrExtBindlessPipeline* pipe, UINT rBack, UINT cBack, UINT rTwo, UINT cTwo, UINT bitBase) {
 				r0dd2.pPipeline = pipe;
 				r0dd2.MaxDrawCount = r0HighWaterSaved;
-				r0dd2.CullMode = NVR_EXT_CULL_BACK;
-				r0dd2.IndirectOffset = rBack * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
-				r0dd2.CountOffset = cBack * 4u;
-				sBindless->DrawBindlessIndirectCount(&r0dd2);
-				r0dd2.CullMode = NVR_EXT_CULL_NONE;
-				r0dd2.IndirectOffset = rTwo * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
-				r0dd2.CountOffset = cTwo * 4u;
-				sBindless->DrawBindlessIndirectCount(&r0dd2);
+				if (r0MainMask & (1u << bitBase)) {
+					r0dd2.CullMode = NVR_EXT_CULL_BACK;
+					r0dd2.IndirectOffset = rBack * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+					r0dd2.CountOffset = cBack * 4u;
+					sBindless->DrawBindlessIndirectCount(&r0dd2);
+				}
+				if (r0MainMask & (1u << (bitBase + 1u))) {
+					r0dd2.CullMode = NVR_EXT_CULL_NONE;
+					r0dd2.IndirectOffset = rTwo * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+					r0dd2.CountOffset = cTwo * 4u;
+					sBindless->DrawBindlessIndirectCount(&r0dd2);
+				}
 			};
-			emitR02(sDrawOpaquePipe, 2u, 3u,  3u, 4u);
-			emitR02(sDrawPipe,       6u, 10u, 7u, 11u);
+			emitR02(sDrawOpaquePipe, 2u, 3u,  3u, 4u, 0u);
+			emitR02(sDrawPipe,       6u, 10u, 7u, 11u, 2u);
 		}
 	}
 
@@ -7254,8 +7281,12 @@ namespace {
 					r0dd.pPushData          = &pc;
 					r0dd.PushDataSize       = sizeof(pc);
 
+					uint8_t r0ShMainMask = 0xFu, r0ShMask = 0xFu;
+					Ring0World::GetBucketMasks(r0ShMainMask, r0ShMask);
+					(void)r0ShMainMask;
 					for (int b = 0; b < 4; b++) {
 						if (b >= 2 && !allowRing0Alpha) continue;
+						if ((r0ShMask & (1u << b)) == 0u) continue;
 						r0dd.pPipeline      = (b < 2) ? sRing0ShadowOpaquePipe : sRing0ShadowAlphaPipe;
 						r0dd.CullMode       = (b & 1) ? NVR_EXT_CULL_NONE : NVR_EXT_CULL_BACK;
 						r0dd.IndirectOffset = (UINT)b * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
@@ -7937,17 +7968,30 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	if (!tm) return;
 
 	const UInt32 tuftCount = (UInt32)tgs->ucInstanceCount;
-	UInt32 dstTuftOffset = sGrassTuftCursor;
+	if (sGrassTuftAlloc.capacity != kMaxGrassTufts)
+		sGrassTuftAlloc.Reset(kMaxGrassTufts);
+	uint32_t dstTuftOffset = 0u;
+	uint32_t allocCount = tuftCount;
 	bool reuseSlot = false;
 	auto existingIt = sGrassPatchCache.find(g);
-	if (existingIt != sGrassPatchCache.end() && tuftCount <= existingIt->second.tuftCount) {
-		dstTuftOffset = existingIt->second.tuftOffset;
-		reuseSlot = true;
-	} else {
-		if (sGrassTuftCursor + tuftCount > kMaxGrassTufts) {
-			if (!sGrassActive && sGrassTuftCursor > 0u) {
+	if (existingIt != sGrassPatchCache.end()) {
+		const UInt32 prevAlloc = existingIt->second.allocTuftCount ? existingIt->second.allocTuftCount : existingIt->second.tuftCount;
+		if (tuftCount <= prevAlloc) {
+			dstTuftOffset = existingIt->second.tuftOffset;
+			allocCount = prevAlloc;
+			reuseSlot = true;
+		} else {
+			sGrassTuftAlloc.Free(existingIt->second.tuftOffset, prevAlloc);
+			sGrassPatchCache.erase(existingIt);
+			sGrassTuftCursor = sGrassTuftAlloc.cursor;
+		}
+	}
+	if (!reuseSlot) {
+		if (!sGrassTuftAlloc.Alloc(tuftCount, dstTuftOffset)) {
+			if (!sGrassActive && sGrassTuftAlloc.used > 0u) {
 				ResetGrassTuftPool();
-				dstTuftOffset = 0u;
+				if (!sGrassTuftAlloc.Alloc(tuftCount, dstTuftOffset))
+					return;
 			} else {
 				return;
 			}
@@ -7955,8 +7999,13 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	}
 
 	ID3D9NvrExt* ext = DxvkCompute::Extension();
-	if (!UploadBufferChunked(ext, sGrassTuftBuf, dstTuftOffset * 16u, tgs->pInstanceData, tuftCount * 16u))
+	if (!UploadBufferChunked(ext, sGrassTuftBuf, dstTuftOffset * 16u, tgs->pInstanceData, tuftCount * 16u)) {
+		if (!reuseSlot) {
+			sGrassTuftAlloc.Free(dstTuftOffset, tuftCount);
+			sGrassTuftCursor = sGrassTuftAlloc.cursor;
+		}
 		return;
+	}
 
 	const NiAlphaProperty* alpha = g->propertyState.m_spAlphaProperty;
 	const bool alphaTest = alpha && (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) != 0u;
@@ -7988,7 +8037,8 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	patch.lod2IndexCount   = tm->lod2IndexCount;
 	patch.lod2VertexOffset = tm->lod2VertexOffset;
 	patch.tuftOffset       = dstTuftOffset;
-	patch.tuftCount       = tuftCount;
+	patch.tuftCount        = tuftCount;
+	patch.allocTuftCount   = allocCount;
 	patch.scaleMask[0]    = scaleMask[0];
 	patch.scaleMask[1]    = scaleMask[1];
 	patch.scaleMask[2]    = scaleMask[2];
@@ -8050,8 +8100,8 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	}
 
 	patch.lastSeenFrame     = sInnerFrameSeq;
+	if (!reuseSlot) sGrassTuftCursor = sGrassTuftAlloc.cursor;
 	sGrassPatchCache[g] = patch;
-	if (!reuseSlot) sGrassTuftCursor += tuftCount;
 
 	static bool sLoggedFirstGrassPatch = false;
 	if (!sLoggedFirstGrassPatch) {

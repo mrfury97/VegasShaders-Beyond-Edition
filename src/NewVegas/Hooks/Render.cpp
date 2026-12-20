@@ -3862,10 +3862,16 @@ namespace GrassFirst {
 		Saved.clothNonZero = ClothWind::NonZeroSent;
 		Saved.clothGrass = ClothWind::GrassInC248;
 		if (RestoreMask & 2) for (unsigned i = 0; i < sizeof(kRenderStates); i++) Saved.rs[i] = state->GetRenderState((D3DRENDERSTATETYPE)kRenderStates[i]);
-		if (RestoreMask & 4) for (DWORD s = 0; s < 16; s++) for (DWORD t = 1; t < 14; t++) {
+		static constexpr DWORD kSavedSamplerStates[] = {
+			D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW,
+			D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
+			D3DSAMP_MAXANISOTROPY, D3DSAMP_SRGBTEXTURE
+		};
+		static constexpr DWORD kSavedSamplerStages = 8u;
+		if (RestoreMask & 4) for (DWORD s = 0; s < kSavedSamplerStages; s++) for (unsigned ti = 0; ti < _countof(kSavedSamplerStates); ti++) {
 			DWORD v = 0;
-			device->GetSamplerState(s, (D3DSAMPLERSTATETYPE)t, &v);	// the device: some sampler states bypass the cache (SetSamplerStateHook)
-			Saved.ss[s][t] = v;
+			device->GetSamplerState(s, (D3DSAMPLERSTATETYPE)kSavedSamplerStates[ti], &v);	// the device: some sampler states bypass the cache (SetSamplerStateHook)
+			Saved.ss[s][kSavedSamplerStates[ti]] = v;
 		}
 		if (RestoreMask & 8) for (UInt32 s = 0; s < 8; s++) for (unsigned i = 0; i < sizeof(kStageStates); i++)
 			Saved.tss[s][i] = state->GetTextureStageState(s, (D3DTEXTURESTAGESTATETYPE)kStageStates[i]);
@@ -3884,7 +3890,14 @@ namespace GrassFirst {
 			const D3DRENDERSTATETYPE rs = (D3DRENDERSTATETYPE)kRenderStates[i];
 			if (state->GetRenderState(rs) != Saved.rs[i]) { state->SetRenderState(rs, Saved.rs[i], RenderStateArgs); StatRestored++; }
 		}
-		if (RestoreMask & 4) for (DWORD s = 0; s < 16; s++) for (DWORD t = 1; t < 14; t++) {
+		static constexpr DWORD kSavedSamplerStates[] = {
+			D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW,
+			D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
+			D3DSAMP_MAXANISOTROPY, D3DSAMP_SRGBTEXTURE
+		};
+		static constexpr DWORD kSavedSamplerStages = 8u;
+		if (RestoreMask & 4) for (DWORD s = 0; s < kSavedSamplerStages; s++) for (unsigned ti = 0; ti < _countof(kSavedSamplerStates); ti++) {
+			const DWORD t = kSavedSamplerStates[ti];
 			DWORD v = 0;
 			device->GetSamplerState(s, (D3DSAMPLERSTATETYPE)t, &v);
 			if (v != Saved.ss[s][t]) {

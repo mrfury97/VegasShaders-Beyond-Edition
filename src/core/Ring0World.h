@@ -269,7 +269,8 @@ namespace Ring0World {
 					const Frame cur = stack[--sp];
 					NiAVObject* obj = cur.obj;
 					if (!obj || cur.depth > 32u) { outSawDynamic = true; continue; }
-					if (cur.depth > 0u && (obj->m_flags & NiAVObject::APP_CULLED) != 0u) { outSawDynamic = true; continue; }
+					// Culled child subtrees are skipped by Gamebryo too; do not poison whole-ref bypass for them.
+					if (cur.depth > 0u && (obj->m_flags & NiAVObject::APP_CULLED) != 0u) continue;
 					const uint32_t vt = *(const uint32_t*)obj;
 					if (obj->m_controller != nullptr) { outSawDynamic = true; continue; }
 					if (Ring0Classifier::IsDynamicNodeVtbl(vt)) { outSawDynamic = true; continue; }
@@ -535,6 +536,35 @@ namespace Ring0World {
 			}
 		}
 		return st;
+	}
+
+	// Returns 4-bit masks matching GpuWorldCull.comp / GpuShadowRing0Cull.comp buckets:
+	// bit 0 = opaque back, bit 1 = opaque two-sided, bit 2 = discard/alpha back, bit 3 = discard/alpha two-sided.
+	inline void GetBucketMasks(uint8_t& outMainMask, uint8_t& outShadowMask) noexcept {
+		uint8_t mainM = 0u, shadM = 0u;
+		for (const auto& c : detail::sCells) {
+			if (!c.alive) continue;
+			for (const auto& ge : c.geoms) {
+				if (!ge.active || !ge.currentlyVisible) continue;
+				uint32_t flags = 0u;
+				float bmaxW = 1.0f;
+				std::memcpy(&bmaxW, ge.instTemplate.data + 76u, 4u); // bmax.w (offset 4*16 + 12)
+				std::memcpy(&flags, ge.instTemplate.data + 92u, 4u); // geom.w (offset 5*16 + 12)
+				const bool twoSided = (flags & 0x1u) != 0u;
+				const bool alphaDisc = ((flags & 0x2u) != 0u) || (std::fabs(bmaxW) < 0.999f);
+				const uint8_t bit = (uint8_t)(1u << ((alphaDisc ? 2u : 0u) | (twoSided ? 1u : 0u)));
+				mainM |= bit;
+				if (flags & kFlagCastsShadow)
+					shadM |= (uint8_t)(1u << ((((flags & 0x2u) != 0u) ? 2u : 0u) | (twoSided ? 1u : 0u)));
+				if (mainM == 0xFu && shadM == 0xFu) {
+					outMainMask = mainM;
+					outShadowMask = shadM;
+					return;
+				}
+			}
+		}
+		outMainMask = mainM;
+		outShadowMask = shadM;
 	}
 
 	// BuildGeomFn: bool(NiGeometry* g, const double anchor[3], RawInstance& outInst, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass, uint32_t outTexSlots[6])

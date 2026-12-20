@@ -252,16 +252,12 @@ void ShaderManager::PreStep_DepthAndNormals(ChainContext& ctx) {
 
 void ShaderManager::PreStep_ObjectMotion(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	// UNOFFICIAL 2026-10-29 [Main.Main.Quality] ObjectMotion (core/ObjectMotion.h): the world-space move of what moved since last frame, for
 	// every temporal reader (TAA, FSR's motion vectors). Off: nothing runs (TESR_ObjectMotionData.x = 0).
 	if (ObjectMotion::Live) {
 		static GpuTimer objectMotionTimer("Object motion");
 		GpuProfileScope gpu(objectMotionTimer, Device);
 		ObjectMotion::Render(Device, Effects.CombineDepth->Textures.CombinedDepthTexture);
-		Device->SetRenderTarget(0, RenderTarget);
-		Device->SetStreamSource(0, FrameVertex, 0, sizeof(FrameVS));
-		Device->SetFVF(FrameFVF);
 	}
 }
 
