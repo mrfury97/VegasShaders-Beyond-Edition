@@ -18,6 +18,7 @@ namespace GpuWorldEligibility {
 	constexpr uint32_t kVtblSpeedTreeLeafShader     = 0x010B9190u;
 	constexpr uint32_t kVtblNoLightingProp          = 0x010AE670u;
 	constexpr uint32_t kVtblNoLightingShader        = 0x010BB230u;
+	constexpr uint32_t kVtblSkinShader              = 0x010BB980u;
 
 	constexpr uint16_t kPassLeavesAd                = 0x03Eu; // BSSM_LEAVES_AD
 	constexpr uint16_t kPassLeavesAdPt              = 0x03Fu; // BSSM_LEAVES_ADPt
@@ -30,11 +31,20 @@ namespace GpuWorldEligibility {
 		return false;
 	}
 
-	inline bool IsClaimableWorldShader(uint32_t propVt, uint32_t shaderVt, bool objDisplaceLive, bool isSkinned) {
+	inline bool IsClaimableWorldShader(uint32_t propVt, uint32_t shaderVt, bool objDisplaceLive, bool isSkinned, bool skinAllowed = false) {
 		if (propVt == kVtblPPLighting && shaderVt == kVtblShadowLight) return true;
 		if (propVt == kVtblLighting30Prop && shaderVt == kVtblLighting30Shader) return true;
 		if (propVt == kVtblPPLighting && shaderVt == kVtblParallaxShader && !objDisplaceLive && !isSkinned) return true;
 		if (propVt == kVtblSpeedTreeBranchProp && shaderVt == kVtblSpeedTreeBranchShader && !isSkinned) return true;
+		if (skinAllowed && propVt == kVtblPPLighting && shaderVt == kVtblSkinShader) return true;
+		return false;
+	}
+
+	inline bool IsSkinCompanionPass(uint16_t id, bool skipSpecular) noexcept {
+		if (id == 0x254u) return true;                        // BSSM_FOG_S
+		if (id >= 0x14Au && id <= 0x153u) return true;        // BSSM_TEXTURE_SFg*
+		if (id >= 0x132u && id <= 0x149u) return true;        // DIFFUSE*
+		if (skipSpecular && id >= 0x154u && id <= 0x177u) return true; // BSSM_SPECULARDIR..2x_SPECULARPT3_Sb
 		return false;
 	}
 

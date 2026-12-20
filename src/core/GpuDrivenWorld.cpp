@@ -47,6 +47,8 @@
 #include "RtCore.h"
 #include "GrassSpanAllocator.h"
 #include "EyeMesh.h"
+#include "DeferredSkin.h"
+#include "../effects/Skin/Skin.h"
 
 namespace RtPathTrace { bool Replacing(); }
 
@@ -266,8 +268,11 @@ namespace {
 		float  outerDelta[4];
 		float  pbrMetal[4];
 		float  legacyEnvParams[4];
+		float  skinMaterial[4];
+		float  skinLook[4];
+		float  skinColor[4];
 	};
-	static_assert(sizeof(GpuWorldFrame) == 1168, "GpuWorldFrame must match GpuWorldCommon.glsl (1168 bytes)");
+	static_assert(sizeof(GpuWorldFrame) == 1216, "GpuWorldFrame must match GpuWorldCommon.glsl (1216 bytes)");
 
 	struct alignas(16) GpuGrassFrame {
 		float  vpRows[4][4];
@@ -944,6 +949,7 @@ namespace {
 	FlatPtrSet                   sClaimedPasses;
 	FlatPtrSet                   sClaimedAdGeom;
 	FlatPtrSet                   sClaimedL30Geom;
+	FlatPtrSet                   sClaimedSkinGeom;
 	FrameTexCache                sFrameTexCache;
 	FlatGenPtrMap<IDirect3DTexture9, UINT, 4096u> sFrameRawTexCache;
 	struct CachedMesh;
@@ -3504,13 +3510,17 @@ namespace {
 		return 0u;
 	}
 
-	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass) {
+	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass, bool isSkinShader = false, bool skipSkinSpec = false) {
 		if (!g || !prop) return;
 		const FoldFog::PassArrayView* pa = (const FoldFog::PassArrayView*)prop->pRenderPassArray;
 		if (!pa || !pa->base || pa->count == 0u || pa->count > 32u) return;
 		for (UInt32 i = 0u; i < pa->count; i++) {
 			const PointShadowForward::RenderPassView* cp = pa->base[i];
 			if (!cp || cp->geometry != g) continue;
+			if (isSkinShader && GpuWorldEligibility::IsSkinCompanionPass(cp->passEnum, skipSkinSpec)) {
+				sClaimedPasses.Insert(cp);
+				continue;
+			}
 			if (FoldFog::On && GpuWorldEligibility::IsCompanionFogPass(cp->passEnum)) {
 				FoldFog::Find(g, true);
 				sClaimedPasses.Insert(cp);
@@ -3899,7 +3909,19 @@ namespace {
 				Ring0World::DemoteByGeom(g);
 			}
 		}
-		const bool okShader = GpuWorldEligibility::IsClaimableWorldShader(propVt, shaderVt, sObjDisplaceLive, isSkinned);
+		const bool isSkinShader = (shaderVt == GpuWorldEligibility::kVtblSkinShader);
+		bool skinAllowed = false;
+		if (isSkinShader) {
+			DeferredSkin::Refresh();
+			const SkinShaders* skinSh = TheShaderManager ? TheShaderManager->Shaders.Skin : nullptr;
+			const BSShaderProperty* sp0 = (const BSShaderProperty*)prop;
+			skinAllowed = DeferredSkin::Live && DeferredRenderer::GBufferV2() &&
+				skinSh && skinSh->Active() && skinSh->DebugView == 0 &&
+				sp0 && (sp0->ulFlags[0] & BSShaderProperty::Hair) == 0u &&
+				(sp0->ulFlags[0] & (1u << BSSP_DYNAMIC_DECAL)) == 0u &&
+				(sp0->ulFlags[0] & (1u << BSSP_DECAL)) == 0u;
+		}
+		const bool okShader = GpuWorldEligibility::IsClaimableWorldShader(propVt, shaderVt, sObjDisplaceLive, isSkinned, skinAllowed);
 		if (!okShader) {
 			static UInt32 sLoggedShaderSamples = 0;
 			if (sLoggedShaderSamples < 12u) {
@@ -3973,9 +3995,10 @@ namespace {
 		if (isDynDecal || (isSkinned && hasDecal)) return FailPass(FbDecal);
 		const bool isStaticDecal = !isSkinned && hasDecal;
 		if (wantParallax && (isSkinned || isStaticDecal)) return FailPass(FbParallax);
-		const UInt32 otherSkip0 = isSkinned
+		UInt32 otherSkip0 = isSkinned
 			? (kOtherSkipFlags0 & ~0x00000002u)
 			: (kOtherSkipFlags0 & ~BSShaderProperty::Model_Space_Normals);
+		if (isSkinShader) otherSkip0 &= ~BSShaderProperty::FaceGen;
 		if (fl0 & otherSkip0) {
 			const UInt32 hit0 = fl0 & otherSkip0;
 			RecordSkipFlagBits(hit0, sSkipFl0Bits);
@@ -4093,13 +4116,23 @@ namespace {
 			if (!RegisterSourceTexture(*tex[2], glowSlot)) return FailPass(FbTexReg);
 		}
 
-		const bool hasRmaos = (matInfo.rmaosTex != nullptr);
-		const bool hasCoat  = (matInfo.coatTex != nullptr);
-		const bool useEnvMap = isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
+		const bool hasRmaos = !isSkinShader && (matInfo.rmaosTex != nullptr);
+		const bool hasCoat  = !isSkinShader && (matInfo.coatTex != nullptr);
+		const bool useEnvMap = !isSkinShader && isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
 		UINT envCubeSlot = 0u;
 		bool wantsLegacyEnv = false;
-		if (isEnvMapped && !hasRmaos && !useEnvMap && !isSkinned && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
+		if (!isSkinShader && isEnvMapped && !hasRmaos && !useEnvMap && !isSkinned && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
 			wantsLegacyEnv = RegisterCubeSourceTexture(*tex[4], envCubeSlot);
+		}
+		const bool isFaceGen = isSkinShader && ((fl0 & BSShaderProperty::FaceGen) != 0u);
+		UINT fg0Slot = 0u, fg1Slot = 0u;
+		bool hasFaceGenMaps = false;
+		if (isFaceGen) {
+			NiSourceTexture* fg0 = (tex[0] && tex[0][1]) ? tex[0][1] : nullptr;
+			NiSourceTexture* fg1 = (tex[1] && tex[1][1]) ? tex[1][1] : nullptr;
+			if (!fg0 || !fg1) return FailPass(FbMultiTex);
+			if (!RegisterSourceTexture(fg0, fg0Slot) || !RegisterSourceTexture(fg1, fg1Slot)) return FailPass(FbTexReg);
+			hasFaceGenMaps = true;
 		}
 		bool isParallax = false;
 		if (!GpuWorldEligibility::ResolveParallaxState(wantParallax, isSkinned, isStaticDecal, (tex[3] && *tex[3]), isParallax))
@@ -4169,9 +4202,9 @@ namespace {
 		const bool clampU = (clampNi & 2u) == 0u;
 		const bool clampV = (clampNi & 1u) == 0u;
 		const bool hasVColor = (fl1 & BSShaderProperty::Vertex_Colors) != 0u;
-		const bool noHighlight = QueryMaterialOf
+		const bool noHighlight = isSkinShader ? false : (QueryMaterialOf
 			? matInfo.resolved.noHighlight
-			: (CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled && !isSpecular && !useEnvMap && !hasRmaos && !ruleReflective);
+			: (CapturedNormals::NoHighlightFlag && CapturedNormals::PtCodesCompiled && !isSpecular && !useEnvMap && !hasRmaos && !ruleReflective));
 
 		UInt32 baseFlags = 0u;
 		if (twoSided)    baseFlags |= kFlagTwoSided;
@@ -4188,7 +4221,7 @@ namespace {
 		if (isParallax)      baseFlags |= kFlagParallax;
 		if (isStaticDecal)   baseFlags |= kFlagDecal;
 		if (isModelSpaceNorm)baseFlags |= kFlagModelSpaceNorm;
-		const UInt8 instMatClass = (useAlphaCovMip && matInfo.matClass == 1u) ? 5u : matInfo.matClass;
+		const UInt8 instMatClass = isSkinShader ? 6u : ((useAlphaCovMip && matInfo.matClass == 1u) ? 5u : matInfo.matClass);
 		baseFlags |= ((UInt32)(instMatClass & 0xFu) << 8u);
 
 		GpuWorldInstance inst = {};
@@ -4232,7 +4265,14 @@ namespace {
 		// Mark claimed object and allocate inner material only after all early fallbacks succeed
 		if (!DeferredRenderer::Marked(g, true)) return FailPass(FbCapOrMark);
 		auto matDesc = MaterialResolver::BuildGpuDesc(matInfo.resolved, matInfo.globals, rmaosSlot, envMaskSlot, coatSlot);
-		if (wantsLegacyEnv) {
+		if (isSkinShader) {
+			matDesc.flags |= MaterialResolver::kMatFlagSkin;
+			if (hasFaceGenMaps) {
+				matDesc.flags |= MaterialResolver::kMatFlagFaceGen;
+				matDesc.extSlot0 = fg0Slot;
+				matDesc.extSlot1 = fg1Slot;
+			}
+		} else if (wantsLegacyEnv) {
 			matDesc.flags |= MaterialResolver::kMatFlagLegacyEnv;
 			matDesc.extSlot0 = envCubeSlot;
 			matDesc.extSlot1 = hasVColor ? 2u : 0u;
@@ -4294,8 +4334,13 @@ namespace {
 			sSkinnedParts += skinPrep.partCount;
 		}
 
+		const bool skipSkinSpec = isSkinShader && TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
 		sClaimedPasses.Insert(pass);
-		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap || wantsLegacyEnv);
+		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap || wantsLegacyEnv, isSkinShader, skipSkinSpec);
+		if (isSkinShader) {
+			sClaimedSkinGeom.Insert(g);
+			DeferredSkin::DrawnThisSpan = true;
+		}
 		if (passId >= 0xD7u && passId <= 0xFAu) sClaimedAdGeom.Insert(g);
 		if (passId >= 0x17Fu && passId <= 0x1BAu) sClaimedL30Geom.Insert(g);
 		sClaimedCount++;
@@ -4744,6 +4789,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sClaimedPasses.Clear();
 	sClaimedAdGeom.Clear();
 	sClaimedL30Geom.Clear();
+	sClaimedSkinGeom.Clear();
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sClaimedCount = 0;
@@ -5005,7 +5051,15 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 						for (unsigned b = 0; b < 5u; b++) {
 							for (UInt32* node = *(UInt32**)(grp + b * 0x14u + 4u); node; node = (UInt32*)node[0]) {
 								const UInt8* pass = (const UInt8*)node[2];
-								if (pass && !sClaimedPasses.Contains(pass)) RecordUnclaimed(p->id, pass);
+								if (!pass || sClaimedPasses.Contains(pass)) continue;
+								const auto* crpv = (const PointShadowForward::RenderPassView*)pass;
+								const bool skipSkinSpecC = TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
+								if (crpv->geometry && sClaimedSkinGeom.Contains(crpv->geometry) &&
+									GpuWorldEligibility::IsSkinCompanionPass(p->id, skipSkinSpecC)) {
+									sClaimedPasses.Insert(pass);
+									continue;
+								}
+								RecordUnclaimed(p->id, pass);
 							}
 						}
 					}
@@ -5459,6 +5513,9 @@ bool ShouldSkipPass(const void* pass) {
 				return true;
 			if (!((const UInt8*)pass)[7] && rpv->passEnum >= 0x17Fu && rpv->passEnum <= 0x1BAu && sClaimedL30Geom.Contains(rpv->geometry))
 				return true;
+			const bool skipSkinSpecS = TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
+			if (sClaimedSkinGeom.Contains(rpv->geometry) && GpuWorldEligibility::IsSkinCompanionPass(rpv->passEnum, skipSkinSpecS))
+				return true;
 		}
 	}
 	if (sGrassActive && sClaimedGrassPasses.Contains(pass)) return true;
@@ -5488,6 +5545,7 @@ void RenderWorld(IDirect3DDevice9* dev) {
 		sClaimedPasses.Clear();
 		sClaimedAdGeom.Clear();
 		sClaimedL30Geom.Clear();
+		sClaimedSkinGeom.Clear();
 		sClaimedLeafPasses.Clear();
 		Stats.active = false;
 	};
@@ -5685,6 +5743,19 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	frame.legacyEnvParams[1] = pbr ? pbr->Constants.Env.y : 1.0f;
 	frame.legacyEnvParams[2] = pbr ? pbr->Constants.Env.z : 1.0f;
 	frame.legacyEnvParams[3] = pbr ? (1.0f + pbr->Constants.Env.w) : 1.0f;
+	const SkinShaders* skinConst = TheShaderManager ? TheShaderManager->Shaders.Skin : nullptr;
+	frame.skinMaterial[0] = skinConst ? skinConst->Constants.Material.x : 1.0f;
+	frame.skinMaterial[1] = skinConst ? skinConst->Constants.Material.y : 0.45f;
+	frame.skinMaterial[2] = skinConst ? skinConst->Constants.Material.z : 1.0f;
+	frame.skinMaterial[3] = skinConst ? skinConst->Constants.Material.w : 0.5f;
+	frame.skinLook[0]     = skinConst ? skinConst->Constants.Look.x : 1.0f;
+	frame.skinLook[1]     = skinConst ? skinConst->Constants.Look.y : 0.0f;
+	frame.skinLook[2]     = skinConst ? skinConst->Constants.Look.z : 0.5f;
+	frame.skinLook[3]     = skinConst ? skinConst->Constants.Look.w : 0.0f;
+	frame.skinColor[0]    = skinConst ? skinConst->Constants.Color.x : 1.0f;
+	frame.skinColor[1]    = skinConst ? skinConst->Constants.Color.y : 0.0f;
+	frame.skinColor[2]    = 0.0f;
+	frame.skinColor[3]    = skinConst ? (skinConst->Active() ? 1.0f : 0.0f) : 0.0f;
 
 	const TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
 	const float mipBias = taa ? (std::clamp)(taa->WorldMipBias(), -3.0f, 0.0f) : 0.0f;
@@ -8684,6 +8755,7 @@ void ReleaseResources() {
 	sClaimedPasses.Clear();
 	sClaimedAdGeom.Clear();
 	sClaimedL30Geom.Clear();
+	sClaimedSkinGeom.Clear();
 	sClaimedGrassPasses.Clear();
 	sGrassPatchCache.clear();
 	sLastUploadedGrassBatches.clear();

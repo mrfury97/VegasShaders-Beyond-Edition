@@ -343,20 +343,38 @@ void main() {
 #endif
     }
 
+    // Canonical GpuMaterialDesc lookup (moved above albedoStored so Phase C FaceGen blends before gamma decode).
+    const uint matIdx = (!isTerrainSplat && !isOuterWater && inst.matParams2.y > 0.5) ? uint(inst.matParams2.y + 0.5) : 0u;
+    const GpuMaterialDesc mat = materials[matIdx];
+    const uint matFlags = mat.meta.w;
+    const bool isSkin = !isTerrainSplat && !isOuterWater && ((matFlags & GW_MAT_SKIN) != 0u);
+    if (isSkin && ((matFlags & GW_MAT_FACEGEN) != 0u) && mat.env.x != 0u && mat.env.y != 0u) {
+        // Exact SkinTemplate.hlsl:489 FaceGen blend: 2 * ((expand(fg0) + base) * (2 * fg1))
+        const vec3 fg0 = sampleBindlessGrad(mat.env.x, smpIdx, objUV, objGx, objGy).rgb;
+        const vec3 fg1 = sampleBindlessGrad(mat.env.y, smpIdx, objUV, objGx, objGy).rgb;
+        diffSample.rgb = 2.0 * (((fg0 - 0.5) * 2.0 + diffSample.rgb) * (2.0 * fg1));
+    }
+
     const vec3 albedoStored = hasVColor ? (diffSample.rgb * v_color.rgb) : diffSample.rgb;
     const float gamma = f.ambientColor.w;
     const float invGamma = f.fogParams.w;
     vec3 baseColor = (gamma > 1.0) ? pow(max(albedoStored, vec3(0.0)), vec3(gamma)) : albedoStored;
+    if (isSkin) {
+        const float skinLum = dot(baseColor, vec3(0.2126, 0.7152, 0.0722));
+        baseColor = max(mix(vec3(skinLum), baseColor, f.skinColor.x), vec3(0.0));
+    }
     const float matClassPre = float((flags >> 8u) & 0xFu);
     const bool isActorGear = (matClassPre > 1.5 && matClassPre < 2.5) || ((flags & GW_FLAG_SKINNED) != 0u);
     if (isTerrainSplat) {
         baseColor = macroVary(baseColor, v_worldPos.xy + f.camWorldPos.xy);
-    } else if (!isActorGear && !isOuterGrass && !isOuterBush && !isOuterWater && f.dustData.x > 0.0) {
+    } else if (!isSkin && !isActorGear && !isOuterGrass && !isOuterBush && !isOuterWater && f.dustData.x > 0.0) {
         baseColor = dustCover(baseColor, smoothN, v_worldPos);
     }
 
     // Normal-mapped shading normal (object-space MSN when flagged, else tangent-space CapturedDerivFrame)
     vec3 shadeN = smoothN;
+    vec3 skinWorldNsoft = smoothN;
+    float fdSkinSoft = 1.0;
     if (hasNormTex) {
         if ((flags & GW_FLAG_SKINNED) == 0u && (flags & GW_FLAG_MODEL_SPACE_NORM) != 0u) {
             const vec3 msN = normSample.xyz * 2.0 - 1.0;
@@ -376,13 +394,75 @@ void main() {
             // Match CapturedDerivNormalFront: two-sided backfaces keep the tangent frame on front side and flip z.
             const vec3 nz = (twoSided && tFlip < 0.0) ? -smoothN : smoothN;
             shadeN = safeNormalize((t * tsN.x + b * tsN.y) * (-invmax) + nz * tsN.z, nz);
+            if (isSkin && inst.tex.y != 0u) {
+                // Exact SkinTemplate.hlsl:497 + SkinDeferred.hlsl:56-62: +2 mip bias blurred normal
+                const vec3 nSoftTS = safeNormalize(sampleBindlessGrad(inst.tex.y, smpIdx, objUV, objGx * 4.0, objGy * 4.0).xyz * 2.0 - 1.0, vec3(0.0, 0.0, 1.0));
+                const vec3 tsNnorm = safeNormalize(tsN, vec3(0.0, 0.0, 1.0));
+                skinWorldNsoft = safeNormalize((t * nSoftTS.x + b * nSoftTS.y) * (-invmax) + nz * nSoftTS.z, nz);
+                const float nr = length(tsNnorm.xy);
+                if (nr >= 1.0e-3) {
+                    const float np = dot(nSoftTS.xy, tsNnorm.xy) / nr;
+                    const float nden = nr * nSoftTS.z + np * (1.0 - tsNnorm.z);
+                    fdSkinSoft = (nden > 1.0e-5) ? clamp(np / nden, 0.0, 1.0) : 1.0;
+                }
+            }
         }
     }
 
-    // Canonical GpuMaterialDesc lookup (non-terrain/non-water objects)
-    const uint matIdx = (!isTerrainSplat && !isOuterWater && inst.matParams2.y > 0.5) ? uint(inst.matParams2.y + 0.5) : 0u;
-    const GpuMaterialDesc mat = materials[matIdx];
-    const uint matFlags = mat.meta.w;
+    if (isSkin) {
+        // Exact Skin.hlsl:91-106 + SkinAmbient:275-294 + SkinDeferred.hlsl:30-37 (DeferredSun/Lamps add direct light via FD_SKIN).
+        const float skinWet = clamp(f.skinLook.y, 0.0, 1.0);
+        const float skinRough = clamp(applySpecularAA(baseAAKernel, mix(f.skinMaterial.y, f.skinMaterial.y * 0.55, skinWet)), 0.08, 1.0);
+        const vec3 dNx = dFdx(smoothN);
+        const vec3 dNy = dFdy(smoothN);
+        const float skinCurv = max(0.5 * (dot(dNx, dp1) / max(dot(dp1, dp1), 1.0e-8) + dot(dNy, dp2) / max(dot(dp2, dp2), 1.0e-8)), 0.0) / 14.2857;
+        const float skinThin = clamp(skinCurv * 2.0, 0.0, 1.0);
+        const float skinMask = hasNormTex ? clamp(normSample.a, 0.0, 1.0) : 0.5;
+        const float mq = floor(skinMask * 31.0 + 0.5);
+        const float cq = floor(sqrt(skinThin) * 23.0 + 0.5);
+        const float bq = floor(clamp(fdSkinSoft, 0.0, 1.0) * 15.0 + 0.5);
+        const float fdIdx = (mq * 24.0 + cq) * 16.0 + bq;
+        const float fdOct = floor(fdIdx / 1024.0 + 1.0e-4);
+        const float fdCode = 4.0 * exp2(fdOct) * (1.0 + (fdIdx - 1024.0 * fdOct) / 1024.0);
+
+        vec3 skinFlat = f.ambientColor.rgb * f.misc2.x;
+        if (f.skinColor.y > 0.0) {
+            const float flatLum = dot(skinFlat, vec3(0.2126, 0.7152, 0.0722));
+            if (flatLum > 1.0e-6) {
+                const vec3 softFlat = pow(max(skinFlat, vec3(0.0)), vec3(f.skinColor.y));
+                const float softLum = dot(softFlat, vec3(0.2126, 0.7152, 0.0722));
+                if (softLum > 1.0e-6) skinFlat = softFlat * (flatLum / softLum);
+            }
+        }
+        const vec3 skySharp = skyAmbientRadiance(shadeN) * f.sunDir.w;
+        const vec3 skySoft = skyAmbientRadiance(skinWorldNsoft) * f.sunDir.w;
+        const vec3 skinSky = vec3(skySoft.r, mix(skySharp.g, skySoft.g, 0.6), mix(skySharp.b, skySoft.b, 0.3));
+        const float skyLum = dot(skinSky, vec3(0.2126, 0.7152, 0.0722));
+        const float groundW = clamp(0.55 - 0.55 * skinWorldNsoft.z, 0.0, 1.0);
+        const vec3 warmGround = vec3(1.05, 0.78, 0.58) * (skyLum * groundW * 0.55);
+        const vec3 skinLit = (skinFlat + skinSky + warmGround) * baseColor;
+        vec3 skinShaded = (gamma > 1.0) ? pow(max(skinLit, vec3(0.0)), vec3(invGamma)) : skinLit;
+        float skinFogKeep = 1.0;
+        if (f.fogColor.w > 0.5) {
+            const float distS = length(v_worldPos);
+            const float rawFogS = clamp((distS - f.fogParams.x) * f.fogParams.y, 0.0, 1.0);
+            const float fogAmtS = (rawFogS > 0.0) ? pow(rawFogS, max(f.fogParams.z, 1.0e-4)) : 0.0;
+            skinShaded = mix(skinShaded, f.fogColor.rgb, fogAmtS);
+            skinFogKeep = 1.0 - fogAmtS;
+        }
+        const int dbgS = int(f.misc.y + 0.5);
+        if (dbgS == 1) skinShaded = vec3(0.15, 0.85, 0.95);
+        else if (dbgS == 2) skinShaded = (pc.params.x == 1u) ? vec3(0.15, 0.90, 0.25) : vec3(0.95, 0.85, 0.15);
+        const vec3 skinOut = (f.misc.z > 0.5 && gamma > 1.0) ? pow(max(skinShaded, vec3(0.0)), vec3(gamma)) : skinShaded;
+        const vec2 sShadeOct = encodeNormal(shadeN);
+        const vec2 sSmoothOct = encodeNormal(smoothN);
+        o_color    = vec4(skinOut, 1.0);
+        o_albedo   = vec4(baseColor, 1.0 + skinFogKeep); // FD_LF_CODE(FD_LF_SPEC, skinFogKeep)
+        o_material = vec4(6.0, sShadeOct.x, skinRough, sShadeOct.y);
+        o_normal   = vec4(sSmoothOct.x, sSmoothOct.y, min(length(v_worldPos), 65000.0), fdCode);
+        return;
+    }
+
     const bool isUnlit = !isTerrainSplat && ((matFlags & GW_MAT_UNLIT) != 0u);
     if (isUnlit) {
         const vec3 emitColU = vec3(inst.matParams.z, inst.matParams.w, inst.matParams2.x);

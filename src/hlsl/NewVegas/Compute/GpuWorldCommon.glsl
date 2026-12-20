@@ -88,7 +88,10 @@ struct GpuWorldFrame {
     vec4  parallaxData;    // TESR_ParallaxData: x=heightScale (0 off), y=pbrOn, z=0, w=parallaxLite
     vec4  outerDelta;      // xyz = curCam - anchor, w = applyDelta (>0.5 applies outerDelta even when camWorldPos.w <= 0.5, used by Ring-0)
     vec4  pbrMetal;        // TESR_PBRMetal (x=worldStrength, y=worldGreyMetal, z=colourStart, w=colourEnd)
-    vec4  legacyEnvParams; // TESR_PBREnv (x=Lighting, y=Strength, z=WithMetal, w=1+Reflectivity) (total 1168 bytes)
+    vec4  legacyEnvParams; // TESR_PBREnv (x=Lighting, y=Strength, z=WithMetal, w=1+Reflectivity)
+    vec4  skinMaterial;    // TESR_SkinMaterial (x=SpecularStrength, y=Roughness, z=Scattering, w=Translucency)
+    vec4  skinLook;        // TESR_SkinLook (x=SkyReflection, y=wetness, z=ShadowScatter, w=VanillaMatchedHighlights)
+    vec4  skinColor;       // TESR_SkinColor (x=Saturation, y=interiorAmbientChromaPower, z=blurTakes, w=active) (total 1216 bytes)
 };
 
 // Canonical GPU material descriptor (std430, 64 bytes = 4 x 16B, matching C++ MaterialResolver::GpuMaterialDesc)

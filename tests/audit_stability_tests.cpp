@@ -2053,6 +2053,18 @@ static void TestPhaseBLegacyEnvLayout() {
 	std::printf("PASS: TestPhaseBLegacyEnvLayout\n");
 }
 
+static void TestPhaseCSkinEligibility() {
+	using namespace GpuWorldEligibility;
+	CHECK(!IsClaimableWorldShader(kVtblPPLighting, kVtblSkinShader, false, true, false), "skin denied when disallowed");
+	CHECK(IsClaimableWorldShader(kVtblPPLighting, kVtblSkinShader, false, true, true), "skin allowed when enabled");
+	CHECK(IsSkinCompanionPass(0x254u, false), "BSSM_FOG_S skipped");
+	CHECK(IsSkinCompanionPass(0x14Au, false) && IsSkinCompanionPass(0x153u, false), "SFg texture passes skipped");
+	CHECK(IsSkinCompanionPass(0x132u, false) && IsSkinCompanionPass(0x149u, false), "DIFFUSE passes skipped");
+	CHECK(!IsSkinCompanionPass(0x15Du, false) && IsSkinCompanionPass(0x15Du, true), "specular obeys MuteGameHighlights");
+	CHECK(!IsSkinCompanionPass(0x107u, true), "base pass not companion");
+	std::printf("PASS: TestPhaseCSkinEligibility\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -2086,6 +2098,7 @@ int main() {
 	TestPhase3LandFadeAndStripCoalesce();
 	TestPhaseAGrassSpanAllocator();
 	TestPhaseBLegacyEnvLayout();
+	TestPhaseCSkinEligibility();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }
