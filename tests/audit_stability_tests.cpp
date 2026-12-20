@@ -1940,6 +1940,24 @@ static void TestRing0BindlessInvalidationAndMeshPin() {
 	std::printf("PASS: TestRing0BindlessInvalidationAndMeshPin\n");
 }
 
+static void TestRing0SunShadowFlagsAndLayout() {
+	// kFlagCastsShadow (bit 20) must not collide with any existing GW_FLAG_* bit
+	constexpr uint32_t kFlagCastsShadow = 0x00100000u;
+	constexpr uint32_t kKnownFlags =
+		0x0001u | 0x0002u | 0x0004u | 0x0008u | 0x0010u | 0x0020u | 0x0040u | 0x0080u |
+		0x0F00u | 0x1000u | 0x2000u | 0x4000u | 0x8000u |
+		0x00010000u | 0x00020000u | 0x00040000u | 0x00080000u |
+		0x10000000u | 0x20000000u | 0x40000000u | 0x80000000u;
+	static_assert((kFlagCastsShadow & kKnownFlags) == 0u, "kFlagCastsShadow does not collide with GW_FLAG_*");
+	static_assert((kFlagCastsShadow & (kFlagCastsShadow - 1u)) == 0u, "kFlagCastsShadow is a single bit");
+
+	struct alignas(16) CheckCullFrame { float p[5][4]; float ad[4]; uint32_t params[4]; };
+	struct alignas(16) CheckPush { float vp[4][4]; float ad[4]; uint32_t meta[4]; };
+	static_assert(sizeof(CheckCullFrame) == 112, "Ring0ShadowCullFrame ABI");
+	static_assert(sizeof(CheckPush) == 96, "ShadowRing0Push ABI");
+	std::printf("PASS: TestRing0SunShadowFlagsAndLayout\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -1968,6 +1986,7 @@ int main() {
 	TestRing0ClassifierAndEscapeHatch();
 	TestRing0FlatNodeMapAndBypass();
 	TestRing0BindlessInvalidationAndMeshPin();
+	TestRing0SunShadowFlagsAndLayout();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

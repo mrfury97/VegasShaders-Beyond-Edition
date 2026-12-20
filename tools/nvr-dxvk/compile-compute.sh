@@ -30,7 +30,7 @@ for f in *.frag *.comp; do
 done
 
 # 2. Bindless GpuDrivenWorld / GpuGrassCard / GpuLeaf stage-named .vert/.frag -> <file>.spv (Vulkan 1.2)
-for f in GpuWorld.vert GpuWorld.frag GpuWorldCoat.frag GpuWorldPayload.frag GpuShadow.vert GpuShadowOpaque.frag GpuShadowAlpha.frag \
+for f in GpuWorld.vert GpuWorld.frag GpuWorldCoat.frag GpuWorldPayload.frag GpuShadow.vert GpuShadowRing0.vert GpuShadowOpaque.frag GpuShadowAlpha.frag \
          GpuCubeShadow.vert GpuCubeShadowOpaque.frag GpuCubeShadowAlpha.frag \
          GpuReflCube.vert GpuReflCubeOpaque.frag GpuReflCubeAlpha.frag \
          GpuGrassCard.vert GpuGrassCard.frag GpuGrassCardShadow.vert GpuGrassCardShadow.frag \

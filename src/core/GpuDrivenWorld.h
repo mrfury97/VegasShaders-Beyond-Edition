@@ -104,6 +104,8 @@ namespace GpuDrivenWorld {
 		unsigned ring0Claimed = 0;
 		unsigned ring0AccumSkipped = 0;
 		unsigned ring0Demoted = 0;
+		unsigned ring0ShadowCascades = 0;
+		unsigned ring0ShadowSkipped = 0;
 		float    ring0Ms = 0.0f;
 		unsigned unclaimedCount = 0;
 		UnclaimedPassStat unclaimed[8] = {};
@@ -133,6 +135,8 @@ namespace GpuDrivenWorld {
 	void RenderGrassShadows(IDirect3DDevice9* dev);
 	void RenderGrassCards(IDirect3DDevice9* dev);
 	void BeginShadowFrame();
+	bool IsRing0SunShadowActive();
+	bool IsRing0SunShadowBypassed(const void* fadeNode);
 	void RenderSunShadowPass(
 		IDirect3DDevice9* dev,
 		const D3DXMATRIX& lightVP,
@@ -145,7 +149,9 @@ namespace GpuDrivenWorld {
 		float landDrop,
 		const std::unordered_set<NiGeometry*>& landSet,
 		int sunCascadeIdx = -1,
-		float sunMinRadius = 0.0f);
+		float sunMinRadius = 0.0f,
+		bool includeRing0Static = false,
+		bool allowRing0Alpha = true);
 	void RenderCubeShadowPass(
 		IDirect3DDevice9* dev,
 		const D3DXMATRIX& faceVP,

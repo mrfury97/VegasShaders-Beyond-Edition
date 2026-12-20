@@ -26,6 +26,7 @@ namespace Ring0World {
 	constexpr double   kIngestBudgetMs    = 1.5;
 	constexpr uint32_t kPollRefsPerFrame  = 32u;
 	constexpr double   kReanchorDist      = 8192.0;
+	constexpr uint32_t kFlagCastsShadow   = 0x00100000u; // matches GW_FLAG_CASTS_SHADOW in GpuWorldCommon.glsl
 
 	struct CellKey {
 		uint32_t wsFid = 0u;
@@ -165,6 +166,13 @@ namespace Ring0World {
 
 		inline void WriteInstIndexCount(RawInstance& raw, uint32_t idxCnt) {
 			std::memcpy(raw.data + 84u, &idxCnt, 4u); // geom.y (offset 5*16 + 4 = 84)
+		}
+
+		inline void SetInstFlag(RawInstance& raw, uint32_t bit) {
+			uint32_t flags = 0u;
+			std::memcpy(&flags, raw.data + 92u, 4u); // geom.w (offset 5*16 + 12 = 92)
+			flags |= bit;
+			std::memcpy(raw.data + 92u, &flags, 4u);
 		}
 
 		inline Ring0Classifier::TransformSnapshot SnapshotRef(const TESObjectREFR* r) {
@@ -352,6 +360,10 @@ namespace Ring0World {
 
 	inline uint32_t WholeNodeCount() noexcept {
 		return detail::sWholeNodeMap.Count();
+	}
+
+	inline bool IsWholeNodeRetained(const void* fadeNode) noexcept {
+		return fadeNode != nullptr && detail::sWholeNodeMap.Find(fadeNode) != nullptr;
 	}
 
 	inline bool UsesBufferData(const NiGeometryBufferData* bd) noexcept {
@@ -711,6 +723,12 @@ namespace Ring0World {
 				}
 				const uint32_t gCount = (uint32_t)c.geoms.size() - gBegin;
 				if (gCount > 0u) {
+					if (allOk) {
+						for (uint32_t gi = gBegin; gi < gBegin + gCount && gi < (uint32_t)c.geoms.size(); gi++) {
+							if (c.geoms[gi].castsShadow)
+								detail::SetInstFlag(c.geoms[gi].instTemplate, kFlagCastsShadow);
+						}
+					}
 					Ring0RefEntry re = {};
 					re.refFid = refr->refID;
 					re.refr = refr;

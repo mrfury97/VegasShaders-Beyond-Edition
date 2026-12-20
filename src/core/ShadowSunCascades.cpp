@@ -22,6 +22,7 @@
 #include "ViewModelLight.h"	// UNOFFICIAL 2026-11-15 DeferredFirstPerson: the view model map's light transform for the first-person deferred sun pass
 #include "GpuProfiler.h"
 #include "Occlusion.h"	// UNOFFICIAL 2026-11-29 occluded shadow casters
+#include "GpuDrivenWorld.h"
 #include "ShadowManagerInternal.h"
 using namespace ShadowManagerInternal;
 
@@ -164,6 +165,10 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 #endif
 	}
 
+	bool bypassRing0 = GpuDrivenWorld::IsRing0SunShadowActive();
+#if NVR_TEST_TOOLS
+	if (OrthoProbe::Recording || SunShadowStats::Current) bypassRing0 = false;
+#endif
 	for (TList<TESObjectREFR>::Entry* entry = &Cell->objectList.First; entry; entry = entry->next) {
 		TESObjectREFR* const ref = entry->item;
 		if (!ref || (ref->flags & TESForm::FormFlags::kFormFlags_NotCastShadows) != 0 || !ref->baseForm) continue;
@@ -171,6 +176,11 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		if (!candMask) continue;
 		NiNode* const refNode = ref->GetNode();
 		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
+		const UInt8 rft = ref->baseForm->formType;
+		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection) &&
+			GpuDrivenWorld::IsRing0SunShadowBypassed(refNode)) {
+			continue;
+		}
 		const NiBound* const refBound = refNode->GetWorldBound();
 		if (refBound) {
 			const float r = refBound->Radius;

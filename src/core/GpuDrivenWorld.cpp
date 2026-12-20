@@ -115,6 +115,7 @@ namespace {
 	constexpr UInt32 kFlagEnvMapped       = 0x4000u;
 	constexpr UInt32 kFlagHasGlow         = 0x8000u;
 	constexpr UInt32 kFlagSkinned         = 0x00010000u;
+	constexpr UInt32 kFlagCastsShadow     = 0x00100000u;
 	constexpr UInt32 kFlagDecal           = 0x10000000u;
 	constexpr UInt32 kFlagParallax        = 0x20000000u;
 	constexpr UInt32 kFlagPlantWind       = 0x40000000u;
@@ -208,6 +209,20 @@ namespace {
 		UInt32 meta[4];
 	};
 	static_assert(sizeof(CubeShadowPushData) == 96, "CubeShadowPushData must match GpuCubeShadow.vert (96 bytes)");
+
+	struct alignas(16) Ring0ShadowCullFrame {
+		float  frustumPlanes[5][4];
+		float  anchorDelta[4];
+		UInt32 params[4];
+	};
+	static_assert(sizeof(Ring0ShadowCullFrame) == 112, "Ring0ShadowCullFrame must match GpuShadowRing0Cull.comp (112 bytes)");
+
+	struct alignas(16) ShadowRing0Push {
+		float  vpRows[4][4];
+		float  anchorDelta[4];
+		UInt32 meta[4];
+	};
+	static_assert(sizeof(ShadowRing0Push) == 96, "ShadowRing0Push must match GpuShadowRing0.vert (96 bytes)");
 
 	struct alignas(16) GpuWorldFrame {
 		float  vpRows[4][4];
@@ -560,7 +575,14 @@ namespace {
 	ID3D9NvrExtBuffer*           sRing0FrameBuf    = nullptr;
 	ID3D9NvrExtBuffer*           sRing0IndirectBuf = nullptr;
 	ID3D9NvrExtBuffer*           sRing0CountBuf    = nullptr;
+	ID3D9NvrExtBuffer*           sRing0ShadowFrameBuf = nullptr;
+	ID3D9NvrExtBuffer*           sRing0ShadowIndBuf   = nullptr;
+	ID3D9NvrExtBuffer*           sRing0ShadowCountBuf = nullptr;
+	ID3D9NvrExtPipeline*         sRing0ShadowCullPipe = nullptr;
+	ID3D9NvrExtBindlessPipeline* sRing0ShadowOpaquePipe = nullptr;
+	ID3D9NvrExtBindlessPipeline* sRing0ShadowAlphaPipe  = nullptr;
 	bool                         sRing0Ready       = false;
+	bool                         sRing0ShadowReady = false;
 	bool                         sRing0Active      = false;
 	bool                         sRing0TickedThisFrame = false;
 	UInt32                       sCompanionFogClaimed = 0u;
@@ -568,6 +590,8 @@ namespace {
 	UInt32                       sNoLightClaimed      = 0u;
 	UInt32                       sRing0Claimed        = 0u;
 	UInt32                       sRing0AccumSkipped   = 0u;
+	UInt32                       sRing0ShadowCascades = 0u;
+	UInt32                       sRing0ShadowSkipped  = 0u;
 	double                       sRing0MsSum          = 0.0;
 	ID3D9NvrExtBuffer*           sRejectedBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sMidHizBuf        = nullptr;
@@ -1692,6 +1716,7 @@ namespace {
 		ok = ok && createBuf(kStatsBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld OuterCountBuf", &sOuterCountBuf);
 		ok = ok && createBuf(kMaxInstances * sizeof(UInt32), NVR_EXT_BUFFER_STORAGE, "GpuWorld RejectedBuf", &sRejectedBuf);
 		sRing0Ready = false;
+		sRing0ShadowReady = false;
 		if (ok) {
 			const bool r0Ok =
 				createBuf(Ring0World::kMaxRing0Instances * (UINT)sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld Ring0InstBuf", &sRing0InstBuf) &&
@@ -1914,6 +1939,57 @@ namespace {
 					pdesc.pDebugName        = "GpuShadow Outer Alpha";
 					ok = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sOuterShadowAlphaPipe)) && sOuterShadowAlphaPipe;
 				}
+			}
+		}
+		if (ok && sRing0Ready) {
+			const bool r0ShBufOk =
+				createBuf((UINT)sizeof(Ring0ShadowCullFrame), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuShadow Ring0CullFrameBuf", &sRing0ShadowFrameBuf) &&
+				createBuf(4u * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuShadow Ring0IndBuf", &sRing0ShadowIndBuf) &&
+				createBuf(64u, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuShadow Ring0CountBuf", &sRing0ShadowCountBuf);
+			bool r0ShPipeOk = false;
+			if (r0ShBufOk && sRing0ShadowIndBuf) {
+				ext->ClearBuffer(sRing0ShadowIndBuf, 0, 4u * Ring0World::kMaxRing0Instances * sizeof(DrawIndexedIndirectCmd), 0);
+				const NVR_EXT_BINDING_DESC r0ShCullB[] = {
+					{ 0, 0, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 0, 1, NVR_EXT_BIND_STORAGE_BUFFER, 1, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 0, 2, NVR_EXT_BIND_STORAGE_BUFFER, 2, NVR_EXT_VIEW_2D, TRUE,  0 },
+					{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 3, NVR_EXT_VIEW_2D, TRUE,  0 },
+				};
+				std::vector<char> r0ShVsWords, r0ShOpWords, r0ShAlWords;
+				r0ShPipeOk = CreateSpirvComputePipeline("GpuShadowRing0Cull", r0ShCullB, _countof(r0ShCullB), 0, &sRing0ShadowCullPipe) &&
+					DxvkCompute::LoadSpirv("GpuShadowRing0.vert", r0ShVsWords) &&
+					DxvkCompute::LoadSpirv("GpuShadowOpaque.frag", r0ShOpWords) &&
+					DxvkCompute::LoadSpirv("GpuShadowAlpha.frag", r0ShAlWords);
+				if (r0ShPipeOk) {
+					NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
+					pdesc.pVertexSpirv       = r0ShVsWords.data();
+					pdesc.VertexSpirvSize    = (UINT)r0ShVsWords.size();
+					pdesc.pFragmentSpirv     = r0ShOpWords.data();
+					pdesc.FragmentSpirvSize  = (UINT)r0ShOpWords.size();
+					pdesc.StorageBufferCount = 2u;
+					pdesc.PushConstantSize   = sizeof(ShadowRing0Push);
+					pdesc.ColorTargetCount   = 1u;
+					pdesc.Blend              = NVR_EXT_BLEND_NONE;
+					pdesc.pDebugName         = "GpuShadow Ring0 Opaque";
+					r0ShPipeOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sRing0ShadowOpaquePipe)) && sRing0ShadowOpaquePipe;
+					if (r0ShPipeOk) {
+						pdesc.pFragmentSpirv    = r0ShAlWords.data();
+						pdesc.FragmentSpirvSize = (UINT)r0ShAlWords.size();
+						pdesc.pDebugName        = "GpuShadow Ring0 Alpha";
+						r0ShPipeOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sRing0ShadowAlphaPipe)) && sRing0ShadowAlphaPipe;
+					}
+				}
+			}
+			if (r0ShBufOk && r0ShPipeOk) {
+				sRing0ShadowReady = true;
+			} else {
+				DxvkCompute::Drop(sRing0ShadowAlphaPipe);
+				DxvkCompute::Drop(sRing0ShadowOpaquePipe);
+				DxvkCompute::Drop(sRing0ShadowCullPipe);
+				DxvkCompute::Drop(sRing0ShadowCountBuf);
+				DxvkCompute::Drop(sRing0ShadowIndBuf);
+				DxvkCompute::Drop(sRing0ShadowFrameBuf);
+				Logger::Log("[WARNING] GpuDrivenWorld: Ring-0 shadow buffers/pipelines failed to init; keeping Ring-0 shadows on CPU walk");
 			}
 		}
 		if (ok) {
@@ -6277,6 +6353,8 @@ void BeginShadowFrame() {
 	sShadowFallback     = 0u;
 	sShadowCascades     = 0u;
 	sShadowMs           = 0.0f;
+	sRing0ShadowCascades = 0u;
+	sRing0ShadowSkipped  = 0u;
 	sCubeClaimed        = 0u;
 	sCubeSkinned        = 0u;
 	sCubeFallback       = 0u;
@@ -6294,11 +6372,26 @@ void BeginShadowFrame() {
 	Stats.shadowFallback = 0u;
 	Stats.shadowCascades = 0u;
 	Stats.shadowMs       = 0.0f;
+	Stats.ring0ShadowCascades = 0u;
+	Stats.ring0ShadowSkipped  = 0u;
 	Stats.cubeClaimed    = 0u;
 	Stats.cubeSkinned    = 0u;
 	Stats.cubeFallback   = 0u;
 	Stats.cubeFaces      = 0u;
 	Stats.cubeMs         = 0.0f;
+}
+
+bool IsRing0SunShadowActive() {
+	return sWanted && sReady && sRing0Ready && sRing0ShadowReady && sRing0Wanted && sRing0BypassWanted &&
+		!IsMaterialDebugViewActive() && !RtPathTrace::Replacing() &&
+		TheShaderManager && TheShaderManager->GameState.isExterior &&
+		Ring0World::WholeNodeCount() > 0u && Ring0World::HighWaterSlots() > 0u;
+}
+
+bool IsRing0SunShadowBypassed(const void* fadeNode) {
+	if (!IsRing0SunShadowActive() || !Ring0World::IsWholeNodeRetained(fadeNode)) return false;
+	sRing0ShadowSkipped++;
+	return true;
 }
 
 namespace {
@@ -6318,11 +6411,14 @@ namespace {
 		float cubeRange,
 		bool minBlend,
 		int sunCascadeIdx = -1,
-		float sunMinRadius = 0.0f) {
+		float sunMinRadius = 0.0f,
+		bool includeRing0Static = false,
+		bool allowRing0Alpha = true) {
 		if (!sWanted || !dev || !TheRenderManager) return;
 		const bool wantOuterSun = !isCube && (sunCascadeIdx >= 0) && OuterRingLod::HasRenderableData()
 			&& OuterRingLod::GetVertexBuffer() && OuterRingLod::GetIndexBuffer();
-		if (!wantOuterSun &&
+		const bool wantRing0Sun = !isCube && includeRing0Static && IsRing0SunShadowActive();
+		if (!wantOuterSun && !wantRing0Sun &&
 			(!opaquePass || opaquePass->GeometryList.empty()) &&
 			(!alphaPass || alphaPass->GeometryList.empty()) &&
 			(!skinnedPass || skinnedPass->GeometryList.empty())) {
@@ -6899,6 +6995,118 @@ namespace {
 			}
 		}
 
+		if (wantRing0Sun) {
+			ID3D9NvrExt* ext = DxvkCompute::Extension();
+			auto flushSlot = [&](uint32_t slotIdx, const Ring0World::RawInstance& raw) -> bool {
+				return sRing0InstBuf && SUCCEEDED(ext->UpdateBuffer(sRing0InstBuf, slotIdx * (UINT)sizeof(GpuWorldInstance), (UINT)sizeof(GpuWorldInstance), raw.data));
+			};
+			Ring0World::FlushDirtySlots(flushSlot);
+
+			double r0Anchor[3] = {};
+			Ring0World::GetAnchor(r0Anchor);
+			const UINT r0HighWater = Ring0World::HighWaterSlots();
+			float vpRows[4][4];
+			for (int c = 0; c < 4; c++) {
+				vpRows[c][0] = lightVP.m[0][c];
+				vpRows[c][1] = lightVP.m[1][c];
+				vpRows[c][2] = lightVP.m[2][c];
+				vpRows[c][3] = lightVP.m[3][c];
+			}
+			const float pL[4] = { vpRows[3][0] + vpRows[0][0], vpRows[3][1] + vpRows[0][1], vpRows[3][2] + vpRows[0][2], vpRows[3][3] + vpRows[0][3] };
+			const float pR[4] = { vpRows[3][0] - vpRows[0][0], vpRows[3][1] - vpRows[0][1], vpRows[3][2] - vpRows[0][2], vpRows[3][3] - vpRows[0][3] };
+			const float pB[4] = { vpRows[3][0] + vpRows[1][0], vpRows[3][1] + vpRows[1][1], vpRows[3][2] + vpRows[1][2], vpRows[3][3] + vpRows[1][3] };
+			const float pT[4] = { vpRows[3][0] - vpRows[1][0], vpRows[3][1] - vpRows[1][1], vpRows[3][2] - vpRows[1][2], vpRows[3][3] - vpRows[1][3] };
+			const float pF[4] = { vpRows[3][0] - vpRows[2][0], vpRows[3][1] - vpRows[2][1], vpRows[3][2] - vpRows[2][2], vpRows[3][3] - vpRows[2][3] };
+
+			Ring0ShadowCullFrame cf = {};
+			NormalizePlane(pL, cf.frustumPlanes[0]);
+			NormalizePlane(pR, cf.frustumPlanes[1]);
+			NormalizePlane(pB, cf.frustumPlanes[2]);
+			NormalizePlane(pT, cf.frustumPlanes[3]);
+			NormalizePlane(pF, cf.frustumPlanes[4]);
+			cf.anchorDelta[0] = (float)(cam[0] - r0Anchor[0]);
+			cf.anchorDelta[1] = (float)(cam[1] - r0Anchor[1]);
+			cf.anchorDelta[2] = (float)(cam[2] - r0Anchor[2]);
+			cf.anchorDelta[3] = sunMinRadius;
+			cf.params[0] = r0HighWater;
+			cf.params[1] = Ring0World::kMaxRing0Instances;
+			cf.params[2] = twoSided ? 1u : 0u;
+			cf.params[3] = allowRing0Alpha ? 1u : 0u;
+
+			const UInt32 zeros4[4] = {};
+			if (ext && sRing0ShadowFrameBuf && sRing0ShadowCountBuf && sRing0ShadowCullPipe &&
+				UploadBufferChunked(ext, sRing0ShadowFrameBuf, 0u, &cf, sizeof(cf)) &&
+				UploadBufferChunked(ext, sRing0ShadowCountBuf, 0u, zeros4, sizeof(zeros4))) {
+				const NVR_EXT_RESOURCE_BINDING r0ShB[] = {
+					{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sRing0ShadowFrameBuf, 0, 0, 0, FALSE },
+					{ 1, NVR_EXT_BIND_STORAGE_BUFFER, sRing0InstBuf,        0, 0, 0, FALSE },
+					{ 2, NVR_EXT_BIND_STORAGE_BUFFER, sRing0ShadowIndBuf,   0, 0, 0, FALSE },
+					{ 3, NVR_EXT_BIND_STORAGE_BUFFER, sRing0ShadowCountBuf, 0, 0, 0, FALSE },
+				};
+				NVR_EXT_DISPATCH_DESC dd = {};
+				dd.pPipeline    = sRing0ShadowCullPipe;
+				dd.BindingCount = _countof(r0ShB);
+				dd.pBindings    = r0ShB;
+				dd.GroupsX      = (r0HighWater + 63u) / 64u;
+				dd.GroupsY      = 1u;
+				dd.GroupsZ      = 1u;
+				if (SUCCEEDED(ext->Dispatch(&dd))) {
+					ShadowRing0Push pc = {};
+					std::memcpy(pc.vpRows, vpRows, sizeof(vpRows));
+					pc.anchorDelta[0] = cf.anchorDelta[0];
+					pc.anchorDelta[1] = cf.anchorDelta[1];
+					pc.anchorDelta[2] = cf.anchorDelta[2];
+					pc.meta[0] = r0HighWater;
+					pc.meta[1] = kMaxVertices;
+
+					NVR_EXT_DEPTH_STENCIL r0ds = {};
+					r0ds.pResource        = ds.ptr;
+					r0ds.DepthTest        = TRUE;
+					r0ds.DepthWrite       = TRUE;
+					r0ds.DepthCompare     = NVR_EXT_COMPARE_LESS_EQUAL;
+					r0ds.StencilReadMask  = 0xFFu;
+					r0ds.StencilWriteMask = 0xFFu;
+
+					NVR_EXT_BINDLESS_DRAW_DESC r0dd = {};
+					r0dd.TargetCount        = 1u;
+					r0dd.Targets[0]         = { rt0.ptr, 0, 0, FALSE };
+					r0dd.pDepthStencil      = &r0ds;
+					r0dd.ViewportX          = (INT)vp.X;
+					r0dd.ViewportY          = (INT)vp.Y;
+					r0dd.ViewportWidth      = vp.Width;
+					r0dd.ViewportHeight     = vp.Height;
+					r0dd.Multisample        = (d0.MultiSampleType != D3DMULTISAMPLE_NONE) ? TRUE : FALSE;
+					r0dd.StorageBufferCount = 2u;
+					r0dd.pStorageBuffers[0] = sRing0InstBuf;
+					r0dd.pStorageBuffers[1] = sVertexBuf;
+					r0dd.pIndexBuffer       = sIndexBuf;
+					r0dd.pIndirectArgs      = sRing0ShadowIndBuf;
+					r0dd.IndirectStride     = sizeof(DrawIndexedIndirectCmd);
+					r0dd.pCountBuffer       = sRing0ShadowCountBuf;
+					r0dd.MaxDrawCount       = r0HighWater;
+					r0dd.pPushData          = &pc;
+					r0dd.PushDataSize       = sizeof(pc);
+
+					for (int b = 0; b < 4; b++) {
+						if (b >= 2 && !allowRing0Alpha) continue;
+						r0dd.pPipeline      = (b < 2) ? sRing0ShadowOpaquePipe : sRing0ShadowAlphaPipe;
+						r0dd.CullMode       = (b & 1) ? NVR_EXT_CULL_NONE : NVR_EXT_CULL_BACK;
+						r0dd.IndirectOffset = (UINT)b * Ring0World::kMaxRing0Instances * (UINT)sizeof(DrawIndexedIndirectCmd);
+						r0dd.CountOffset    = (UINT)b * 4u;
+						const HRESULT hrR0Sh = sBindless->DrawBindlessIndirectCount(&r0dd);
+						if (FAILED(hrR0Sh)) {
+							static bool sWarnedR0Sh = false;
+							if (!sWarnedR0Sh) {
+								sWarnedR0Sh = true;
+								Logger::Log("[WARNING] GpuDrivenWorld: Ring-0 shadow DrawBindlessIndirectCount failed (hr=0x%08lX)", hrR0Sh);
+							}
+						}
+					}
+					sRing0ShadowCascades++;
+				}
+			}
+		}
+
 		LARGE_INTEGER t1;
 		QueryPerformanceCounter(&t1);
 		const float ms = sQpcInvMs > 0.0 ? (float)((double)(t1.QuadPart - t0.QuadPart) * sQpcInvMs) : 0.0f;
@@ -6911,6 +7119,8 @@ namespace {
 			Stats.shadowFallback = sShadowFallback;
 			Stats.shadowCascades = sShadowCascades;
 			Stats.shadowMs       = sShadowMs;
+			Stats.ring0ShadowCascades = sRing0ShadowCascades;
+			Stats.ring0ShadowSkipped  = sRing0ShadowSkipped;
 		} else {
 			sCubeMs += ms;
 			sCubeMsSum += ms;
@@ -6940,11 +7150,13 @@ void RenderSunShadowPass(
 	float landDrop,
 	const std::unordered_set<NiGeometry*>& landSet,
 	int sunCascadeIdx,
-	float sunMinRadius) {
+	float sunMinRadius,
+	bool includeRing0Static,
+	bool allowRing0Alpha) {
 	static const D3DXVECTOR3 kZero(0.0f, 0.0f, 0.0f);
 	RenderShadowPassInternal(dev, lightVP, vp, opaquePass, alphaPass, skinnedPass,
 		twoSided, skinnedAlphaTest, landDrop, &landSet, false, kZero, 0.0f, false,
-		sunCascadeIdx, sunMinRadius);
+		sunCascadeIdx, sunMinRadius, includeRing0Static, allowRing0Alpha);
 }
 
 void RenderCubeShadowPass(
@@ -8119,13 +8331,14 @@ void OnFrameEnd() {
 			char fbBuf[256], flBuf[256];
 			FormatFallbackReasons(Stats.fallbackReasons, fbBuf, sizeof(fbBuf));
 			FormatFlagBits(Stats.skipFl0Bits, Stats.skipFl1Bits, flBuf, sizeof(flBuf));
-			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u %.2fms), grass=%u(t=%u fb=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
+			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
 				Stats.claimed, Stats.skinnedClaimed, Stats.skinnedParts,
 				Stats.pass1Back, Stats.pass1TwoSided, Stats.pass2Back, Stats.pass2TwoSided,
 				Stats.frustumCulled, Stats.hizOccluded,
 				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed,
 				Stats.ring0Cells, Stats.ring0Refs, Stats.ring0WholeRefs, Stats.ring0Geoms,
-				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted, avgRing0Ms,
+				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted,
+				Stats.ring0ShadowCascades, Stats.ring0ShadowSkipped, avgRing0Ms,
 				Stats.grassClaimed, Stats.grassTufts, Stats.grassFallback, avgGrassMs,
 				Stats.leafClaimed, Stats.leafFallback, avgLeafMs,
 				Stats.cachedMeshes, Stats.textureSlots,
@@ -8249,12 +8462,19 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sOuterFrameBuf);
 	DxvkCompute::Drop(sOuterIndirectBuf);
 	DxvkCompute::Drop(sOuterCountBuf);
+	DxvkCompute::Drop(sRing0ShadowAlphaPipe);
+	DxvkCompute::Drop(sRing0ShadowOpaquePipe);
+	DxvkCompute::Drop(sRing0ShadowCullPipe);
+	DxvkCompute::Drop(sRing0ShadowCountBuf);
+	DxvkCompute::Drop(sRing0ShadowIndBuf);
+	DxvkCompute::Drop(sRing0ShadowFrameBuf);
 	DxvkCompute::Drop(sRing0CountBuf);
 	DxvkCompute::Drop(sRing0IndirectBuf);
 	DxvkCompute::Drop(sRing0FrameBuf);
 	DxvkCompute::Drop(sRing0InstBuf);
 	Ring0World::InvalidateAll();
 	sRing0Ready = false;
+	sRing0ShadowReady = false;
 	sRing0Active = false;
 	sRing0TickedThisFrame = false;
 	sRing0AccumSkipped = 0u;

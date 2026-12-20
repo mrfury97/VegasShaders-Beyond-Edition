@@ -33,6 +33,8 @@ namespace {
 	D3DVIEWPORT9 SunShadowGpuVp = {};
 	int SunShadowCascadeIdx = -1;
 	float SunShadowMinRadius = 0.0f;
+	bool SunShadowIncludeRing0 = false;
+	bool SunShadowAllowRing0Alpha = true;
 	D3DXVECTOR3 CubeShadowEyeRel = {};
 	float CubeShadowRange = 0.0f;
 }
@@ -1155,7 +1157,9 @@ void ShadowManager::RenderAccums() {
 			RenderPass::LandDrop,
 			RenderPass::LandSet,
 			SunShadowCascadeIdx,
-			SunShadowMinRadius);
+			SunShadowMinRadius,
+			SunShadowIncludeRing0,
+			SunShadowAllowRing0Alpha);
 	}
 	else if (CubeShadowUseGpu && !SuppressGpuSunShadows &&
 		!RenderPass::BindDiffuse && !RenderPass::BindGlow && RenderPass::LayerMode == 0 &&
@@ -2877,7 +2881,13 @@ void ShadowManager::RenderShadowMaps() {
 				if (oneWalk) PushSunCasters(i, dynamicFilter);
 				else if (!flat) WalkShadowMap(sm);
 				RenderPass::Lean = leanDraws;
+				SunShadowIncludeRing0 = oneWalk && (dynamicFilter <= 0) && sm->Forms.Statics && !flat;
+				SunShadowAllowRing0Alpha = sm->Forms.AlphaEnabled;
+#if NVR_TEST_TOOLS
+				if (verify) SunShadowIncludeRing0 = false;
+#endif
 				DrawShadowMap(sm, oneWalk);
+				SunShadowIncludeRing0 = false;
 				RenderPass::Lean = false;
 #if NVR_TEST_TOOLS
 				if (verify >= 2 && (oneWalk || flat || leanDraws)) {

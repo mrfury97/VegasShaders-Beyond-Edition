@@ -139,6 +139,7 @@ struct GpuMaterialDesc {
 #define GW_FLAG_OUTER_GRASS      0x00020000u
 #define GW_FLAG_OUTER_BUSH       0x00040000u
 #define GW_FLAG_OUTER_WATER      0x00080000u
+#define GW_FLAG_CASTS_SHADOW     0x00100000u
 #define GW_FLAG_DECAL            0x10000000u
 #define GW_FLAG_PARALLAX         0x20000000u
 #define GW_FLAG_PLANT_WIND       0x40000000u

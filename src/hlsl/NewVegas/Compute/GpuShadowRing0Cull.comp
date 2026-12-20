@@ -1,0 +1,63 @@
+// GPU frustum culling for retained Ring-0 static sun shadow casters (Tier 3 Step 5).
+// Emits 4 DrawIndexedIndirectCmd buckets:
+//   0 = opaque back-culled, 1 = opaque two-sided, 2 = alpha-test back-culled, 3 = alpha-test two-sided.
+// Near plane is intentionally omitted so depth-pancaked casters behind the shadow frustum still cast shadows.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "GpuWorldCommon.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Ring0ShadowCullFrame {
+    vec4  frustumPlanes[5]; // L, R, B, T, F normalized ortho planes in cam-rel world space
+    vec4  anchorDelta;      // xyz = curCam - r0Anchor, w = minRadius
+    uvec4 params;           // x = highWater, y = maxStride, z = forceTwoSided, w = allowAlpha
+}; // 112 bytes
+
+layout(set = 0, binding = 0, std430) readonly  buffer CullFrameBuf { Ring0ShadowCullFrame cf; };
+layout(set = 0, binding = 1, std430) readonly  buffer InstBuf      { GpuWorldInstance instances[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer IndBuf       { DrawIndexedIndirectCmd cmds[]; };
+layout(set = 0, binding = 3, std430)           buffer CountBuf     { uint counts[4]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= cf.params.x) return;
+
+    const GpuWorldInstance inst = instances[idx];
+    const uint idxCount = inst.geom.y;
+    const uint flags    = inst.geom.w;
+    if (idxCount < 3u || (flags & GW_FLAG_CASTS_SHADOW) == 0u) return;
+
+    const bool isAlpha = (flags & GW_FLAG_ALPHA_TEST) != 0u;
+    if (isAlpha && cf.params.w == 0u) return;
+
+    const vec3 lc = 0.5 * (inst.bmin.xyz + inst.bmax.xyz);
+    const vec3 le = max(0.5 * (inst.bmax.xyz - inst.bmin.xyz), vec3(0.0));
+    const vec3 wc = vec3(
+        dot(inst.row0.xyz, lc) + inst.row0.w,
+        dot(inst.row1.xyz, lc) + inst.row1.w,
+        dot(inst.row2.xyz, lc) + inst.row2.w) - cf.anchorDelta.xyz;
+    const vec3 we = vec3(
+        dot(abs(inst.row0.xyz), le),
+        dot(abs(inst.row1.xyz), le),
+        dot(abs(inst.row2.xyz), le));
+
+    if (dot(we, we) < cf.anchorDelta.w * cf.anchorDelta.w) return;
+
+    for (int i = 0; i < 5; i++) {
+        const vec4 p = cf.frustumPlanes[i];
+        if (dot(p.xyz, wc) + p.w + dot(abs(p.xyz), we) < 0.0) return;
+    }
+
+    const bool twoSided = (cf.params.z != 0u) || ((flags & GW_FLAG_TWO_SIDED) != 0u);
+    const uint bucket = (isAlpha ? 2u : 0u) + (twoSided ? 1u : 0u);
+    const uint slot = atomicAdd(counts[bucket], 1u);
+    if (slot >= cf.params.y) return;
+
+    const uint outIdx = bucket * cf.params.y + slot;
+    cmds[outIdx].indexCount    = idxCount;
+    cmds[outIdx].instanceCount = 1u;
+    cmds[outIdx].firstIndex    = inst.geom.x;
+    cmds[outIdx].vertexOffset  = int(inst.geom.z);
+    cmds[outIdx].firstInstance = idx;
+}
