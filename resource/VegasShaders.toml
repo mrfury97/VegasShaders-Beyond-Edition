@@ -167,6 +167,8 @@ GpuDrivenWorldDebug = 0
 GpuDrivenWorldOuterGrassRing = 0
 GpuDrivenWorldOuterRing = 9
 GpuDrivenWorldOuterTexMax = 1024
+GpuDrivenWorldRing0 = true
+GpuDrivenWorldRing0Bypass = true
 GpuDrivenWorldTwoPass = true
 GrassTiming = 0
 HiddenObjectCulling = true
@@ -2779,15 +2781,15 @@ Transmission = false
 
 [_Shaders.Skin.Scattering]
 AlbedoDetail = 1.0
-DepthFollow = 0.285
+DepthFollow = 0.333
 FalloffBlue = 0.3
 FalloffGreen = 0.37
-FalloffRed = 0.527
+FalloffRed = 0.51
 ScreenSpace = true
 StrengthBlue = 0.28
 StrengthGreen = 0.41
 StrengthRed = 0.719
-Width = 28.0
+Width = 30.3669
 
 [_Shaders.Skin.Status]
 Enabled = true
