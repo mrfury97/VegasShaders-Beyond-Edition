@@ -49,6 +49,7 @@
 #include "EyeMesh.h"
 #include "DeferredSkin.h"
 #include "../effects/Skin/Skin.h"
+#include "BlendedLayerFix.h"
 
 namespace RtPathTrace { bool Replacing(); }
 
@@ -570,6 +571,17 @@ namespace {
 	ID3D9NvrExtBindlessPipeline* sGrassDrawPipe    = nullptr;
 	ID3D9NvrExtBindlessPipeline* sGrassShadowPipe  = nullptr;
 	ID3D9NvrExtBindlessPipeline* sLeafDrawPipe     = nullptr;
+	ID3D9NvrExtBindlessPipeline* sBlendAlphaPipe   = nullptr;
+	ID3D9NvrExtBindlessPipeline* sBlendAddPipe     = nullptr;
+	ID3D9NvrExtBindlessPipeline* sBlendMulPipe     = nullptr;
+	ID3D9NvrExtBuffer*           sBlendInstBuf     = nullptr;
+	ID3D9NvrExtBuffer*           sBlendIndirectBuf = nullptr;
+	bool                         sBlendPipeReady   = false;
+	bool                         sBlendActive      = false;
+	bool                         sBlendFrameValid  = false;
+	GpuWorldFrame                sLastWorldFrame   = {};
+	UInt32                       sBlendClaimed     = 0u;
+	constexpr UInt32             kMaxBlendInstances = 4096u;
 
 	ID3D9NvrExtBuffer*           sVertexBuf        = nullptr;
 	ID3D9NvrExtBuffer*           sIndexBuf         = nullptr;
@@ -950,6 +962,10 @@ namespace {
 	FlatPtrSet                   sClaimedAdGeom;
 	FlatPtrSet                   sClaimedL30Geom;
 	FlatPtrSet                   sClaimedSkinGeom;
+	FlatPtrSet                   sClaimedParallaxGeom;
+	FlatPtrSet                   sClaimedBlendPasses;
+	std::vector<GpuWorldInstance> sBlendInsts;
+	std::vector<DrawIndexedIndirectCmd> sBlendCmds;
 	FrameTexCache                sFrameTexCache;
 	FlatGenPtrMap<IDirect3DTexture9, UINT, 4096u> sFrameRawTexCache;
 	struct CachedMesh;
@@ -2269,6 +2285,16 @@ namespace {
 			}
 			if (!leafOk) {
 				DxvkCompute::Drop(sLeafDrawPipe);
+	DxvkCompute::Drop(sBlendMulPipe);
+	DxvkCompute::Drop(sBlendAddPipe);
+	DxvkCompute::Drop(sBlendAlphaPipe);
+	DxvkCompute::Drop(sBlendIndirectBuf);
+	DxvkCompute::Drop(sBlendInstBuf);
+	sBlendPipeReady = false;
+	sBlendActive = false;
+	sBlendFrameValid = false;
+	sClaimedBlendPasses.Clear();
+	sClaimedParallaxGeom.Clear();
 				DxvkCompute::Drop(sLeafCountBuf);
 				DxvkCompute::Drop(sLeafIndBuf);
 				DxvkCompute::Drop(sLeafDataBuf);
@@ -2279,6 +2305,44 @@ namespace {
 				Logger::Log("[WARNING] GpuDrivenWorld: GPU SpeedTree leaf pipeline failed to init; leaving leaves on D3D9");
 			} else {
 				sLeafReady = true;
+			}
+		}
+		// Phase D2: single-target order-independent static blended overlay pipelines
+		sBlendPipeReady = false;
+		if (ok) {
+			std::vector<char> bVsWords, bFsWords;
+			const bool bOk =
+				createBuf(kMaxBlendInstances * (UINT)sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BlendInstBuf", &sBlendInstBuf) &&
+				createBuf(kMaxBlendInstances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BlendIndirectBuf", &sBlendIndirectBuf) &&
+				DxvkCompute::LoadSpirv("GpuWorldBlend.vert", bVsWords) &&
+				DxvkCompute::LoadSpirv("GpuWorldBlend.frag", bFsWords);
+			if (bOk) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC bp = {};
+				bp.pVertexSpirv       = bVsWords.data();
+				bp.VertexSpirvSize    = (UINT)bVsWords.size();
+				bp.pFragmentSpirv     = bFsWords.data();
+				bp.FragmentSpirvSize  = (UINT)bFsWords.size();
+				bp.StorageBufferCount = 3u;
+				bp.PushConstantSize   = 16u;
+				bp.ColorTargetCount   = 1u;
+				bp.Blend              = NVR_EXT_BLEND_ALPHA;
+				bp.pDebugName         = "GpuWorld Blend Alpha";
+				const bool okA = SUCCEEDED(sBindless->CreateBindlessPipeline(&bp, &sBlendAlphaPipe)) && sBlendAlphaPipe;
+				bp.Blend              = NVR_EXT_BLEND_ADD;
+				bp.pDebugName         = "GpuWorld Blend Add";
+				const bool okAdd = okA && SUCCEEDED(sBindless->CreateBindlessPipeline(&bp, &sBlendAddPipe)) && sBlendAddPipe;
+				bp.Blend              = NVR_EXT_BLEND_MULTIPLY;
+				bp.pDebugName         = "GpuWorld Blend Mul";
+				const bool okMul = okAdd && SUCCEEDED(sBindless->CreateBindlessPipeline(&bp, &sBlendMulPipe)) && sBlendMulPipe;
+				sBlendPipeReady = okMul;
+			}
+			if (!sBlendPipeReady) {
+				DxvkCompute::Drop(sBlendMulPipe);
+				DxvkCompute::Drop(sBlendAddPipe);
+				DxvkCompute::Drop(sBlendAlphaPipe);
+				DxvkCompute::Drop(sBlendIndirectBuf);
+				DxvkCompute::Drop(sBlendInstBuf);
+				Logger::Log("[WARNING] GpuDrivenWorld: Phase D2 blend overlay pipelines failed to init; leaving blended overlays on D3D9");
 			}
 		}
 
@@ -3510,7 +3574,7 @@ namespace {
 		return 0u;
 	}
 
-	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass, bool isSkinShader = false, bool skipSkinSpec = false) {
+	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass, bool isSkinShader = false, bool skipSkinSpec = false, bool isParallaxShader = false) {
 		if (!g || !prop) return;
 		const FoldFog::PassArrayView* pa = (const FoldFog::PassArrayView*)prop->pRenderPassArray;
 		if (!pa || !pa->base || pa->count == 0u || pa->count > 32u) return;
@@ -3518,6 +3582,10 @@ namespace {
 			const PointShadowForward::RenderPassView* cp = pa->base[i];
 			if (!cp || cp->geometry != g) continue;
 			if (isSkinShader && GpuWorldEligibility::IsSkinCompanionPass(cp->passEnum, skipSkinSpec)) {
+				sClaimedPasses.Insert(cp);
+				continue;
+			}
+			if (isParallaxShader && DeferredRenderer::Live && GpuWorldEligibility::IsParallaxCompanionPass(cp->passEnum)) {
 				sClaimedPasses.Insert(cp);
 				continue;
 			}
@@ -3708,7 +3776,9 @@ namespace {
 			(1u << BSSP_REFRACTION) | (1u << BSSP_FIRE_REFRACTION) | (1u << BSSP_DYNAMIC_DECAL);
 		constexpr UInt32 kSkip1 =
 			0x00000002u | 0x00000004u | 0x00002000u | 0x00010000u | 0x00020000u | 0x00080000u | 0x00200000u;
-		if ((fl0 & kSpecialEnv) != 0u || (fl0 & (kOtherSkip0 & ~BSShaderProperty::Model_Space_Normals)) != 0u || (fl1 & kSkip1) != 0u)
+		UInt32 r0Skip0 = kOtherSkip0 & ~BSShaderProperty::Model_Space_Normals;
+		if (shaderVt == kVtblShadowLight || shaderVt == kVtblParallaxShader) r0Skip0 &= ~0x00000008u; // opaque Vertex_Alpha
+		if ((fl0 & kSpecialEnv) != 0u || (fl0 & r0Skip0) != 0u || (fl1 & kSkip1) != 0u)
 			return false;
 
 		const bool isStaticDecal = (fl0 & (1u << BSSP_DECAL)) != 0u;
@@ -3999,6 +4069,7 @@ namespace {
 			? (kOtherSkipFlags0 & ~0x00000002u)
 			: (kOtherSkipFlags0 & ~BSShaderProperty::Model_Space_Normals);
 		if (isSkinShader) otherSkip0 &= ~BSShaderProperty::FaceGen;
+		if (shaderVt == kVtblShadowLight || shaderVt == kVtblParallaxShader) otherSkip0 &= ~0x00000008u; // opaque Vertex_Alpha (!ALPHA_BLEND_MASK && fAlpha>=0.999)
 		if (fl0 & otherSkip0) {
 			const UInt32 hit0 = fl0 & otherSkip0;
 			RecordSkipFlagBits(hit0, sSkipFl0Bits);
@@ -4335,11 +4406,15 @@ namespace {
 		}
 
 		const bool skipSkinSpec = isSkinShader && TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
+		const bool isParallaxShader = (shaderVt == kVtblParallaxShader);
 		sClaimedPasses.Insert(pass);
-		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap || wantsLegacyEnv, isSkinShader, skipSkinSpec);
+		ClaimCompanionPasses(g, pp, hasRmaos || useEnvMap || wantsLegacyEnv, isSkinShader, skipSkinSpec, isParallaxShader);
 		if (isSkinShader) {
 			sClaimedSkinGeom.Insert(g);
 			DeferredSkin::DrawnThisSpan = true;
+		}
+		if (isParallaxShader && DeferredRenderer::Live) {
+			sClaimedParallaxGeom.Insert(g);
 		}
 		if (passId >= 0xD7u && passId <= 0xFAu) sClaimedAdGeom.Insert(g);
 		if (passId >= 0x17Fu && passId <= 0x1BAu) sClaimedL30Geom.Insert(g);
@@ -4790,6 +4865,11 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sClaimedAdGeom.Clear();
 	sClaimedL30Geom.Clear();
 	sClaimedSkinGeom.Clear();
+	sClaimedParallaxGeom.Clear();
+	sClaimedBlendPasses.Clear();
+	sBlendActive = false;
+	sBlendFrameValid = false;
+	sBlendClaimed = 0u;
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sClaimedCount = 0;
@@ -5056,6 +5136,11 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 								const bool skipSkinSpecC = TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
 								if (crpv->geometry && sClaimedSkinGeom.Contains(crpv->geometry) &&
 									GpuWorldEligibility::IsSkinCompanionPass(p->id, skipSkinSpecC)) {
+									sClaimedPasses.Insert(pass);
+									continue;
+								}
+								if (crpv->geometry && DeferredRenderer::Live && sClaimedParallaxGeom.Contains(crpv->geometry) &&
+									GpuWorldEligibility::IsParallaxCompanionPass(p->id)) {
 									sClaimedPasses.Insert(pass);
 									continue;
 								}
@@ -5516,8 +5601,11 @@ bool ShouldSkipPass(const void* pass) {
 			const bool skipSkinSpecS = TheShaderManager && TheShaderManager->Shaders.Skin && TheShaderManager->Shaders.Skin->MuteGameHighlights;
 			if (sClaimedSkinGeom.Contains(rpv->geometry) && GpuWorldEligibility::IsSkinCompanionPass(rpv->passEnum, skipSkinSpecS))
 				return true;
+			if (DeferredRenderer::Live && sClaimedParallaxGeom.Contains(rpv->geometry) && GpuWorldEligibility::IsParallaxCompanionPass(rpv->passEnum))
+				return true;
 		}
 	}
+	if (sBlendActive && sClaimedBlendPasses.Contains(pass)) return true;
 	if (sGrassActive && sClaimedGrassPasses.Contains(pass)) return true;
 	if (sLeafActive && sClaimedLeafPasses.Contains(pass)) return true;
 	return false;
@@ -5546,6 +5634,10 @@ void RenderWorld(IDirect3DDevice9* dev) {
 		sClaimedAdGeom.Clear();
 		sClaimedL30Geom.Clear();
 		sClaimedSkinGeom.Clear();
+		sClaimedParallaxGeom.Clear();
+		sClaimedBlendPasses.Clear();
+		sBlendActive = false;
+		sBlendFrameValid = false;
 		sClaimedLeafPasses.Clear();
 		Stats.active = false;
 	};
@@ -6038,11 +6130,16 @@ void RenderWorld(IDirect3DDevice9* dev) {
 		sRing0MsSum += r0Ms;
 	}
 
+	if (hasNear || hasRing0 || hasOuter) {
+		sLastWorldFrame = frame;
+	}
 	bool nearPayloadQueued = false;
 	UINT nearOpBack = 0u, nearOpTwo = 0u, nearAlBack = 0u, nearAlTwo = 0u;
 	GpuWorldFrame nearFrameCopy = {};
 	if (hasNear) {
 		nearFrameCopy = frame;
+		sLastWorldFrame = frame;
+		sBlendFrameValid = true;
 		if (!UploadBufferChunked(ext, sFrameBuf, 0, &frame, sizeof(frame)) ||
 			!UploadBufferChunked(ext, sInstanceBuf, 0, sInstances.data(), instCount * sizeof(GpuWorldInstance)) ||
 			(!sBones.empty() && !UploadBufferChunked(ext, sBoneBuf, 0, sBones.data(), (UINT)(sBones.size() * sizeof(float)))) ||
@@ -6671,6 +6768,261 @@ void RenderDeferredPayload(IDirect3DDevice9* dev) {
 			}
 		}
 	}
+}
+
+void RenderBlendedOverlays(IDirect3DDevice9* dev, void* accumulator, UInt32 arg) {
+	sClaimedBlendPasses.Clear();
+	sBlendActive = false;
+	sBlendClaimed = 0u;
+	if (!sReady || !sBlendPipeReady || !sBindless || !dev || !accumulator || arg != 0u) return;
+	if (IsMaterialDebugViewActive()) return;
+	if (!sVertexBuf || !sIndexBuf || !sFrameBuf || !sBlendInstBuf || !sBlendIndirectBuf) return;
+
+	ID3D9NvrExt* ext = DxvkCompute::Extension();
+	if (!ext) return;
+
+	sBlendInsts.clear();
+	sBlendCmds.clear();
+	std::vector<UInt32> bModeCount(8u, 0u);
+	struct RawBlendItem {
+		GpuWorldInstance inst;
+		DrawIndexedIndirectCmd cmd;
+		UInt8 bucket;
+	};
+	static thread_local std::vector<RawBlendItem> rawItems;
+	rawItems.clear();
+
+	UInt32 budgetMeshes = kMeshBudgetCount;
+	UInt32 budgetBytes  = kMeshBudgetBytes;
+
+	auto tryClaimBlend = [&](const BlendedLayerFix::RenderPassView* rpv) {
+		if (!rpv || !rpv->geometry || rawItems.size() >= kMaxBlendInstances) return;
+		if (sClaimedBlendPasses.Contains(rpv) || sClaimedPasses.Contains(rpv)) return;
+		if (!GpuWorldEligibility::IsClaimableBlendNoLightPassId(rpv->passEnum)) return;
+		NiGeometry* g = rpv->geometry;
+		if (g->skinInstance) return;
+		const UInt32 vt = *(const UInt32*)g;
+		if (vt != kVtblTriShape && vt != kVtblTriStrips) return;
+		const NiGeometryData* gd = g->geomData;
+		const UInt32 dvt = gd ? *(const UInt32*)gd : 0u;
+		if (dvt != kVtblTriShapeData && dvt != kVtblTriStripsData) return;
+
+		const UInt8* prop = (const UInt8*)g->propertyState.m_spShadeProperty;
+		const UInt32 propVt = prop ? *(const UInt32*)prop : 0u;
+		const UInt32 shaderVt = g->shader ? *(const UInt32*)g->shader : 0u;
+		if (!GpuWorldEligibility::IsClaimableNoLightShader(propVt, shaderVt, false)) return;
+
+		const BSShaderProperty* pp = (const BSShaderProperty*)prop;
+		if ((pp->m_usFlags.field & NiShadeProperty::kFirstPerson) != 0u) return;
+		if (pp->fDepthBias != 0.0f || pp->fAlpha <= 0.001f || pp->fFadeAlpha <= 0.001f) return;
+
+		const UInt32 fl0 = pp->ulFlags[0];
+		const UInt32 fl1 = pp->ulFlags[1];
+		if ((fl0 & 0x80000000u) == 0u) return; // require ZBuffer_Test
+		if ((fl0 & ((1u << BSSP_REFRACTION) | (1u << BSSP_FIRE_REFRACTION))) != 0u) return;
+		if ((fl1 & 0x00010000u) != 0u) return; // skip wireframe
+
+		const NiAlphaProperty* alpha = g->propertyState.m_spAlphaProperty;
+		if (!alpha || (alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK) == 0u) return;
+		const UInt16 srcB = (UInt16)((alpha->flags >> 1) & 0xFu);
+		const UInt16 dstB = (UInt16)((alpha->flags >> 5) & 0xFu);
+		const int mode = GpuWorldEligibility::ClassifyBlendMode(srcB, dstB);
+		if (mode < 0) return;
+
+		const bool isDecal = (fl0 & (1u << BSSP_DECAL)) != 0u;
+		if (!isDecal && !BlendedLayerFix::IsNoLightSurfaceOverlay(g, rpv->passEnum)) return;
+
+		UInt16 alphaTestFunc = 0u;
+		const bool alphaTest = (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) != 0u;
+		if (alphaTest) {
+			alphaTestFunc = (UInt16)((alpha->flags >> 10) & 7u);
+			if (alphaTestFunc != 4u && alphaTestFunc != 6u) return;
+		}
+
+		// Accept only real NiSourceTexture* or null (for vertex-color-only AO shells).
+		UINT diffSlot = 0u;
+		NiTexture* baseTex = *(NiTexture* const*)(prop + 0x60u);
+		if (baseTex) {
+			if (*(const UInt32*)baseTex != Ring0Classifier::kVtblNiSourceTexture) return;
+			if (!RegisterSourceTexture((NiSourceTexture*)baseTex, diffSlot)) return;
+		}
+
+		const CachedMesh* mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, budgetMeshes, budgetBytes, true);
+		if (!mesh || mesh->indexCount < 3u) return;
+
+		const NiTransform& xf = g->m_worldTransform;
+		const float sc = xf.scale;
+		const auto& r = xf.rot.data;
+		const float det =
+			r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
+			r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+			r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+		const NiStencilProperty* stencil = (const NiStencilProperty*)g->propertyState.m_spStencilProperty;
+		const bool drawCw = stencil && stencil->GetDrawMode() == NiStencilProperty::DRAW_CW;
+		const bool twoSided = (stencil && stencil->GetDrawMode() == NiStencilProperty::DRAW_BOTH) || (((det * sc) < 0.0f) != drawCw);
+
+		const UInt32 clampMode = *(const UInt32*)(prop + 0x6Cu);
+		const bool clampU = (clampMode == 0u || clampMode == 1u);
+		const bool clampV = (clampMode == 0u || clampMode == 2u);
+		const bool hasVColor = (rpv->passEnum == 0x43u || rpv->passEnum == 0x45u || rpv->passEnum == 0x4Bu || rpv->passEnum == 0x4Du);
+		const float alphaRef = alphaTest
+			? ((alphaTestFunc == 4u)
+				? ((alpha->alphaTestRef >= 255u) ? 1.01f : ((float)alpha->alphaTestRef + 0.5f) / 255.0f)
+				: ((float)alpha->alphaTestRef / 255.0f))
+			: 0.0f;
+
+		UInt32 flags = 0u;
+		if (twoSided)  flags |= kFlagTwoSided;
+		if (alphaTest) flags |= kFlagAlphaTest;
+		if (clampU)    flags |= kFlagClampU;
+		if (clampV)    flags |= kFlagClampV;
+		if (hasVColor) flags |= kFlagHasVColor;
+		if (isDecal)   flags |= kFlagDecal;
+
+		GpuWorldInstance inst = {};
+		inst.row0[0] = r[0][0] * sc; inst.row0[1] = r[0][1] * sc; inst.row0[2] = r[0][2] * sc;
+		inst.row0[3] = (float)((double)xf.pos.x - sCamOrigin[0]);
+		inst.row1[0] = r[1][0] * sc; inst.row1[1] = r[1][1] * sc; inst.row1[2] = r[1][2] * sc;
+		inst.row1[3] = (float)((double)xf.pos.y - sCamOrigin[1]);
+		inst.row2[0] = r[2][0] * sc; inst.row2[1] = r[2][1] * sc; inst.row2[2] = r[2][2] * sc;
+		inst.row2[3] = (float)((double)xf.pos.z - sCamOrigin[2]);
+		inst.bmin[3] = alphaRef;
+		inst.bmax[3] = std::clamp(pp->fAlpha * pp->fFadeAlpha, 0.0f, 1.0f);
+		inst.geom[0] = mesh->firstIndex;
+		inst.geom[1] = mesh->indexCount;
+		inst.geom[2] = mesh->vertexOffset;
+		inst.geom[3] = flags;
+		inst.tex[0]  = diffSlot;
+
+		const NiMaterialProperty* mat = (const NiMaterialProperty*)g->propertyState.m_spMaterialProperty;
+		if (mat) {
+			const float emitMult = (std::max)(mat->fEmitMult, 0.0f);
+			inst.matParams[2]  = mat->emit.r * emitMult;
+			inst.matParams[3]  = mat->emit.g * emitMult;
+			inst.matParams2[0] = mat->emit.b * emitMult;
+		}
+
+		RawBlendItem item = {};
+		item.inst = inst;
+		item.cmd.indexCount = mesh->indexCount;
+		item.cmd.instanceCount = 1u;
+		item.cmd.firstIndex = mesh->firstIndex;
+		item.cmd.vertexOffset = (int)mesh->vertexOffset;
+		item.bucket = (UInt8)(mode * 2 + (twoSided ? 1 : 0));
+		rawItems.push_back(item);
+		bModeCount[item.bucket]++;
+		sClaimedBlendPasses.Insert(rpv);
+	};
+
+	const UInt8* acc = (const UInt8*)accumulator;
+	const UInt32 renCount = *(const UInt32*)(acc + 0x18C);
+	const UInt32 clampedCount = renCount < 2u ? renCount : 2u;
+	for (UInt32 r = 0u; r < clampedCount; r++) {
+		UInt8* renderer = *(UInt8* const*)(acc + 0x174 + 4u * r);
+		if (!renderer) continue;
+		const auto* ungrouped = *(const BlendedLayerFix::GeometryGroupView* const*)(renderer + 0x70 + 4u * arg);
+		if (ungrouped && ungrouped->passHead && ungrouped->usCount <= 16384u) {
+			for (const BlendedLayerFix::PassNode* n = ungrouped->passHead; n; n = n->next)
+				tryClaimBlend(n->pass);
+		}
+		const auto* list = (const BlendedLayerFix::AlphaListView*)(renderer + 0x78 + 0x0C * arg);
+		if (list->head && list->count > 0u && list->count <= 16384u) {
+			UInt32 seen = 0u;
+			for (const BlendedLayerFix::AlphaListNode* node = list->head; node && seen < list->count; node = node->next, ++seen) {
+				if (!node->group || !node->group->passHead) continue;
+				for (const BlendedLayerFix::PassNode* n = node->group->passHead; n; n = n->next)
+					tryClaimBlend(n->pass);
+			}
+		}
+	}
+
+	if (rawItems.empty()) return;
+
+	// Pack contiguous instances + indirect commands grouped by [mode 0..3][cull 0..1].
+	UInt32 bOffsets[8] = {};
+	UInt32 cursor = 0u;
+	for (UInt32 b = 0u; b < 8u; b++) {
+		bOffsets[b] = cursor;
+		cursor += bModeCount[b];
+	}
+	sBlendInsts.resize(cursor);
+	sBlendCmds.resize(cursor);
+	UInt32 bWrite[8];
+	memcpy(bWrite, bOffsets, sizeof(bOffsets));
+	for (const RawBlendItem& it : rawItems) {
+		const UInt32 idx = bWrite[it.bucket]++;
+		sBlendInsts[idx] = it.inst;
+		DrawIndexedIndirectCmd cmd = it.cmd;
+		cmd.firstInstance = idx;
+		sBlendCmds[idx] = cmd;
+	}
+
+	if (!sBlendFrameValid) {
+		if (!UploadBufferChunked(ext, sFrameBuf, 0, &sLastWorldFrame, sizeof(sLastWorldFrame))) {
+			sClaimedBlendPasses.Clear();
+			return;
+		}
+		sBlendFrameValid = true;
+	}
+	if (!UploadBufferChunked(ext, sBlendInstBuf, 0, sBlendInsts.data(), (UINT)(sBlendInsts.size() * sizeof(GpuWorldInstance))) ||
+		!UploadBufferChunked(ext, sBlendIndirectBuf, 0, sBlendCmds.data(), (UINT)(sBlendCmds.size() * sizeof(DrawIndexedIndirectCmd)))) {
+		sClaimedBlendPasses.Clear();
+		return;
+	}
+
+	IDirect3DSurface9* rt0 = nullptr;
+	IDirect3DSurface9* ds  = nullptr;
+	if (FAILED(dev->GetRenderTarget(0, &rt0)) || !rt0 || FAILED(dev->GetDepthStencilSurface(&ds)) || !ds) {
+		if (rt0) rt0->Release();
+		if (ds) ds->Release();
+		sClaimedBlendPasses.Clear();
+		return;
+	}
+
+	D3DVIEWPORT9 vp = {};
+	dev->GetViewport(&vp);
+	const bool reversed = TheRenderManager && TheRenderManager->IsReversedDepth();
+	NVR_EXT_DEPTH_STENCIL dsDesc = {};
+	dsDesc.pResource    = ds;
+	dsDesc.DepthTest    = TRUE;
+	dsDesc.DepthWrite   = FALSE;
+	dsDesc.DepthCompare = reversed ? NVR_EXT_COMPARE_GREATER_EQUAL : NVR_EXT_COMPARE_LESS_EQUAL;
+
+	ID3D9NvrExtBindlessPipeline* pipes[4] = { sBlendAlphaPipe, sBlendAddPipe, sBlendAddPipe, sBlendMulPipe };
+	for (UInt32 b = 0u; b < 8u; b++) {
+		if (bModeCount[b] == 0u) continue;
+		const UInt32 mode = b >> 1u;
+		const bool twoSided = (b & 1u) != 0u;
+		const UInt32 push[4] = { mode, 0u, 0u, 0u };
+		NVR_EXT_BINDLESS_DRAW_DESC dd = {};
+		dd.pPipeline          = pipes[mode];
+		dd.TargetCount        = 1u;
+		dd.Targets[0]         = { rt0, 0u, 0u, FALSE };
+		dd.pDepthStencil      = &dsDesc;
+		dd.ViewportX          = (INT)vp.X;
+		dd.ViewportY          = (INT)vp.Y;
+		dd.ViewportWidth      = vp.Width;
+		dd.ViewportHeight     = vp.Height;
+		dd.CullMode           = twoSided ? NVR_EXT_CULL_NONE : NVR_EXT_CULL_BACK;
+		dd.StorageBufferCount = 3u;
+		dd.pStorageBuffers[0] = sFrameBuf;
+		dd.pStorageBuffers[1] = sBlendInstBuf;
+		dd.pStorageBuffers[2] = sVertexBuf;
+		dd.pIndexBuffer       = sIndexBuf;
+		dd.pIndirectArgs      = sBlendIndirectBuf;
+		dd.IndirectOffset     = bOffsets[b] * (UINT)sizeof(DrawIndexedIndirectCmd);
+		dd.IndirectStride     = (UINT)sizeof(DrawIndexedIndirectCmd);
+		dd.pCountBuffer       = nullptr;
+		dd.MaxDrawCount       = bModeCount[b];
+		dd.pPushData          = push;
+		dd.PushDataSize       = sizeof(push);
+		sBindless->DrawBindlessIndirectCount(&dd);
+	}
+
+	rt0->Release();
+	ds->Release();
+	sBlendActive = true;
+	sBlendClaimed = (UInt32)sBlendInsts.size();
 }
 
 void BeginShadowFrame() {
@@ -8699,11 +9051,11 @@ void OnFrameEnd() {
 			FormatFlagBits(Stats.skipFl0Bits, Stats.skipFl1Bits, flBuf, sizeof(flBuf));
 			const UInt32 grassSkipsLogged = sGrassUploadSkips;
 			sGrassUploadSkips = 0u;
-			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u lfade=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0hiz=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
+			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u lfade=%u blend=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0hiz=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
 				Stats.claimed, Stats.skinnedClaimed, Stats.skinnedParts,
 				Stats.pass1Back, Stats.pass1TwoSided, Stats.pass2Back, Stats.pass2TwoSided,
 				Stats.frustumCulled, Stats.hizOccluded,
-				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed, sLandFadeSkipped,
+				Stats.companionFogClaimed, Stats.companionEnvClaimed, Stats.noLightClaimed, sLandFadeSkipped, sBlendClaimed,
 				Stats.ring0Cells, Stats.ring0Refs, Stats.ring0WholeRefs, Stats.ring0Geoms,
 				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted, sRing0HizActive,
 				Stats.ring0ShadowCascades, Stats.ring0ShadowSkipped, avgRing0Ms,
@@ -8756,6 +9108,11 @@ void ReleaseResources() {
 	sClaimedAdGeom.Clear();
 	sClaimedL30Geom.Clear();
 	sClaimedSkinGeom.Clear();
+	sClaimedParallaxGeom.Clear();
+	sClaimedBlendPasses.Clear();
+	sBlendActive = false;
+	sBlendFrameValid = false;
+	sBlendClaimed = 0u;
 	sClaimedGrassPasses.Clear();
 	sGrassPatchCache.clear();
 	sLastUploadedGrassBatches.clear();
@@ -8871,6 +9228,16 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sGrassIndBuf);
 	DxvkCompute::Drop(sGrassCountBuf);
 	DxvkCompute::Drop(sLeafDrawPipe);
+	DxvkCompute::Drop(sBlendMulPipe);
+	DxvkCompute::Drop(sBlendAddPipe);
+	DxvkCompute::Drop(sBlendAlphaPipe);
+	DxvkCompute::Drop(sBlendIndirectBuf);
+	DxvkCompute::Drop(sBlendInstBuf);
+	sBlendPipeReady = false;
+	sBlendActive = false;
+	sBlendFrameValid = false;
+	sClaimedBlendPasses.Clear();
+	sClaimedParallaxGeom.Clear();
 	DxvkCompute::Drop(sLeafCountBuf);
 	DxvkCompute::Drop(sLeafIndBuf);
 	DxvkCompute::Drop(sLeafDataBuf);

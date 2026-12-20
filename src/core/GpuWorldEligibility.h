@@ -100,4 +100,21 @@ namespace GpuWorldEligibility {
 		return !isSkinned && propVt == kVtblNoLightingProp && shaderVt == kVtblNoLightingShader;
 	}
 
+	inline bool IsParallaxCompanionPass(uint16_t id) noexcept {
+		return (id >= 0x132u && id <= 0x149u) || (id >= 0x154u && id <= 0x177u);
+	}
+
+	inline bool IsClaimableBlendNoLightPassId(uint16_t id) noexcept {
+		return (id >= 0x42u && id <= 0x45u) || (id >= 0x4Au && id <= 0x4Du);
+	}
+
+	// Returns 0=alpha, 1=addPremul (SRC_ALPHA/ONE), 2=addStraight (ONE/ONE), 3=multiply, or -1 if unsupported.
+	inline int ClassifyBlendMode(uint16_t srcBlend, uint16_t dstBlend) noexcept {
+		if (srcBlend == 6u && dstBlend == 7u) return 0; // SRC_ALPHA, INV_SRC_ALPHA
+		if (srcBlend == 6u && dstBlend == 1u) return 1; // SRC_ALPHA, ONE (premultiply rgb*=a for ONE/ONE pipe)
+		if (srcBlend == 1u && dstBlend == 1u) return 2; // ONE, ONE
+		if ((srcBlend == 2u && dstBlend == 0u) || (srcBlend == 0u && dstBlend == 3u)) return 3; // DST_COLOR/ZERO or ZERO/SRC_COLOR
+		return -1;
+	}
+
 } // namespace GpuWorldEligibility

@@ -2065,6 +2065,22 @@ static void TestPhaseCSkinEligibility() {
 	std::printf("PASS: TestPhaseCSkinEligibility\n");
 }
 
+static void TestPhaseDParallaxAndBlendEligibility() {
+	using namespace GpuWorldEligibility;
+	CHECK(IsParallaxCompanionPass(0x132u) && IsParallaxCompanionPass(0x149u), "PAR2021/2022 DIFFUSE skipped");
+	CHECK(IsParallaxCompanionPass(0x154u) && IsParallaxCompanionPass(0x177u), "PAR2024/2027/2028 specular skipped");
+	CHECK(!IsParallaxCompanionPass(0xC3u), "base pass not skipped");
+	CHECK(IsClaimableBlendNoLightPassId(0x42u) && IsClaimableBlendNoLightPassId(0x45u), "NoLighting base blend IDs");
+	CHECK(IsClaimableBlendNoLightPassId(0x4Au) && IsClaimableBlendNoLightPassId(0x4Du), "NoLighting decal blend IDs");
+	CHECK(!IsClaimableBlendNoLightPassId(0x46u), "non-overlay ID excluded");
+	CHECK(ClassifyBlendMode(6u, 7u) == 0, "SRC_ALPHA/INV_SRC_ALPHA -> alpha");
+	CHECK(ClassifyBlendMode(6u, 1u) == 1, "SRC_ALPHA/ONE -> addPremul");
+	CHECK(ClassifyBlendMode(1u, 1u) == 2, "ONE/ONE -> addStraight");
+	CHECK(ClassifyBlendMode(2u, 0u) == 3 && ClassifyBlendMode(0u, 3u) == 3, "multiply");
+	CHECK(ClassifyBlendMode(7u, 6u) == -1, "unsupported blend rejected");
+	std::printf("PASS: TestPhaseDParallaxAndBlendEligibility\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -2099,6 +2115,7 @@ int main() {
 	TestPhaseAGrassSpanAllocator();
 	TestPhaseBLegacyEnvLayout();
 	TestPhaseCSkinEligibility();
+	TestPhaseDParallaxAndBlendEligibility();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

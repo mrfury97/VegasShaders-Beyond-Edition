@@ -125,6 +125,7 @@ namespace GpuDrivenWorld {
 	void NotifyNearRefDrawn(UInt32 refFid);
 	void RegisterGrassIniSetting(GameSetting* setting);
 	void RenderWorld(IDirect3DDevice9* dev);
+	void RenderBlendedOverlays(IDirect3DDevice9* dev, void* accumulator, UInt32 arg);
 	bool HasDeferredPayload();
 	void RenderDeferredPayload(IDirect3DDevice9* dev);
 	bool HasGrass();

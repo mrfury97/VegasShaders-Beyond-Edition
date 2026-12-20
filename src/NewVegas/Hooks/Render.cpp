@@ -7024,6 +7024,9 @@ void __fastcall RenderBlendedHook(void* This, UInt32 edx, UInt32 Arg) {
 		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds)
 			clouds->CompositeIntoWorldSky(TheRenderManager->device);
 	}
+	if (SandstormGlass::InWorldScene && ShaderSplit::CurrentContext == ShaderSplit::World && Arg == 0) {
+		GpuDrivenWorld::RenderBlendedOverlays(TheRenderManager->device, This, Arg);
+	}
 	using namespace SandstormGlass;
 	bool hide = false, glass = false;
 	if (InWorldScene && (WorldDepth || GlassDepth)) {
