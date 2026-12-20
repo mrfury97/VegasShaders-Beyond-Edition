@@ -1420,7 +1420,7 @@ namespace {
 				++it;
 				continue;
 			}
-			if (!m.pinned && (UInt32)(sInnerFrameSeq - ageRef) >= minAgeFrames)
+			if (!m.pinned && !Ring0World::UsesBufferData(it->first.data) && (UInt32)(sInnerFrameSeq - ageRef) >= minAgeFrames)
 				cands.push_back({ it->first, ageRef, m.vertexOffset, m.vertCount, m.firstIndex, m.allocIndexCount ? m.allocIndexCount : m.indexCount });
 			++it;
 		}
@@ -1475,6 +1475,8 @@ namespace {
 		sLeafActive = false;
 		Ring0World::InvalidateAll();
 		sRing0Active = false;
+		sRing0TickedThisFrame = false;
+		sRing0AccumSkipped = 0u;
 		sGrassTuftCpu.clear();
 		sGrassTuftCpu.shrink_to_fit();
 		sGeoClaimCache.clear();
@@ -1510,6 +1512,8 @@ namespace {
 		sLeafActive = false;
 		Ring0World::InvalidateAll();
 		sRing0Active = false;
+		sRing0TickedThisFrame = false;
+		sRing0AccumSkipped = 0u;
 		sGrassTuftCpu.clear();
 		sGrassTuftCpu.shrink_to_fit();
 		sGrassNormalTexSlots.clear();
@@ -2704,8 +2708,10 @@ namespace {
 		}
 		sFrameTexCache.Insert(tex, outSlot);
 		auto oldIt = sSourceTexSlots.find(dTex);
-		if (oldIt != sSourceTexSlots.end() && oldIt->second != outSlot)
+		if (oldIt != sSourceTexSlots.end() && oldIt->second != outSlot) {
 			QueueRetireBindlessSlot(oldIt->second);
+			Ring0World::InvalidateCellsUsingSlot(oldIt->second);
+		}
 		sSourceTexSlots[dTex] = outSlot;
 		sSteadyTexSlots[dTex] = outSlot;
 		UpdateLiveTexSlots();
@@ -3495,8 +3501,9 @@ namespace {
 		}
 	}
 
-	bool BuildRing0Geom(NiGeometry* g, const double anchor[3], Ring0World::RawInstance& outRaw, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass) {
+	bool BuildRing0Geom(NiGeometry* g, const double anchor[3], Ring0World::RawInstance& outRaw, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass, uint32_t outTexSlots[6]) {
 		outIdxCount = 0u; outSpec = false; outHasRmaos = false; outCastsShadow = false; outNeedsLegacyEnvPass = false;
+		if (outTexSlots) std::memset(outTexSlots, 0, sizeof(uint32_t) * 6u);
 		if (!g || g->skinInstance) return false;
 		const UInt32 vt = *(const UInt32*)g;
 		if (vt != kVtblTriShape && vt != kVtblTriStrips) return false;
@@ -3660,6 +3667,14 @@ namespace {
 		outSpec = isSpecular;
 		outHasRmaos = hasRmaos;
 		outCastsShadow = !isStaticDecal;
+		if (outTexSlots) {
+			outTexSlots[0] = diffSlot;
+			outTexSlots[1] = normSlot;
+			outTexSlots[2] = glowSlot;
+			outTexSlots[3] = rmaosSlot;
+			outTexSlots[4] = envMaskSlot;
+			outTexSlots[5] = parallaxSlot;
+		}
 		return true;
 	}
 
@@ -4495,11 +4510,9 @@ bool BeginRing0Accumulate(NiCamera* camera) {
 	if (!r0Ext || !sRing0InstBuf) return false;
 
 	sObjDisplaceLive = DxvkCompute::DisplaceObjectsActive();
-	if (Ring0World::HasPendingIngest()) {
-		RefreshHdrEmitScale();
-		sFrameTexCache.Clear();
-		sFrameRawTexCache.Clear();
-	}
+	RefreshHdrEmitScale();
+	sFrameTexCache.Clear();
+	sFrameRawTexCache.Clear();
 	const NiPoint3& camPos = camera->m_worldTransform.pos;
 	sCamOrigin[0] = camPos.x;
 	sCamOrigin[1] = camPos.y;
@@ -8332,6 +8345,10 @@ void InvalidateMaterialCache() {
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sGeoClaimCache.clear();
+	Ring0World::InvalidateAll();
+	sRing0Active = false;
+	sRing0TickedThisFrame = false;
+	sRing0AccumSkipped = 0u;
 }
 
 void ForgetRawTexture(IDirect3DTexture9* tex) {
@@ -8351,6 +8368,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 		sGrassNormalTexSlots.erase(it);
 		changed = true;
 		QueueRetireBindlessSlot(slot);
+		Ring0World::InvalidateCellsUsingSlot(slot);
 	}
 	auto sit = sSourceTexSlots.find(tex);
 	if (sit != sSourceTexSlots.end()) {
@@ -8358,6 +8376,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 		sSourceTexSlots.erase(sit);
 		changed = true;
 		QueueRetireBindlessSlot(slot);
+		Ring0World::InvalidateCellsUsingSlot(slot);
 	}
 	if (changed) UpdateLiveTexSlots();
 }
@@ -8365,6 +8384,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	if (!dTex) return;
 	sFrameTexCache.Clear();
+	sFrameRawTexCache.Clear();
 	sSteadyTexSlots.erase(dTex);
 	sGeoClaimCache.clear();
 	for (auto& kv : sGrassPatchCache) {
@@ -8379,6 +8399,7 @@ void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 		sSourceTexSlots.erase(it);
 		changed = true;
 		QueueRetireBindlessSlot(slot);
+		Ring0World::InvalidateCellsUsingSlot(slot);
 	}
 	auto git = sGrassNormalTexSlots.find(dTex);
 	if (git != sGrassNormalTexSlots.end()) {
@@ -8386,6 +8407,7 @@ void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 		sGrassNormalTexSlots.erase(git);
 		changed = true;
 		QueueRetireBindlessSlot(slot);
+		Ring0World::InvalidateCellsUsingSlot(slot);
 	}
 	if (changed) UpdateLiveTexSlots();
 }
@@ -8397,12 +8419,17 @@ void ResetBindlessForTrim() {
 	sGrassNormalTexSlots.clear();
 	sSteadyTexSlots.clear();
 	sFrameTexCache.Clear();
+	sFrameRawTexCache.Clear();
 	sGeoClaimCache.clear();
 	sRetiredBindlessSlots.clear();
 	InitMatDefault(sOuterMatDescs, sOuterMatMap);
 	sOuterMatDirty = true;
 	sBindlessHitFull = false;
 	UpdateLiveTexSlots();
+	Ring0World::InvalidateAll();
+	sRing0Active = false;
+	sRing0TickedThisFrame = false;
+	sRing0AccumSkipped = 0u;
 	const bool isInteriorNow = (Player && Player->parentCell)
 		? Player->parentCell->IsInterior()
 		: (TheShaderManager && !TheShaderManager->GameState.isExterior);

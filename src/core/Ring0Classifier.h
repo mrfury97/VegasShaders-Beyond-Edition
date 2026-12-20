@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace Ring0Classifier {
@@ -286,6 +287,40 @@ namespace Ring0Classifier {
 
 		std::vector<Entry> table_;
 		uint32_t count_ = 0u;
+	};
+
+	// Returns true when any non-zero slot in slots[0..5] matches target.
+	inline bool UsesAnyTexSlot(const uint32_t slots[6], uint32_t target) noexcept {
+		if (!slots || target == 0u) return false;
+		return slots[0] == target || slots[1] == target || slots[2] == target ||
+		       slots[3] == target || slots[4] == target || slots[5] == target;
+	}
+
+	// Refcounted pointer set keeping live Ring-0 NiGeometryBufferData* pinned against inner LRU eviction.
+	class PtrRefCountSet {
+	public:
+		void Add(const void* ptr) {
+			if (!ptr) return;
+			refs_[ptr]++;
+		}
+
+		void Remove(const void* ptr) noexcept {
+			if (!ptr) return;
+			auto it = refs_.find(ptr);
+			if (it == refs_.end()) return;
+			if (it->second <= 1u) refs_.erase(it);
+			else it->second--;
+		}
+
+		bool Contains(const void* ptr) const noexcept {
+			return ptr != nullptr && refs_.find(ptr) != refs_.end();
+		}
+
+		void Clear() noexcept { refs_.clear(); }
+		size_t Size() const noexcept { return refs_.size(); }
+
+	private:
+		std::unordered_map<const void*, uint32_t> refs_;
 	};
 
 } // namespace Ring0Classifier

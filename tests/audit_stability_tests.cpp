@@ -1903,6 +1903,43 @@ static void TestRing0FlatNodeMapAndBypass() {
 	std::printf("PASS: TestRing0FlatNodeMapAndBypass\n");
 }
 
+static void TestRing0BindlessInvalidationAndMeshPin() {
+	using namespace Ring0Classifier;
+	const uint32_t slots[6] = { 101u, 202u, 0u, 404u, 505u, 606u };
+	CHECK(!UsesAnyTexSlot(nullptr, 101u), "Null slots array returns false");
+	CHECK(!UsesAnyTexSlot(slots, 0u), "Target slot 0 never matches");
+	CHECK(UsesAnyTexSlot(slots, 101u), "Matches diff slot[0]");
+	CHECK(UsesAnyTexSlot(slots, 202u), "Matches norm slot[1]");
+	CHECK(UsesAnyTexSlot(slots, 404u), "Matches rmaos slot[3]");
+	CHECK(UsesAnyTexSlot(slots, 505u), "Matches envMask slot[4]");
+	CHECK(UsesAnyTexSlot(slots, 606u), "Matches parallax slot[5]");
+	const uint32_t slotsGlow[6] = { 1u, 2u, 303u, 0u, 0u, 0u };
+	CHECK(UsesAnyTexSlot(slotsGlow, 303u), "Matches glow slot[2]");
+	CHECK(!UsesAnyTexSlot(slots, 999u), "Unmatched slot returns false");
+
+	PtrRefCountSet refs;
+	const void* bdA = (const void*)(uintptr_t)0x30001000u;
+	const void* bdB = (const void*)(uintptr_t)0x30002000u;
+	CHECK(!refs.Contains(nullptr) && !refs.Contains(bdA) && refs.Size() == 0u, "Empty PtrRefCountSet");
+	refs.Add(nullptr);
+	CHECK(refs.Size() == 0u, "Add(null) ignored");
+	refs.Add(bdA);
+	refs.Add(bdA);
+	refs.Add(bdB);
+	CHECK(refs.Size() == 2u && refs.Contains(bdA) && refs.Contains(bdB), "Multi-ref add tracked");
+	refs.Remove(bdA);
+	CHECK(refs.Contains(bdA) && refs.Size() == 2u, "Shared mesh stays pinned after 1st remove");
+	refs.Remove(bdA);
+	CHECK(!refs.Contains(bdA) && refs.Contains(bdB) && refs.Size() == 1u, "Unpinned when last ref removed");
+	refs.Remove(bdA);
+	refs.Remove(nullptr);
+	CHECK(refs.Size() == 1u && refs.Contains(bdB), "Extra/null remove is safe");
+	refs.Clear();
+	CHECK(refs.Size() == 0u && !refs.Contains(bdB), "Clear empties PtrRefCountSet");
+
+	std::printf("PASS: TestRing0BindlessInvalidationAndMeshPin\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -1930,6 +1967,7 @@ int main() {
 	TestStep1bCompanionAndNoLight();
 	TestRing0ClassifierAndEscapeHatch();
 	TestRing0FlatNodeMapAndBypass();
+	TestRing0BindlessInvalidationAndMeshPin();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

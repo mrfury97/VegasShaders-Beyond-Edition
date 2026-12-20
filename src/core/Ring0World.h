@@ -82,6 +82,7 @@ namespace Ring0World {
 		bool                        castsShadow      = false;
 		bool                        currentlyVisible = false;
 		bool                        active           = false;
+		uint32_t                    texSlots[6]      = {}; // diff, norm, glow, rmaos, envMask, parallax
 		RawInstance                 instTemplate     = {};
 	};
 
@@ -125,6 +126,7 @@ namespace Ring0World {
 		inline std::vector<Ring0Cell>         sCells;
 		inline std::vector<TESObjectCELL*>    sLastGridCells;
 		inline std::unordered_map<const NiGeometry*, OwnedInfo> sOwned;
+		inline Ring0Classifier::PtrRefCountSet sActiveBuffDataRefs;
 		inline Ring0Classifier::FlatNodeMap   sWholeNodeMap;
 		inline bool                           sWholeNodeMapDirty = false;
 		inline std::vector<uint32_t>          sDirtySlots;
@@ -266,6 +268,8 @@ namespace Ring0World {
 		}
 
 		inline void ClearGeomSlot(Ring0GeomEntry& ge) {
+			if (ge.active && ge.bd)
+				sActiveBuffDataRefs.Remove(ge.bd);
 			if (ge.geom) {
 				auto it = sOwned.find(ge.geom);
 				if (it != sOwned.end() && it->second.slotIdx == ge.slotIdx)
@@ -327,6 +331,7 @@ namespace Ring0World {
 
 	inline void InvalidateAll() {
 		detail::sOwned.clear();
+		detail::sActiveBuffDataRefs.Clear();
 		detail::sWholeNodeMap.Clear();
 		detail::sWholeNodeMapDirty = false;
 		detail::sCells.clear();
@@ -347,6 +352,35 @@ namespace Ring0World {
 
 	inline uint32_t WholeNodeCount() noexcept {
 		return detail::sWholeNodeMap.Count();
+	}
+
+	inline bool UsesBufferData(const NiGeometryBufferData* bd) noexcept {
+		return detail::sActiveBuffDataRefs.Contains(bd);
+	}
+
+	inline uint32_t InvalidateCellsUsingSlot(uint32_t slot) {
+		if (slot == 0u || detail::sCells.empty()) return 0u;
+		uint32_t released = 0u;
+		for (auto& c : detail::sCells) {
+			if (!c.alive) continue;
+			bool hit = false;
+			for (const auto& ge : c.geoms) {
+				if (ge.active && Ring0Classifier::UsesAnyTexSlot(ge.texSlots, slot)) {
+					hit = true;
+					break;
+				}
+			}
+			if (hit) {
+				detail::ReleaseCell(c);
+				released++;
+			}
+		}
+		if (released > 0u) {
+			detail::sLastGridCells.clear();
+			detail::sWholeNodeMap.Clear();
+			detail::sWholeNodeMapDirty = true;
+		}
+		return released;
 	}
 
 	inline bool HasPendingIngest() noexcept {
@@ -466,7 +500,7 @@ namespace Ring0World {
 		return st;
 	}
 
-	// BuildGeomFn: bool(NiGeometry* g, const double anchor[3], RawInstance& outInst, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass)
+	// BuildGeomFn: bool(NiGeometry* g, const double anchor[3], RawInstance& outInst, uint32_t& outIdxCount, bool& outSpec, bool& outHasRmaos, bool& outCastsShadow, bool& outNeedsLegacyEnvPass, uint32_t outTexSlots[6])
 	// FlushSlotFn: bool(uint32_t slotIdx, const RawInstance& inst)
 	// FlushAllFn:  bool(const RawInstance* src, uint32_t count)
 	template <typename BuildGeomFn, typename FlushSlotFn, typename FlushAllFn>
@@ -626,7 +660,8 @@ namespace Ring0World {
 					RawInstance raw = {};
 					uint32_t idxCnt = 0u;
 					bool isSpec = false, hasRmaos = false, castsSh = false, needsLegacyEnvPass = false;
-					if (!buildGeom(g, detail::sAnchor, raw, idxCnt, isSpec, hasRmaos, castsSh, needsLegacyEnvPass) || idxCnt < 3u) {
+					uint32_t texSlots[6] = {};
+					if (!buildGeom(g, detail::sAnchor, raw, idxCnt, isSpec, hasRmaos, castsSh, needsLegacyEnvPass, texSlots) || idxCnt < 3u) {
 						detail::sSlots.Free(slot);
 						allOk = false;
 						continue;
@@ -653,6 +688,8 @@ namespace Ring0World {
 					ge.castsShadow = castsSh && ((refr->flags & Ring0Classifier::kFlagNoShadow) == 0u);
 					ge.currentlyVisible = isVis;
 					ge.active = true;
+					std::memcpy(ge.texSlots, texSlots, sizeof(ge.texSlots));
+					if (ge.bd) detail::sActiveBuffDataRefs.Add(ge.bd);
 					ge.instTemplate = raw;
 					c.geoms.push_back(ge);
 					if (ge.castsShadow) c.shadowInstSlots.push_back(slot);
