@@ -1271,6 +1271,12 @@ namespace {
 		UInt32                      vertsPerTuft = 0u;
 		UInt32                      rawAlphaRef = 128u;
 		bool                        hasCpuTufts = false;
+		UINT                        cachedDiffSlot = 0u;
+		UINT                        cachedNormSlot = 0u;
+		UInt32                      cachedTexEpoch = 0u;
+		float                       cachedCovRef = -1.0f;
+		bool                        cachedNormEnabled = false;
+		UInt32                      lastSeenFrame = 0u;
 	};
 	FlatPtrSet                   sClaimedGrassPasses;
 	std::unordered_map<const NiGeometry*, CachedGrassPatch> sGrassPatchCache;
@@ -1299,10 +1305,14 @@ namespace {
 		UInt32 lod2VertexOffset = 0;
 	};
 	std::vector<GpuGrassBatch>   sGrassBatches;
+	std::vector<GpuGrassBatch>   sLastUploadedGrassBatches;
 	std::vector<GrassBatchLodGeom> sGrassBatchLods;
 	std::vector<float>           sGrassBatchDistSq;
 	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;       // kGrassRingCount * batchCount (front-to-back rings)
 	std::vector<DrawIndexedIndirectCmd> sGrassShadowInitCmds; // batchCount (routed to LOD2 when available)
+	UInt32                       sBindlessTexEpoch       = 1u;
+	UInt32                       sGrassBufEpoch          = 0u;
+	UInt32                       sGrassUploadSkips       = 0u;
 	UInt32                       sGrassBackBatches       = 0;
 	UInt32                       sGrassTwoBatches        = 0;
 	bool                         sGrassActive            = false;
@@ -1373,6 +1383,8 @@ namespace {
 		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetGrassTuftPool (tufts=%u/%u patches=%u)",
 			sGrassTuftCursor, kMaxGrassTufts, (unsigned)sGrassPatchCache.size());
 		sGrassPatchCache.clear();
+		sLastUploadedGrassBatches.clear();
+		sGrassBufEpoch = 0u;
 		sGrassTuftCpu.clear();
 		sGrassTuftCpu.shrink_to_fit();
 		sGrassTuftCursor = 0u;
@@ -1491,6 +1503,9 @@ namespace {
 		sFramePlantClassCache.Clear();
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
+		sLastUploadedGrassBatches.clear();
+		sGrassBufEpoch = 0u;
+		sBindlessTexEpoch++;
 		sLeafMeshCache.clear();
 		sLeafTableCache.clear();
 		sLeafVertCursor = 0u;
@@ -1528,6 +1543,9 @@ namespace {
 		sFramePlantClassCache.Clear();
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
+		sLastUploadedGrassBatches.clear();
+		sGrassBufEpoch = 0u;
+		sBindlessTexEpoch++;
 		sLeafMeshCache.clear();
 		sLeafTableCache.clear();
 		sLeafVertCursor = 0u;
@@ -4510,9 +4528,21 @@ namespace {
 		frame.limits[2] = reversed ? 1u : 0u;
 		frame.limits[3] = 0u;
 
-		if (!UploadBufferChunked(ext, sGrassFrameBuf, 0, &frame, (UINT)sizeof(frame)) ||
-			(!sGrassUploadedThisFrame && !UploadBufferChunked(ext, sGrassBatchBuf, 0, sGrassBatches.data(), batchCount * (UINT)sizeof(GpuGrassBatch)))) {
+		if (!UploadBufferChunked(ext, sGrassFrameBuf, 0, &frame, (UINT)sizeof(frame))) {
 			return false;
+		}
+		if (!sGrassUploadedThisFrame) {
+			const bool sameBatches = (sGrassBufEpoch == sBindlessTexEpoch) &&
+				(sLastUploadedGrassBatches.size() == sGrassBatches.size()) &&
+				(std::memcmp(sLastUploadedGrassBatches.data(), sGrassBatches.data(), (size_t)batchCount * sizeof(GpuGrassBatch)) == 0);
+			if (sameBatches) {
+				sGrassUploadSkips++;
+			} else {
+				if (!UploadBufferChunked(ext, sGrassBatchBuf, 0, sGrassBatches.data(), batchCount * (UINT)sizeof(GpuGrassBatch)))
+					return false;
+				sLastUploadedGrassBatches = sGrassBatches;
+				sGrassBufEpoch = sBindlessTexEpoch;
+			}
 		}
 		sGrassUploadedThisFrame = true;
 		return true;
@@ -4988,7 +5018,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 
 					auto it = sGrassPatchCache.find(g);
 					if (it == sGrassPatchCache.end()) { sGrassFallback++; continue; }
-					const CachedGrassPatch& patch = it->second;
+					CachedGrassPatch& patch = it->second;
 					if (patch.geomData != gd || patch.buffData != bd ||
 						patch.vertCount != gd->m_usVertices || patch.diffuseTex != diffTex ||
 						patch.templateMeshEpoch != sMeshPoolEpoch ||
@@ -5009,6 +5039,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 						patch.templateMesh->lastUsedFrame = sInnerFrameSeq;
 						patch.templateMesh->lastMainFrame = sInnerFrameSeq;
 					}
+					patch.lastSeenFrame = sInnerFrameSeq;
 					const float dcx = patch.center[0] - (float)sCamOrigin[0];
 					const float dcy = patch.center[1] - (float)sCamOrigin[1];
 					const float dcz = patch.center[2] - (float)sCamOrigin[2];
@@ -5027,7 +5058,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		for (const GrassCandidate& cand : sGrassCandidates) {
 			auto it = sGrassPatchCache.find(cand.g);
 			if (it == sGrassPatchCache.end()) { sGrassFallback++; continue; }
-			const CachedGrassPatch& patch = it->second;
+			CachedGrassPatch& patch = it->second;
 			const NiGeometryData* gd = cand.g->geomData;
 
 			if (wantRtGrass && cand.passId <= 0x283u && patch.hasCpuTufts && patch.vertsPerTuft > 0u &&
@@ -5060,10 +5091,24 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 			UINT diffSlot = 0u;
 			// Match GpuGrassCard.frag's fuller 0.72x grass cutout threshold so Castano alpha mips preserve denser blade coverage
 			const float grassCovRef = (std::max)(patch.alphaRef * 0.72f, 0.12f);
-			if (cand.diffTex && !RegisterAlphaCoverageTexture(cand.diffTex, grassCovRef, true, diffSlot)) { sGrassFallback++; continue; }
+			const bool normEnabled = grass->NormalMaps.Enabled && patch.normalTex != nullptr;
 			UINT normSlot = 0u;
-			if (grass->NormalMaps.Enabled && patch.normalTex)
-				RegisterRawTexture(patch.normalTex, normSlot);
+			if (patch.cachedTexEpoch == sBindlessTexEpoch && patch.cachedCovRef == grassCovRef &&
+				patch.cachedNormEnabled == normEnabled && (!cand.diffTex || patch.cachedDiffSlot != 0u)) {
+				diffSlot = patch.cachedDiffSlot;
+				normSlot = patch.cachedNormSlot;
+				sTexCacheHits++;
+			} else {
+				if (cand.diffTex && !RegisterAlphaCoverageTexture(cand.diffTex, grassCovRef, true, diffSlot)) { sGrassFallback++; continue; }
+				if (normEnabled)
+					RegisterRawTexture(patch.normalTex, normSlot);
+				patch.cachedDiffSlot = diffSlot;
+				patch.cachedNormSlot = normSlot;
+				patch.cachedTexEpoch = sBindlessTexEpoch;
+				patch.cachedCovRef = grassCovRef;
+				patch.cachedNormEnabled = normEnabled;
+			}
+			patch.lastSeenFrame = sInnerFrameSeq;
 
 			float lodX = 0.0f, lodY = 0.0f;
 			if (grass->LOD.Enabled) {
@@ -5104,6 +5149,14 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	}
 
 	if (wantGrass) {
+		if ((sInnerFrameSeq % 120u) == 0u && sGrassPatchCache.size() > 64u) {
+			for (auto it = sGrassPatchCache.begin(); it != sGrassPatchCache.end(); ) {
+				if (sInnerFrameSeq - it->second.lastSeenFrame > 300u)
+					it = sGrassPatchCache.erase(it);
+				else
+					++it;
+			}
+		}
 		if (!sGrassBatches.empty()) {
 			// Partition back-culled vs two-sided and sort front-to-back within each group for Early-Z
 			static std::vector<UInt32> sOrder;
@@ -7882,6 +7935,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 		patch.hasCpuTufts = false;
 	}
 
+	patch.lastSeenFrame     = sInnerFrameSeq;
 	sGrassPatchCache[g] = patch;
 	if (!reuseSlot) sGrassTuftCursor += tuftCount;
 
@@ -8331,7 +8385,9 @@ void OnFrameEnd() {
 			char fbBuf[256], flBuf[256];
 			FormatFallbackReasons(Stats.fallbackReasons, fbBuf, sizeof(fbBuf));
 			FormatFlagBits(Stats.skipFl0Bits, Stats.skipFl1Bits, flBuf, sizeof(flBuf));
-			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
+			const UInt32 grassSkipsLogged = sGrassUploadSkips;
+			sGrassUploadSkips = 0u;
+			Logger::Log("GPU DRIVEN WORLD: claimed=%u skinned=%u(%u) (p1Back=%u p1Two=%u p2Back=%u p2Two=%u, frustum=%u hiz=%u), fog=%u env=%u nolight=%u, ring0=%uc/%ur(%uw)/%ug(hit=%u skip=%u dem=%u r0sh=%u(sk=%u) %.2fms), grass=%u(t=%u fb=%u gskip=%u %.2fms), leaves=%u(fb=%u %.2fms), meshes=%u, texSlots=%u, texReg=%u hit=%u, begin=%.2fms render=%.2fms, shadow=%u(skin=%u fb=%u c=%u %.2fms), cube=%u(skin=%u fb=%u f=%u %.2fms), fallback=%u [%s matSub(rmaos=%u cloth=%u tree=%u plant=%u pb=%u dbg=%u)]%s",
 				Stats.claimed, Stats.skinnedClaimed, Stats.skinnedParts,
 				Stats.pass1Back, Stats.pass1TwoSided, Stats.pass2Back, Stats.pass2TwoSided,
 				Stats.frustumCulled, Stats.hizOccluded,
@@ -8339,7 +8395,7 @@ void OnFrameEnd() {
 				Stats.ring0Cells, Stats.ring0Refs, Stats.ring0WholeRefs, Stats.ring0Geoms,
 				Stats.ring0Claimed, Stats.ring0AccumSkipped, Stats.ring0Demoted,
 				Stats.ring0ShadowCascades, Stats.ring0ShadowSkipped, avgRing0Ms,
-				Stats.grassClaimed, Stats.grassTufts, Stats.grassFallback, avgGrassMs,
+				Stats.grassClaimed, Stats.grassTufts, Stats.grassFallback, grassSkipsLogged, avgGrassMs,
 				Stats.leafClaimed, Stats.leafFallback, avgLeafMs,
 				Stats.cachedMeshes, Stats.textureSlots,
 				Stats.texRegCalls, Stats.texCacheHits, avgBeginMs, avgRenderMs,
@@ -8388,6 +8444,11 @@ void ReleaseResources() {
 	sClaimedL30Geom.Clear();
 	sClaimedGrassPasses.Clear();
 	sGrassPatchCache.clear();
+	sLastUploadedGrassBatches.clear();
+	sLastUploadedGrassBatches.shrink_to_fit();
+	sGrassBufEpoch = 0u;
+	sGrassUploadSkips = 0u;
+	sBindlessTexEpoch++;
 	sGrassNormalTexSlots.clear();
 	for (auto& kv : sAlphaMipByKey) {
 		if (kv.second.tex) {
@@ -8565,6 +8626,7 @@ void InvalidateMaterialCache() {
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sGeoClaimCache.clear();
+	sBindlessTexEpoch++;
 	Ring0World::InvalidateAll();
 	sRing0Active = false;
 	sRing0TickedThisFrame = false;
@@ -8577,6 +8639,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 	sFrameRawTexCache.Clear();
 	sSteadyTexSlots.erase(tex);
 	sGeoClaimCache.clear();
+	sBindlessTexEpoch++;
 	for (auto& kv : sGrassPatchCache) {
 		if (kv.second.normalTex == tex)
 			kv.second.normalTex = nullptr;
@@ -8607,6 +8670,7 @@ void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	sFrameRawTexCache.Clear();
 	sSteadyTexSlots.erase(dTex);
 	sGeoClaimCache.clear();
+	sBindlessTexEpoch++;
 	for (auto& kv : sGrassPatchCache) {
 		if (kv.second.normalTex == dTex)
 			kv.second.normalTex = nullptr;
@@ -8642,6 +8706,9 @@ void ResetBindlessForTrim() {
 	sFrameRawTexCache.Clear();
 	sGeoClaimCache.clear();
 	sRetiredBindlessSlots.clear();
+	sBindlessTexEpoch++;
+	sLastUploadedGrassBatches.clear();
+	sGrassBufEpoch = 0u;
 	InitMatDefault(sOuterMatDescs, sOuterMatMap);
 	sOuterMatDirty = true;
 	sBindlessHitFull = false;

@@ -1838,6 +1838,10 @@ namespace Occlusion {
 	inline void __fastcall TreeOnVisibleHook(void* node, void*, void* culler) {
 		if (FadeDepth == 0 && node && At<float>(node, Game::Fade_Alpha) < 1.0f && GpuDrivenWorld::IsOuterActive())
 			SafeSnapFadeAlphaIfOuterSlow(node);
+		if (Ring0BypassNow && FadeDepth == 0 && node && culler == MainCuller && (DWORD)__readfsdword(0x24) == MainThread &&
+			At<float>(node, Game::Fade_Alpha) >= 0.999f && GpuDrivenWorld::ShouldBypassAccumulateFadeNode(node)) {
+			return;
+		}
 		if (Active(culler)) {
 			if (FadeDepth == 0 && TimedFade(node, true)) return;
 			if (FadeDepth == 0 && GpuDrivenWorld::IsOuterActive()) {
@@ -1852,6 +1856,10 @@ namespace Occlusion {
 			const UInt32 fid = SafeReadFadeRefFid(node);
 			if (fid != 0u && GpuDrivenWorld::IsOuterRefCovered(fid))
 				GpuDrivenWorld::NotifyNearRefDrawn(fid);
+		}
+		if (Ring0BypassNow && culler == MainCuller && (DWORD)__readfsdword(0x24) == MainThread) {
+			++FadeDepth; OrigTree(node, culler); --FadeDepth;
+			return;
 		}
 		OrigTree(node, culler);
 	}

@@ -1958,6 +1958,33 @@ static void TestRing0SunShadowFlagsAndLayout() {
 	std::printf("PASS: TestRing0SunShadowFlagsAndLayout\n");
 }
 
+static void TestRing0Phase2MsttAndWorldSnap() {
+	Ring0Classifier::RefrClassifyInput mstt = {};
+	mstt.formType = Ring0Classifier::kFormMstt;
+	mstt.hasNode = true;
+	CHECK(Ring0Classifier::ClassifyRefr(mstt) == Ring0Classifier::RetainResult::Eligible,
+		"non-destructible non-scripted MSTT must be eligible");
+
+	mstt.baseDestructible = true;
+	CHECK(Ring0Classifier::ClassifyRefr(mstt) == Ring0Classifier::RetainResult::RejectDynamicExtra,
+		"destructible MSTT must be rejected");
+
+	mstt.baseDestructible = false;
+	mstt.baseHasScript = true;
+	CHECK(Ring0Classifier::ClassifyRefr(mstt) == Ring0Classifier::RetainResult::RejectDynamicExtra,
+		"scripted MSTT must be rejected");
+
+	Ring0Classifier::TransformSnapshot a = { 10.0f, 20.0f, 30.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+	Ring0Classifier::TransformSnapshot b = a;
+	CHECK(!Ring0Classifier::HasTransformChanged(a, b), "identical world snapshot must not demote");
+	b.px += 0.05f;
+	CHECK(Ring0Classifier::HasTransformChanged(a, b), "Havok translation delta must trigger demotion");
+	b = a;
+	b.rx -= 0.02f;
+	CHECK(Ring0Classifier::HasTransformChanged(a, b), "Havok rotation delta must trigger demotion");
+	std::printf("PASS: TestRing0Phase2MsttAndWorldSnap\n");
+}
+
 int main() {
 	TestStalePresetValues();
 	TestSpanAllocator();
@@ -1987,6 +2014,7 @@ int main() {
 	TestRing0FlatNodeMapAndBypass();
 	TestRing0BindlessInvalidationAndMeshPin();
 	TestRing0SunShadowFlagsAndLayout();
+	TestRing0Phase2MsttAndWorldSnap();
 	std::printf(gFailures ? "audit_stability_tests: %d FAILED\n" : "audit_stability_tests: ALL PASSED\n", gFailures);
 	return gFailures ? 1 : 0;
 }

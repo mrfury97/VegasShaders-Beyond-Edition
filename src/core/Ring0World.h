@@ -89,9 +89,11 @@ namespace Ring0World {
 
 	struct Ring0RefEntry {
 		uint32_t refFid = 0u;
+		uint8_t  formType = 0u;
 		TESObjectREFR* refr = nullptr;
 		NiNode*  node   = nullptr;
 		Ring0Classifier::TransformSnapshot snap = {};
+		Ring0Classifier::TransformSnapshot nodeWorldSnap = {};
 		uint32_t xespParentFid = 0u;
 		uint8_t  xespFlags     = 0u;
 		uint32_t geomBegin     = 0u;
@@ -195,6 +197,27 @@ namespace Ring0World {
 			return s;
 		}
 
+		inline Ring0Classifier::TransformSnapshot SnapshotNodeWorld(const NiAVObject* obj) {
+			Ring0Classifier::TransformSnapshot s;
+			s.px = obj->m_worldTransform.pos.x;
+			s.py = obj->m_worldTransform.pos.y;
+			s.pz = obj->m_worldTransform.pos.z;
+			s.rx = obj->m_worldTransform.rot.data[0][0];
+			s.ry = obj->m_worldTransform.rot.data[1][1];
+			s.rz = obj->m_worldTransform.rot.data[2][2];
+			s.scale = obj->m_worldTransform.scale;
+			return s;
+		}
+
+		inline bool IsBaseDestructibleSafe(void* baseForm) {
+			if (!baseForm) return true;
+			__try {
+				return CdeclCall<bool>(0x004753D0u, baseForm);
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return true;
+			}
+		}
+
 		inline void ReadExtraEnableParent(TESObjectREFR* refr, uint32_t& outParentFid, uint8_t& outFlags) {
 			outParentFid = 0u;
 			outFlags = 0u;
@@ -222,7 +245,8 @@ namespace Ring0World {
 					TESObjectREFR* refr = node->item;
 					if (!refr || !refr->baseForm) continue;
 					const uint8_t ft = refr->baseForm->formType;
-					if (ft == Ring0Classifier::kFormStat || ft == Ring0Classifier::kFormScol)
+					if (ft == Ring0Classifier::kFormStat || ft == Ring0Classifier::kFormScol ||
+						ft == Ring0Classifier::kFormMstt || ft == Ring0Classifier::kFormTree)
 						outRefs.push_back(refr);
 				}
 				return true;
@@ -444,7 +468,8 @@ namespace Ring0World {
 		__try {
 			TESObjectREFR* refr = r.refr;
 			if ((refr->flags & Ring0Classifier::kFlagDeleted) != 0u ||
-				Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap)) {
+				Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap) ||
+				Ring0Classifier::HasTransformChanged(detail::SnapshotNodeWorld(r.node), r.nodeWorldSnap)) {
 				detail::DemoteRefInternal(c, e->refIdx);
 				return false;
 			}
@@ -640,6 +665,8 @@ namespace Ring0World {
 				rIn.formFlags = refr->flags;
 				std::memcpy(rIn.extraPresence, refr->extraDataList.m_presenceBitfield, 0x15u);
 				rIn.hasNode = (node != nullptr);
+				rIn.baseDestructible = (rIn.formType == Ring0Classifier::kFormMstt) &&
+					detail::IsBaseDestructibleSafe(refr->baseForm);
 				const auto rRes = Ring0Classifier::ClassifyRefr(rIn);
 				if (rRes != Ring0Classifier::RetainResult::Eligible &&
 				    rRes != Ring0Classifier::RetainResult::EligibleDisabled)
@@ -723,7 +750,11 @@ namespace Ring0World {
 				}
 				const uint32_t gCount = (uint32_t)c.geoms.size() - gBegin;
 				if (gCount > 0u) {
-					if (allOk) {
+					// Keep TREE sun shadows on WalkSunCell so Forms.Trees stays independent of Forms.Statics.
+					const bool ring0ShadowType = (rIn.formType == Ring0Classifier::kFormStat ||
+						rIn.formType == Ring0Classifier::kFormScol ||
+						rIn.formType == Ring0Classifier::kFormMstt);
+					if (allOk && ring0ShadowType) {
 						for (uint32_t gi = gBegin; gi < gBegin + gCount && gi < (uint32_t)c.geoms.size(); gi++) {
 							if (c.geoms[gi].castsShadow)
 								detail::SetInstFlag(c.geoms[gi].instTemplate, kFlagCastsShadow);
@@ -731,9 +762,11 @@ namespace Ring0World {
 					}
 					Ring0RefEntry re = {};
 					re.refFid = refr->refID;
+					re.formType = rIn.formType;
 					re.refr = refr;
 					re.node = node;
 					re.snap = detail::SnapshotRef(refr);
+					re.nodeWorldSnap = detail::SnapshotNodeWorld(node);
 					re.xespParentFid = xespParentFid;
 					re.xespFlags = xespFlags;
 					re.geomBegin = gBegin;
@@ -777,7 +810,8 @@ namespace Ring0World {
 						detail::DemoteRefInternal(c, ri);
 						continue;
 					}
-					if (Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap)) {
+					if (Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap) ||
+						Ring0Classifier::HasTransformChanged(detail::SnapshotNodeWorld(curNode), r.nodeWorldSnap)) {
 						detail::DemoteRefInternal(c, ri);
 						continue;
 					}

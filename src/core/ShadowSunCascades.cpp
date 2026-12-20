@@ -177,7 +177,8 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		NiNode* const refNode = ref->GetNode();
 		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
 		const UInt8 rft = ref->baseForm->formType;
-		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection) &&
+		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection ||
+			rft == TESForm::FormType::kFormType_MoveableStatic) &&
 			GpuDrivenWorld::IsRing0SunShadowBypassed(refNode)) {
 			continue;
 		}
