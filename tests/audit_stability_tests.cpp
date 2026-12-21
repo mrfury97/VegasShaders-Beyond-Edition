@@ -2062,6 +2062,12 @@ static void TestPhaseCSkinEligibility() {
 	CHECK(IsSkinCompanionPass(0x132u, false) && IsSkinCompanionPass(0x149u, false), "DIFFUSE passes skipped");
 	CHECK(!IsSkinCompanionPass(0x15Du, false) && IsSkinCompanionPass(0x15Du, true), "specular obeys MuteGameHighlights");
 	CHECK(!IsSkinCompanionPass(0x107u, true), "base pass not companion");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "Arms01"), "FaceGen flag rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x2000u, "CustomHead"), "VOLATILE dirtyFlags rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x0000u, "FaceGenMouth"), "FaceGenMouth name rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x0000u, "facegenface"), "facegenface case-insensitive rejected");
+	CHECK(!IsCpuMorphedGeometry(0x00000000u, 0x4000u, "Arms01"), "STATIC Arms01 allowed");
+	CHECK(!IsCpuMorphedGeometry(0x00000000u, 0x0000u, "Arms01"), "MUTABLE Arms01 allowed");
 	std::printf("PASS: TestPhaseCSkinEligibility\n");
 }
 

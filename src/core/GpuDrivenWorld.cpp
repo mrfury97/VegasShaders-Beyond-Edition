@@ -2620,6 +2620,7 @@ namespace {
 			~StreamLock() { if (locked && vb) vb->Unlock(); }
 		};
 		StreamLock locks[4] = {};
+		bool sawDynamic = false;
 		const UInt32 streamCap = (std::min<UInt32>)(data->StreamCount, 4u);
 		auto ensureStream = [&](const VertElem& e) -> bool {
 			if (e.stream < 0) return true;
@@ -2633,6 +2634,11 @@ namespace {
 				if (!sl.stride) return false;
 				D3DVERTEXBUFFER_DESC vbd = {};
 				if (FAILED(sl.vb->GetDesc(&vbd))) return false;
+				// CPU-morphed / dynamic vertex buffers (e.g. FaceGen lip-sync, mouth, teeth, eyebrows) must stay on D3D9.
+				if ((vbd.Usage & D3DUSAGE_DYNAMIC) != 0u) {
+					sawDynamic = true;
+					return false;
+				}
 				const uint64_t startByte = (uint64_t)data->BaseVertexIndex * sl.stride;
 				const uint64_t lockBytes = (uint64_t)data->VertCount * sl.stride;
 				if (!lockBytes || startByte > 0xFFFFFFFFull || lockBytes > 0xFFFFFFFFull || (startByte + lockBytes) > vbd.Size)
@@ -2646,15 +2652,15 @@ namespace {
 			return true;
 		};
 
-		if (!ensureStream(vl.pos)) return nullptr;
+		if (!ensureStream(vl.pos)) return sawDynamic ? failMesh() : nullptr;
 		if (isSkinned) {
-			if (!ensureStream(vl.blendIdx)) return nullptr;
-			if (bpv > 1u && !ensureStream(vl.blendWt)) return nullptr;
+			if (!ensureStream(vl.blendIdx)) return sawDynamic ? failMesh() : nullptr;
+			if (bpv > 1u && !ensureStream(vl.blendWt)) return sawDynamic ? failMesh() : nullptr;
 		}
-		if (vl.norm.stream >= 0 && !ensureStream(vl.norm)) return nullptr;
-		if (vl.tan.stream  >= 0 && !ensureStream(vl.tan))  return nullptr;
-		if (vl.uv.stream   >= 0 && !ensureStream(vl.uv))   return nullptr;
-		if (vl.col.stream  >= 0 && !ensureStream(vl.col))  return nullptr;
+		if (vl.norm.stream >= 0 && !ensureStream(vl.norm)) return sawDynamic ? failMesh() : nullptr;
+		if (vl.tan.stream  >= 0 && !ensureStream(vl.tan))  return sawDynamic ? failMesh() : nullptr;
+		if (vl.uv.stream   >= 0 && !ensureStream(vl.uv))   return sawDynamic ? failMesh() : nullptr;
+		if (vl.col.stream  >= 0 && !ensureStream(vl.col))  return sawDynamic ? failMesh() : nullptr;
 
 		// Build vertices and compute tight object-space AABB
 		const UInt32 vc = data->VertCount;
@@ -3987,7 +3993,7 @@ namespace {
 			const BSShaderProperty* sp0 = (const BSShaderProperty*)prop;
 			skinAllowed = DeferredSkin::Live && DeferredRenderer::GBufferV2() &&
 				skinSh && skinSh->Active() && skinSh->DebugView == 0 &&
-				sp0 && (sp0->ulFlags[0] & BSShaderProperty::Hair) == 0u &&
+				sp0 && (sp0->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) == 0u &&
 				(sp0->ulFlags[0] & (1u << BSSP_DYNAMIC_DECAL)) == 0u &&
 				(sp0->ulFlags[0] & (1u << BSSP_DECAL)) == 0u;
 		}
@@ -4065,10 +4071,12 @@ namespace {
 		if (isDynDecal || (isSkinned && hasDecal)) return FailPass(FbDecal);
 		const bool isStaticDecal = !isSkinned && hasDecal;
 		if (wantParallax && (isSkinned || isStaticDecal)) return FailPass(FbParallax);
+		// Keep CPU-morphed FaceGen / VOLATILE / FaceGen* sub-meshes (lip-sync, blinking, expressions) on D3D9.
+		if (GpuWorldEligibility::IsCpuMorphedGeometry(curFl0, gd->m_usDirtyFlags, g->m_pcName))
+			return FailPass(FbOtherFlags);
 		UInt32 otherSkip0 = isSkinned
 			? (kOtherSkipFlags0 & ~0x00000002u)
 			: (kOtherSkipFlags0 & ~BSShaderProperty::Model_Space_Normals);
-		if (isSkinShader) otherSkip0 &= ~BSShaderProperty::FaceGen;
 		if (shaderVt == kVtblShadowLight || shaderVt == kVtblParallaxShader) otherSkip0 &= ~0x00000008u; // opaque Vertex_Alpha (!ALPHA_BLEND_MASK && fAlpha>=0.999)
 		if (fl0 & otherSkip0) {
 			const UInt32 hit0 = fl0 & otherSkip0;

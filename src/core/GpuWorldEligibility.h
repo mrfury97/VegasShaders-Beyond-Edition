@@ -117,4 +117,22 @@ namespace GpuWorldEligibility {
 		return -1;
 	}
 
+	// Reject CPU-morphed geometry (FaceGen lip-sync/blinking/expressions, VOLATILE buffers, FaceGen* sub-meshes)
+	// so static sMeshCache never freezes animated vertices on D3D9-owned facial meshes.
+	inline bool IsCpuMorphedGeometry(uint32_t shadeFl0, uint16_t dirtyFlags, const char* geomName) noexcept {
+		if ((shadeFl0 & 0x00000400u) != 0u) return true;          // BSShaderProperty::FaceGen
+		if ((dirtyFlags & 0x7000u) == 0x2000u) return true;        // NiGeometryData::VOLATILE consistency
+		if (geomName) {
+			static constexpr char kPrefix[] = "facegen";
+			bool match = true;
+			for (size_t i = 0; i < 7u; i++) {
+				unsigned char c = static_cast<unsigned char>(geomName[i]);
+				if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+				if (c != static_cast<unsigned char>(kPrefix[i])) { match = false; break; }
+			}
+			if (match) return true;
+		}
+		return false;
+	}
+
 } // namespace GpuWorldEligibility
