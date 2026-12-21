@@ -517,8 +517,16 @@ bool GBufferRecordAt(vec2 uv) {
     return abs(c.b - d) <= d * cb.gbuffer.y + cb.gbuffer.z;
 }
 vec4 GBufferMaterial(vec2 uv) {
+    vec4 gn = textureLod(sampler2D(t_gbNormals, POINT_S), uv, 0.0);
+    // SM3002/SM3003 opaqueHair writes FLASH_BEAM_FAR (60000) to COLOR3.b so deferred lights skip the scalp behind hair.
+    if (gn.b > 55000.0) return vec4(1.0, 0.0, -1.0, 0.0);
+    if (textureLod(sampler2D(t_gbAlbedo, POINT_S), uv, 0.0).a < 0.5) return vec4(0.0);
+    float z = readDepthLod(uv);
+    float d = length(ViewPosition(uv, z));
+    // Stale G-buffer record: a non-G-buffer draw (blended hair, forward grass) wrote closer depth over a deferred surface.
+    if (!(gn.a > 0.99) || z >= farZ * 0.99 || abs(gn.b - d) > d * cb.gbuffer.y + cb.gbuffer.z) return vec4(1.0, 0.0, -1.0, 0.0);
     vec4 m = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
-    if (!(m.r > 0.5) || !GBufferRecordAt(uv)) return vec4(0.0);
+    if (!(m.r > 0.5)) return vec4(0.0);
     float c = floor(m.r + 0.01);
     float spec = c >= 15.5 ? 1.0 : 0.0;
     float model = c - 16.0 * spec;
@@ -758,7 +766,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
     // UNOFFICIAL 2026-10-30 MaterialBufferRoughness: keep authored per-material roughness scaled by MaterialRoughnessScale
     // alone (never crush matte 0.85+ terrain by DryRoughness / 0.4 when Roughness is tuned low for flat surfaces), and
     // attenuate GroundSheen by smoothness so matte desert dirt/rock stays matte while puddles & wet film keep full reflectiveness.
-    float dryReflect = DryReflect;
+    float dryReflect = (GBufferOn && material.b < 0.25) ? 0.0 : DryReflect;
     float dryRoughness = DryRoughness;
     float matRough = -1.0;
     if (MaterialOn || GBufferOn) {

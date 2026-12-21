@@ -163,9 +163,10 @@ FB_OUT main(PS_IN IN) {
     // ground's water on normals rebuilt from depth, different per blade and per frame as the wind moves it. Such pixels, and the noLayer
     // records, get their film cleared (not clipped: clipping keeps the pass's film), the colour as it is.
     const float4 cn = tex2Dlod(TESR_CapturedNormalsBuffer, uv4);
+    const bool opaqueHair = cn.b > 55000.0f;
     const float dist = length(DDRay(IN.vpos, DD[0], DD[1], DD[2], DD[3], DD[5]) * viewZ);
     const bool stale = a > 0.5f && !(cn.a > 0.99f && abs(cn.b - dist) <= dist * 0.004f + 2.0f);
-    const bool clearFilm = stale || noLayer;
+    const bool clearFilm = stale || noLayer || opaqueHair;
     const bool away = viewModel || viewZ >= TESR_CameraData.y * 0.999f || viewZ > DW_FB.y;
     const bool skip = away || (!clearFilm && (byPass || (a > 1.0001f && a < 4.5f)));
     clip(skip ? -1.0f : 1.0f);

@@ -277,12 +277,23 @@ bool GBufferRecordAt(float2 uv) {
 	return abs(c.b - d) <= d * TESR_ReflectionsGBuffer.y + TESR_ReflectionsGBuffer.z;
 }
 float4 GBufferMaterial(float2 uv) {
+	float4 gn = tex2Dlod(NVR_ReflectionsGNormals, float4(uv, 0, 0));
+	// SM3002/SM3003 opaqueHair writes FLASH_BEAM_FAR (60000) to COLOR3.b so deferred lights skip the scalp behind hair.
+	[branch] if (gn.b > 55000.0) return float4(1.0, 0.0, -1.0, 0.0);
+	[branch] if (tex2Dlod(NVR_ReflectionsGAlbedo, float4(uv, 0, 0)).a < 0.5) return 0.0;
+	float z = readDepthLod(uv);
+	float d = length(ViewPosition(uv, z));
+	// Stale G-buffer record: a non-G-buffer draw (blended hair, forward grass) wrote closer depth over a deferred surface.
+	[branch] if (gn.a <= 0.99 || z >= farZ * 0.99 || abs(gn.b - d) > d * TESR_ReflectionsGBuffer.y + TESR_ReflectionsGBuffer.z) return float4(1.0, 0.0, -1.0, 0.0);
 	float4 m = tex2Dlod(NVR_ReflectionsMaterial, float4(uv, 0, 0));
-	[branch] if (m.r <= 0.5 || !GBufferRecordAt(uv)) return 0.0;
+	[branch] if (m.r <= 0.5) return 0.0;
 	float c = floor(m.r + 0.01);
 	float spec = c >= 15.5 ? 1.0 : 0.0;
 	float model = c - 16.0 * spec;
-	[branch] if (model > 4.5 && model < 9.5) return float4(1.0, 0.0, 0.5, 0.0);
+	// Skin (6), grass (7), hair (8), eyes (9), unlit (10): never reflect (marked b = -1 so caller skips).
+	[branch] if (model > 5.5 && model < 10.5) return float4(1.0, 0.0, -1.0, 0.0);
+	// Plants/foliage (5): rough unless wet.
+	[branch] if (abs(model - 5.0) < 0.5) return float4(1.0, 0.0, 0.5, 0.0);
 	float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
 	[branch] if (b < 0.0) return 0.0;                         // no roughness recorded
 	float metal = abs(model - 4.0) < 0.5 ? 0.0 : saturate((m.r - floor(m.r + 0.004)) / 0.484375);
@@ -427,10 +438,15 @@ float Reflectivity(float2 uv, float depth, float3 viewNormal, out float roughnes
 #else
 	float4 material = MaterialAt(uv);
 #endif
+	[branch] if (material.b < -0.5) return 0.0;
 	[branch] if (material.b > 0.75) return MaterialReflectivity(uv, depth, floorShare, material, roughness);
 	float matRoughScale = TESR_ReflectionsLayout.w > 0.0 ? TESR_ReflectionsLayout.w : 1.0;
 	float dryRoughness = material.b > 0.25 ? clamp(max(material.r, 0.02) * matRoughScale, 0.02, 1.0) : DryRoughness;
+#if REFL_GBUFFER_ON
+	float dryReflect = material.b > 0.25 ? DryReflect * (1.0 - smoothstep(0.65, 0.90, dryRoughness)) : (TESR_ReflectionsGBuffer.x > 0.5 ? 0.0 : DryReflect);
+#else
 	float dryReflect = material.b > 0.25 ? DryReflect * (1.0 - smoothstep(0.65, 0.90, dryRoughness)) : DryReflect;
+#endif
 	SurfaceMetal = material.b > 0.25 ? material.g : 0.0;
 #else
 	float dryRoughness = DryRoughness;
