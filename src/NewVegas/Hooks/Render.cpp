@@ -1865,6 +1865,10 @@ namespace MaterialRulesDraw {
 	static bool Loaded = false;
 	struct Entry { std::string Path; MaterialRules::MatchResult Match; unsigned Frame = ~0u; };	// Frame: UNOFFICIAL 2026-11-04, the frame its path was last compared in
 	static std::unordered_map<const NiSourceTexture*, Entry> ByTexture;
+	// Phase 3: 2048-slot per-frame direct-mapped front cache in front of ByTexture.
+	struct TexMatchSlot { const NiSourceTexture* tex; unsigned frame; UInt32 gen; MaterialRules::MatchResult match; };
+	static TexMatchSlot TexMatchCache[2048] = {};
+	static UInt32 TexMatchGen = 1u;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above)
 	static unsigned ByTextureCleared = ~0u;
 	static std::unordered_map<std::string, int> ByMeshName;	// bounded mesh-name keyword cache for broad buckets
@@ -1897,6 +1901,7 @@ namespace MaterialRulesDraw {
 
 	static void InvalidateCaches() {
 		ByTexture.clear();
+		if (++TexMatchGen == 0u) { memset(TexMatchCache, 0, sizeof(TexMatchCache)); TexMatchGen = 1u; }
 		ByMeshName.clear();
 		LoggedMatches.clear();
 		Active = false;
@@ -1962,22 +1967,29 @@ namespace MaterialRulesDraw {
 		BSShaderPPLightingProperty* lighting = (BSShaderPPLightingProperty*)property;
 		const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
 		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return 0;
-		auto known = ByTexture.find(diffuse);
-		// UNOFFICIAL 2026-11-04 (cpu-workers trims): the path is compared once per texture per frame, not at every pass of every object: the
-		// compare guards against a freed texture's address being reused, and a texture an object is drawn with stays alive for the frame.
 		const unsigned frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		TexMatchSlot& tslot = TexMatchCache[((UInt32)(((uintptr_t)diffuse >> 4) * 2654435761u)) >> 21];
 		MaterialRules::MatchResult pathMatch;
-		if (known != ByTexture.end() && known->second.Frame == frame) {
-			pathMatch = known->second.Match;
-		}
-		else if (known != ByTexture.end() && known->second.Path == diffuse->ddsPath1) {
-			known->second.Frame = frame;
-			pathMatch = known->second.Match;
+		if (tslot.tex == diffuse && tslot.frame == frame && tslot.gen == TexMatchGen) {
+			pathMatch = tslot.match;
 		}
 		else {
-			pathMatch = Table.MatchDetailed(MaterialRules::Normalize(diffuse->ddsPath1));
-			CapTextureLookup(ByTexture, ByTextureCap, ByTextureCleared);	// UNOFFICIAL 2026-11-12: was insert-only (known is not used past here)
-			ByTexture[diffuse] = { std::string(diffuse->ddsPath1), pathMatch, frame };
+			auto known = ByTexture.find(diffuse);
+			// UNOFFICIAL 2026-11-04 (cpu-workers trims): the path is compared once per texture per frame, not at every pass of every object: the
+			// compare guards against a freed texture's address being reused, and a texture an object is drawn with stays alive for the frame.
+			if (known != ByTexture.end() && known->second.Frame == frame) {
+				pathMatch = known->second.Match;
+			}
+			else if (known != ByTexture.end() && known->second.Path == diffuse->ddsPath1) {
+				known->second.Frame = frame;
+				pathMatch = known->second.Match;
+			}
+			else {
+				pathMatch = Table.MatchDetailed(MaterialRules::Normalize(diffuse->ddsPath1));
+				CapTextureLookup(ByTexture, ByTextureCap, ByTextureCleared);	// UNOFFICIAL 2026-11-12: was insert-only (known is not used past here)
+				ByTexture[diffuse] = { std::string(diffuse->ddsPath1), pathMatch, frame };
+			}
+			tslot = { diffuse, frame, TexMatchGen, pathMatch };
 		}
 
 		const UInt32 flags = EyeMesh::Flags(property);	// (2026-12-09: + the eye bit for eyes without it)
@@ -4861,10 +4873,15 @@ namespace GameEyes {
 		// (2026-11-25 fd-complete batch 4) the lighting-free eye record when the bind chose the deferred record (DeferredEyes, see EyeDeferredRecords)
 		ShaderRecordPixel* record = nullptr;
 		bool deferred = false;
-		if (DeferredRenderer::BoundDeferred && CapturedNormals::InSpan && DeferredRenderer::Mode() >= 2 && CapturedNormals::V2CompiledIn() &&
-			TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredEyes") != 0) {
-			record = RecordFor(ps, true);
-			deferred = record && record->ShaderHandle;
+		if (DeferredRenderer::BoundDeferred && CapturedNormals::InSpan && DeferredRenderer::Mode() >= 2 && CapturedNormals::V2CompiledIn()) {
+			static UInt32 sDefEyesRev = 0xFFFFFFFFu;
+			static bool sDefEyesOn = false;
+			const UInt32 rev = TheSettingManager->SettingsRevision;
+			if (sDefEyesRev != rev) { sDefEyesRev = rev; sDefEyesOn = TheSettingManager->GetSettingI("Main.Main.Quality", "DeferredEyes") != 0; }
+			if (sDefEyesOn) {
+				record = RecordFor(ps, true);
+				deferred = record && record->ShaderHandle;
+			}
 		}
 		if (!deferred) record = RecordFor(ps);
 		if (!record || !record->ShaderHandle) return false;
@@ -6479,6 +6496,8 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		// runs for it), or the self-check
 		auto isBSShaderProp = [](const NiProperty* sp) -> bool {
 			if (!sp) return false;
+			const UInt32 vt = *(const UInt32*)sp;
+			if (vt == 0x10AE0D0u || vt == 0x10B9910u) return true;	// BSShaderPPLightingProperty, Lighting30ShaderProperty
 			thread_local static const NiRTTI* sBsRtti = nullptr;
 			const NiRTTI* r = sp->GetRTTI();
 			if (sBsRtti) {
@@ -6495,9 +6514,10 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		};
 		const bool worldCtx = (ShaderSplit::CurrentContext == ShaderSplit::World);
 		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
-		const NiProperty* spCached = (worldCtx && rpv && rpv->geometry) ? rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+		const bool outerActive = worldCtx && GpuDrivenWorld::IsOuterActive();
+		const NiProperty* spCached = (worldCtx && (outerActive || TextureOffload::detail::Enabled) && rpv && rpv->geometry)
+			? rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
 		BSShaderProperty* bssCached = isBSShaderProp(spCached) ? static_cast<BSShaderProperty*>(const_cast<NiProperty*>(spCached)) : nullptr;
-		const bool outerActive = GpuDrivenWorld::IsOuterActive();
 		bool hasRefFid = false;
 		UInt32 cachedRefFid = 0u;
 		auto getRefFid = [&]() -> UInt32 {

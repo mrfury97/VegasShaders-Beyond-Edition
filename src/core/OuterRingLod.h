@@ -172,7 +172,61 @@ namespace detail {
 	inline std::unordered_map<int64_t, LoadedCell>  GrassCells;
 	inline std::unordered_map<int64_t, uint64_t>    InnerReadyMs;
 	inline std::unordered_map<int64_t, uint64_t>    InnerLandReadyMs;
-	inline std::unordered_set<uint32_t>             OuterCoveredRefs;
+	struct FlatU32Set {
+		std::vector<uint32_t> slots;
+		size_t mask = 0;
+		size_t count = 0;
+
+		static __forceinline uint32_t Hash(uint32_t k) {
+			k ^= k >> 16;
+			k *= 0x7feb352du;
+			k ^= k >> 15;
+			k *= 0x846ca68bu;
+			k ^= k >> 16;
+			return k;
+		}
+		void clear() {
+			if (count) {
+				std::fill(slots.begin(), slots.end(), 0u);
+				count = 0;
+			}
+		}
+		void grow(size_t newCap) {
+			std::vector<uint32_t> next(newCap, 0u);
+			const size_t newMask = newCap - 1;
+			for (uint32_t k : slots) {
+				if (!k) continue;
+				size_t i = Hash(k) & newMask;
+				while (next[i]) i = (i + 1) & newMask;
+				next[i] = k;
+			}
+			slots.swap(next);
+			mask = newMask;
+		}
+		void insert(uint32_t k) {
+			if (!k) return;
+			if (slots.empty()) grow(256u);
+			else if ((count + 1) * 2 > slots.size()) grow(slots.size() * 2);
+			size_t i = Hash(k) & mask;
+			while (slots[i]) {
+				if (slots[i] == k) return;
+				i = (i + 1) & mask;
+			}
+			slots[i] = k;
+			count++;
+		}
+		__forceinline bool contains(uint32_t k) const {
+			if (!count || !k) return false;
+			size_t i = Hash(k) & mask;
+			for (;;) {
+				const uint32_t cur = slots[i];
+				if (cur == k) return true;
+				if (!cur) return false;
+				i = (i + 1) & mask;
+			}
+		}
+	};
+	inline FlatU32Set                               OuterCoveredRefs;
 	inline std::unordered_set<uint32_t>             NearRefsSeen;
 	inline std::unordered_map<uint32_t, HandoffEntry> HandedOffRefs;
 	inline bool                                    OuterCoveredDirty = true;
@@ -247,11 +301,21 @@ namespace detail {
 	}
 
 	inline int ReadOuterGridSetting() {
-		SettingManager::Configuration::ConfigNode node;
-		if (!TheSettingManager || !TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing"))
-			return 11;
-		if (node.IntValue <= 0) return 0;
-		return std::clamp(node.IntValue, 7, 33) | 1; // keep odd (7..33) with two-tier distance streaming
+		if (!TheSettingManager) return 11;
+		static UInt32 sRev = 0xFFFFFFFFu;
+		static int sVal = 11;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
+		if (sRev != rev) {
+			sRev = rev;
+			SettingManager::Configuration::ConfigNode node;
+			if (!TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterRing"))
+				sVal = 11;
+			else if (node.IntValue <= 0)
+				sVal = 0;
+			else
+				sVal = std::clamp(node.IntValue, 7, 33) | 1; // keep odd (7..33) with two-tier distance streaming
+		}
+		return sVal;
 	}
 
 	inline uint32_t ReadOuterTexMaxSetting() {
@@ -293,13 +357,26 @@ namespace detail {
 	}
 
 	inline int ReadOuterGrassGridSetting() {
-		SettingManager::Configuration::ConfigNode node;
-		if (!TheSettingManager || !TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterGrassRing"))
-			return 7;
-		if (node.IntValue <= 0) return 0;
+		if (!TheSettingManager) return 7;
+		static UInt32 sRev = 0xFFFFFFFFu;
+		static uint32_t sVram = 0xFFFFFFFFu;
+		static int sVal = 7;
+		const UInt32 rev = TheSettingManager->SettingsRevision;
 		const uint32_t vramMB = AssetBank::GetDeviceLocalVramMB();
-		const int maxGrass = (vramMB > 0u && vramMB <= 8704u) ? 17 : 21;
-		return std::clamp(node.IntValue, 5, maxGrass) | 1; // keep odd (5..17/21) for outer grass & bushes
+		if (sRev != rev || sVram != vramMB) {
+			sRev = rev;
+			sVram = vramMB;
+			SettingManager::Configuration::ConfigNode node;
+			if (!TheSettingManager->Config.FillNode(&node, "Main.Main.Performance", "GpuDrivenWorldOuterGrassRing"))
+				sVal = 7;
+			else if (node.IntValue <= 0)
+				sVal = 0;
+			else {
+				const int maxGrass = (vramMB > 0u && vramMB <= 8704u) ? 17 : 21;
+				sVal = std::clamp(node.IntValue, 5, maxGrass) | 1; // keep odd (5..17/21) for outer grass & bushes
+			}
+		}
+		return sVal;
 	}
 
 	inline bool IsCellBaseReady(const LoadedCell& lc, bool isTerrain = false, bool strict = false) {
@@ -887,7 +964,7 @@ namespace detail {
 	inline ID3D9NvrExtBuffer* GetIndexBuffer()  { return detail::OuterIdxBuf; }
 
 	inline bool IsRefCoveredByOuter(uint32_t refFid) {
-		return refFid != 0u && detail::OuterCoveredRefs.find(refFid) != detail::OuterCoveredRefs.end();
+		return detail::OuterCoveredRefs.contains(refFid);
 	}
 
 	inline void NotifyNearRefDrawn(uint32_t refFid) {
@@ -895,11 +972,11 @@ namespace detail {
 	}
 
 	inline bool HasRenderableData() {
-		return (detail::ReadOuterGridSetting() >= 7 || detail::ReadOuterTerrainGridSetting() >= 9 ||
-		        detail::ReadOuterTreeGridSetting() >= 7 || detail::ReadOuterGrassGridSetting() >= 5)
-			&& detail::OuterVertBuf && detail::OuterIdxBuf
+		return detail::OuterVertBuf && detail::OuterIdxBuf
 			&& detail::WorldScanned && !detail::NeedBindlessRebind
-			&& (!detail::Cells.empty() || !detail::TerrainCells.empty() || !detail::GrassCells.empty());
+			&& (!detail::Cells.empty() || !detail::TerrainCells.empty() || !detail::GrassCells.empty())
+			&& (detail::ReadOuterGridSetting() >= 7 || detail::ReadOuterTerrainGridSetting() >= 9 ||
+			    detail::ReadOuterTreeGridSetting() >= 7 || detail::ReadOuterGrassGridSetting() >= 5);
 	}
 
 	inline void Tick(IDirect3DDevice9* dev, ID3D9NvrExtAsset* asset, bool* outBindlessFull = nullptr) {

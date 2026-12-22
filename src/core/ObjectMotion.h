@@ -53,20 +53,18 @@ namespace ObjectMotion {
 		const void* data = nullptr; const void* skin = nullptr; const void* parent = nullptr;
 	};
 	inline std::unordered_map<NiGeometry*, Entry> Map;
-	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, pointer-map-front-caches in the reviewers' form): a direct-mapped "noted in frame N"
-	// filter, written where a note goes on to set e.seen = NoteFrame and asked before Map[geo]. A hit means Map holds geo with seen ==
-	// NoteFrame (only the two notes write seen, always NoteFrame), where today's note finds it and returns at once: the same return without
-	// the hash lookup or the node's cache line. A miss takes today's path. Emptied while on whenever Map loses entries (clear, prune) and
-	// at a flip of the switch.
-	struct NotedSlot { NiGeometry* geo; UInt32 frame; };
-	inline NotedSlot NotedSlots[4096] = {};
-	__forceinline NotedSlot& NotedSlotOf(const NiGeometry* geo) { return NotedSlots[((UInt32)(((uintptr_t)geo >> 4) * 2654435761u)) >> 20]; }
-	inline void NotedClear() { memset(NotedSlots, 0, sizeof(NotedSlots)); }
-	inline bool NotedHit(NiGeometry* geo, UInt32 frame) {
-		const NotedSlot& slot = NotedSlotOf(geo);
-		if (slot.geo != geo || slot.frame != frame) return false;
-		if (LeanHooks::Sample(LeanHooks::CheckNoted)) { auto it = Map.find(geo); LeanHooks::Count(LeanHooks::CheckNoted, it != Map.end() && it->second.seen == frame); }
-		return true;
+	// Phase 3: direct-mapped Entry* front cache (accelerates both 1st-pass and 2nd-pass lookups without hashing Map;
+	// std::unordered_map guarantees Entry* stability across insert/rehash, cleared on Map.clear() and prune erase).
+	struct EntrySlot { NiGeometry* geo; Entry* entry; };
+	inline EntrySlot EntrySlots[4096] = {};
+	__forceinline EntrySlot& EntrySlotOf(const NiGeometry* geo) { return EntrySlots[((UInt32)(((uintptr_t)geo >> 4) * 2654435761u)) >> 20]; }
+	inline void NotedClear() { memset(EntrySlots, 0, sizeof(EntrySlots)); }
+	__forceinline Entry& LookupEntry(NiGeometry* geo) {
+		EntrySlot& slot = EntrySlotOf(geo);
+		if (slot.geo == geo && slot.entry) return *slot.entry;
+		Entry& e = Map[geo];
+		slot = { geo, &e };
+		return e;
 	}
 	inline std::vector<NiGeometry*> Moving;
 	inline UInt32 NoteFrame = 0;		// the frame the notes are for (Moving is cleared when it changes)
@@ -101,7 +99,7 @@ namespace ObjectMotion {
 		SkipCameraFollow = TheSettingManager->GetSettingI("Main.Main.Quality", "ObjectMotionSkipCameraFollow") != 0;
 		{ SettingManager::Configuration::ConfigNode node; IdentityCheck = !TheSettingManager->Config.FillNode(&node, "Main.Main.Quality", "ObjectMotionIdentity") || node.BoolValue; }
 		if (!Live) {
-			if (!Map.empty()) { Map.clear(); Moving.clear(); if (LeanHooks::On) NotedClear(); }	// (UNOFFICIAL 2026-11-30 LeanHooks)
+			if (!Map.empty()) { Map.clear(); Moving.clear(); NotedClear(); }
 			Data.x = 0.0f;
 			CamPrevKnown = false;
 			return;
@@ -114,8 +112,9 @@ namespace ObjectMotion {
 		// Forget what was not drawn for a second (gone, or out of view: its first frame back counts as still).
 		if (frame - LastPrune > 60) {
 			LastPrune = frame;
-			for (auto it = Map.begin(); it != Map.end();) { if (frame - it->second.seen > 60) it = Map.erase(it); else ++it; }
-			if (LeanHooks::On) NotedClear();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x)
+			bool erased = false;
+			for (auto it = Map.begin(); it != Map.end();) { if (frame - it->second.seen > 60) { it = Map.erase(it); erased = true; } else ++it; }
+			if (erased) NotedClear();
 		}
 	}
 
@@ -137,10 +136,8 @@ namespace ObjectMotion {
 		HookTimer::Scope _htOm(HookTimer::kObjectMotionNoteRigid);
 		if (!Live || !geo) return;
 		const UInt32 frame = NoteFrame;
-		if (LeanHooks::On && NotedHit(geo, frame)) return;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): see NotedSlot
-		Entry& e = Map[geo];
+		Entry& e = LookupEntry(geo);
 		if (e.seen == frame) return;
-		if (LeanHooks::On) NotedSlotOf(geo) = { geo, frame };	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): e.seen = frame below
 		const bool reused = Reidentify(e, geo);	// UNOFFICIAL 2026-11-09 ObjectMotionIdentity
 		e.hasPrev = e.seen == frame - 1 && !e.skinned && !reused;
 		e.skinned = false;
@@ -200,10 +197,8 @@ namespace ObjectMotion {
 		NiSkinInstance* skin = geo->skinInstance;
 		if (!skin || !skin->BoneMatrixes || !skin->Bones || skin->Bones > 512 || !skin->SkinPartition) return;
 		const UInt32 frame = NoteFrame;
-		if (LeanHooks::On && NotedHit(geo, frame)) return;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): see NotedSlot (after the skin tests, as today's return)
-		Entry& e = Map[geo];
+		Entry& e = LookupEntry(geo);
 		if (e.seen == frame) return;
-		if (LeanHooks::On) NotedSlotOf(geo) = { geo, frame };	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): e.seen = frame below
 		const bool reused = Reidentify(e, geo);	// UNOFFICIAL 2026-11-09 ObjectMotionIdentity
 		e.hasPrev = e.seen == frame - 1 && e.skinned && e.bones.size() == skin->Bones * 12u && !reused;
 		e.skinned = true;
@@ -233,10 +228,8 @@ namespace ObjectMotion {
 		NiSkinInstance* skin = geo->skinInstance;
 		if (!skin || !skin->SkinPartition) return;
 		const UInt32 frame = NoteFrame;
-		if (LeanHooks::On && NotedHit(geo, frame)) return;
-		Entry& e = Map[geo];
+		Entry& e = LookupEntry(geo);
 		if (e.seen == frame) return;
-		if (LeanHooks::On) NotedSlotOf(geo) = { geo, frame };
 		const bool reused = Reidentify(e, geo);
 		e.hasPrev = e.seen == frame - 1 && e.skinned && e.bones.size() == boneCount * 12u && !reused;
 		e.skinned = true;

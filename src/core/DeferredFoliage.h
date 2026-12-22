@@ -83,7 +83,7 @@ namespace DeferredFoliage {
 		}
 		Records[shader] = record;
 		Handles.insert(record->ShaderHandle);
-		CapturedNormals::FoliageDeferredHandles.insert(record->ShaderHandle);
+		CapturedNormals::NoteFoliageDeferredHandle(record->ShaderHandle);
 		if (IsGrass(name)) CapturedNormals::FoliageGrassRange = true;	// (2026-11-14 fog: the grass-mark readers take its COLOR2.g range)
 		DeferredSun::FoliageHandles.insert(record->ShaderHandle);
 		ShaderRecordPixel* forward = (ShaderRecordPixel*)shader->ShaderProg[ShaderRecordType::Default];
@@ -97,7 +97,7 @@ namespace DeferredFoliage {
 				LampRecords[shader] = lamps;
 				LampHandles.insert(lamps->ShaderHandle);
 				Handles.insert(lamps->ShaderHandle);
-				CapturedNormals::FoliageDeferredHandles.insert(lamps->ShaderHandle);
+				CapturedNormals::NoteFoliageDeferredHandle(lamps->ShaderHandle);
 				DeferredSun::FoliageHandles.insert(lamps->ShaderHandle);
 				if (forward && forward->ShaderHandle) DeferredLamps::ForwardOf[lamps->ShaderHandle] = forward->ShaderHandle;
 				ForwardPlusHeader::Enabled = true;

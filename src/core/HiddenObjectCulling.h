@@ -45,6 +45,13 @@ namespace HiddenObjectCulling {
 	inline DWORD Thread = 0;
 	inline IDirect3DDevice9* Device = nullptr;
 	inline std::unordered_map<const void*, State> States;
+	// Phase 3: direct-mapped pointer cache in front of States (std::unordered_map guarantees element pointer stability until erase/clear).
+	struct StateCacheSlot { const void* geo; State* state; };
+	inline StateCacheSlot StateCache[4096] = {};
+	__forceinline StateCacheSlot& StateCacheOf(const void* geo) {
+		return StateCache[((UInt32)(((uintptr_t)geo >> 4) * 2654435761u)) >> 20];
+	}
+	inline void ClearStateCache() { memset(StateCache, 0, sizeof(StateCache)); }
 	inline State* Pending = nullptr;	// the object whose first pass is being drawn inside a query
 	inline int PendingSlot = 0;
 
@@ -75,6 +82,7 @@ namespace HiddenObjectCulling {
 	inline void ReleaseAll() {
 		for (auto& entry : States) for (IDirect3DQuery9* q : entry.second.query) if (q) q->Release();
 		States.clear();
+		ClearStateCache();
 		Pending = nullptr;
 	}
 
@@ -129,13 +137,16 @@ namespace HiddenObjectCulling {
 		if (Enabled) {
 			UpdateCameraGuard();
 			if ((FrameNo & 1023) == 0) {	// forget objects not seen for 1,200 frames
+				bool erased = false;
 				for (auto it = States.begin(); it != States.end();) {
 					if (FrameNo - it->second.lastSeen > 1200) {
 						for (IDirect3DQuery9* q : it->second.query) if (q) q->Release();
 						it = States.erase(it);
+						erased = true;
 					}
 					else ++it;
 				}
+				if (erased) ClearStateCache();
 			}
 		}
 		if (GpuTimer::Enabled && Enabled && ++StatFrames >= 240) {
@@ -173,7 +184,13 @@ namespace HiddenObjectCulling {
 		if (!Active || !world || !pass) return false;
 		const UInt8* geometry = *(const UInt8* const*)pass;
 		if (!geometry) return false;
-		State& s = States[geometry];
+		StateCacheSlot& cs = StateCacheOf(geometry);
+		State* sp = (cs.geo == geometry) ? cs.state : nullptr;
+		if (!sp) {
+			sp = &States[geometry];
+			cs = { geometry, sp };
+		}
+		State& s = *sp;
 		s.lastSeen = FrameNo;
 		if (s.frame == FrameNo) {
 			if (s.passes < 0xFFFF) s.passes++;

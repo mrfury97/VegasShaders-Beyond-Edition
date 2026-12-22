@@ -58,7 +58,28 @@ namespace CapturedNormals {
 	inline IDirect3DPixelShader9* LastPS = nullptr;  inline bool LastWriter = false;
 	inline UInt32 Frames = 0, Writes = 0, Masked = 0, Unbinds = 0;
 
-	inline void NoteWriter(IDirect3DPixelShader9* handle) { if (handle) Writers.insert(handle); }
+	// Phase 3: 512-slot direct-mapped bitmask cache replacing 11 unordered_set probes on PS change in BeforeDraw.
+	enum : uint16_t {
+		kPsWriter          = 1u << 0,
+		kPsMaterialWriter  = 1u << 1,
+		kPsContrastWriter  = 1u << 2,
+		kPsAlbedoWriter    = 1u << 3,
+		kPsAlbedoLightOnly = 1u << 4,
+		kPsGrassWriter     = 1u << 5,
+		kPsLeafWriter      = 1u << 6,
+		kPsFoliageDeferred = 1u << 7,
+		kPsCodeWriter      = 1u << 8,
+		kPsSkinCodeWriter  = 1u << 9,
+		kPsBeamMarker      = 1u << 10,
+	};
+	struct PsFlagsSlot { IDirect3DPixelShader9* ps; uint16_t flags; uint16_t gen; };
+	inline PsFlagsSlot PsFlagsCache[512] = {};
+	inline uint16_t PsFlagsGen = 1;
+	inline void InvalidatePsFlags() {
+		if (++PsFlagsGen == 0) { memset(PsFlagsCache, 0, sizeof(PsFlagsCache)); PsFlagsGen = 1; }
+	}
+
+	inline void NoteWriter(IDirect3DPixelShader9* handle) { if (handle) { Writers.insert(handle); InvalidatePsFlags(); } }
 
 	// UNOFFICIAL 2026-11-12 foliage records (docs/next/PT-COMPAT-AUDIT-2026-11-12.md items 1 and 9; [Main.Main.Quality] CapturedGrass /
 	// CapturedLeaves, live, a missing key = on). The grass (GRASS23x000 / 000TMS.pso) and SpeedTree leaf (STLEAF2000 / 2001 (TMS).pso) pixel
@@ -77,8 +98,8 @@ namespace CapturedNormals {
 	// bounce) see exactly what they saw before. (The same day, second pass: the grass's also for the RT GI; see GrassOwnBeam.) Not written: the game's own 1POINT grass shaders (grass by a lamp), GPU grass strands,
 	// NewGrass blades, and anything on native D3D9 with the game's MSAA (no span there).
 	inline std::unordered_set<IDirect3DPixelShader9*> GrassWriters, LeafWriters;
-	inline void NoteGrassWriter(IDirect3DPixelShader9* handle) { if (handle) GrassWriters.insert(handle); }
-	inline void NoteLeafWriter(IDirect3DPixelShader9* handle) { if (handle) LeafWriters.insert(handle); }
+	inline void NoteGrassWriter(IDirect3DPixelShader9* handle) { if (handle) { GrassWriters.insert(handle); InvalidatePsFlags(); } }
+	inline void NoteLeafWriter(IDirect3DPixelShader9* handle) { if (handle) { LeafWriters.insert(handle); InvalidatePsFlags(); } }
 	inline bool GrassKey = true, LeafKey = true, GrassNow = false, LeafNow = false;	// the keys; this frame: key, writers loaded, path tracing replaces
 	// UNOFFICIAL 2026-11-14 full deferred renderer, foliage (core/DeferredFoliage.h, [Main.Main.Quality] DeferredFoliage): FoliageDeferred, set by
 	// DeferredFoliage::BeginFrame before BeginFrame here, writes the leaf and grass records this frame whatever the keys (the deferred records
@@ -86,6 +107,7 @@ namespace CapturedNormals {
 	// only (path tracing, the RT GI); the deferred records' handles (the flashlight's game lamp is taken off the objects they draw).
 	inline bool FoliageDeferred = false, GrassLateWanted = false, LastFoliageDeferred = false;
 	inline std::unordered_set<IDirect3DPixelShader9*> FoliageDeferredHandles;
+	inline void NoteFoliageDeferredHandle(IDirect3DPixelShader9* handle) { if (handle) { FoliageDeferredHandles.insert(handle); InvalidatePsFlags(); } }
 	// (2026-11-14 fog) the grass DEFERRED record writes its keep and highlight in COLOR2.g [32, 1024) instead of the mark 4.5 (Includes/DeferredPixel.hlsl
 	// FDFoliageGrassCode): the grass-mark readers here take that range as grass too once such a record is made (DeferredFoliage::Load)
 	inline bool FoliageGrassRange = false;
@@ -146,10 +168,10 @@ namespace CapturedNormals {
 	// the albedo's 1 - fog): a code cannot ride the "alpha 0 keeps the texel" blend (see BlendedAlphaBegin), so their blended draws are
 	// left exactly as the 2026-11-11 BlendedAlpha fix made them (the whole polygon recorded). ShaderRecord notes them.
 	inline std::unordered_set<IDirect3DPixelShader9*> CodeWriters;
-	inline void NoteCodeWriter(IDirect3DPixelShader9* handle) { if (handle) CodeWriters.insert(handle); }
+	inline void NoteCodeWriter(IDirect3DPixelShader9* handle) { if (handle) { CodeWriters.insert(handle); InvalidatePsFlags(); } }
 	inline bool LastCodeWriter = false;
 	inline std::unordered_set<IDirect3DPixelShader9*> SkinCodeWriters;	// forward SKIN gear (COLOR3.a = 2, not LAMPS_DEFERRED)
-	inline void NoteSkinCodeWriter(IDirect3DPixelShader9* handle) { if (handle) SkinCodeWriters.insert(handle); }
+	inline void NoteSkinCodeWriter(IDirect3DPixelShader9* handle) { if (handle) { SkinCodeWriters.insert(handle); InvalidatePsFlags(); } }
 	inline bool LastSkinCodeWriter = false;
 	inline float CoverageSaved[4] = {};
 	inline UInt32 CoverageDraws = 0;
@@ -163,7 +185,7 @@ namespace CapturedNormals {
 	// Any other blend: no mark (the old depth test decides). A writer drawn over the hair later puts its own record back, as always.
 	// The eye variant is a writer and marks its own record in its shader. ShaderRecord notes the hair shaders built with the output.
 	inline std::unordered_set<IDirect3DPixelShader9*> BeamMarkers;
-	inline void NoteBeamMarker(IDirect3DPixelShader9* handle) { if (handle) BeamMarkers.insert(handle); }
+	inline void NoteBeamMarker(IDirect3DPixelShader9* handle) { if (handle) { BeamMarkers.insert(handle); InvalidatePsFlags(); } }
 	// The game's own hair (blended, no alpha test) is drawn AFTER the main list, after the light pass: nothing to mark there, the beam
 	// alone (BeamHeld: this world scene has it for the shaders, from the main list's start; Render.cpp HairBeamBind counts both kinds).
 	inline bool BeamNow = false, BeamHeld = false, LastBeamMarker = false;
@@ -249,12 +271,12 @@ namespace CapturedNormals {
 	// MaterialBuffer. ContrastStrength: [Shaders.ShadowsInteriors.Forward] ShadowContrast indoors, 0 elsewhere or not compiled in (PBR.cpp).
 	inline float ContrastStrength = 0.0f;
 	inline std::unordered_set<IDirect3DPixelShader9*> ContrastWriters;
-	inline void NoteContrastWriter(IDirect3DPixelShader9* handle) { if (handle) ContrastWriters.insert(handle); }
+	inline void NoteContrastWriter(IDirect3DPixelShader9* handle) { if (handle) { ContrastWriters.insert(handle); InvalidatePsFlags(); } }
 	inline bool LastContrastWriter = false, ContrastDrawn = false, ContrastFailed = false;
 	inline UInt32 ContrastWrites = 0, ContrastOtherBlend = 0, ContrastApplied = 0;
 	inline IDirect3DTexture9* ContrastCopyTex = nullptr;  inline IDirect3DSurface9* ContrastCopy = nullptr;  inline D3DSURFACE_DESC ContrastMade = {};
 	inline IDirect3DPixelShader9* ContrastPS = nullptr;
-	inline void NoteMaterialWriter(IDirect3DPixelShader9* handle) { if (handle) MaterialWriters.insert(handle); }
+	inline void NoteMaterialWriter(IDirect3DPixelShader9* handle) { if (handle) { MaterialWriters.insert(handle); InvalidatePsFlags(); } }
 	inline bool CompiledIn();
 	inline bool MaterialCompiledIn() {
 		if (!MaterialChecked) { MaterialChecked = true; MaterialCompiled = true; }
@@ -281,7 +303,7 @@ namespace CapturedNormals {
 	inline IDirect3DTexture9* SkinAlbedoTex = nullptr;  inline IDirect3DSurface9* SkinAlbedoMsaa = nullptr;  inline IDirect3DSurface9* SkinAlbedoSurface = nullptr;	// the skin blur's albedo target, when skin drew this span (SkinScattering::BindForSkinDraw)
 	inline bool SkinScatteringBound = false;	// UNOFFICIAL 2026-11-21: true while SkinScattering bound SkinAlbedo for the active forward-skin draw
 	inline IDirect3DPixelShader9* SkinAlbedoFillPS = nullptr;  inline bool SkinAlbedoFillFailed = false, SkinAlbedoLogged = false, AlbedoWantLogged = false;
-	inline void NoteAlbedoWriter(IDirect3DPixelShader9* handle, bool lightOnly) { if (!handle) return; AlbedoWriters.insert(handle); if (lightOnly) AlbedoLightOnlyWriters.insert(handle); }
+	inline void NoteAlbedoWriter(IDirect3DPixelShader9* handle, bool lightOnly) { if (!handle) return; AlbedoWriters.insert(handle); if (lightOnly) AlbedoLightOnlyWriters.insert(handle); InvalidatePsFlags(); }
 	inline bool SunGIWantsAlbedo = false;	// UNOFFICIAL 2026-11-12 (sungi p4) set by AmbientLight (SunGI on, outdoors): AlbedoBuffer's reader asks for the capture without the AL key
 	inline void NoteSkinAlbedo(IDirect3DTexture9* tex, IDirect3DSurface9* msaa, IDirect3DSurface9* surface) { SkinAlbedoTex = tex; SkinAlbedoMsaa = msaa; SkinAlbedoSurface = surface; }
 	inline bool AlbedoCompiledIn() {
@@ -1198,7 +1220,31 @@ namespace CapturedNormals {
 		ContrastWriters.erase(handle);
 		AlbedoWriters.erase(handle);
 		AlbedoLightOnlyWriters.erase(handle);
+		InvalidatePsFlags();
 		if (LastPS == handle) { LastPS = nullptr; LastWriter = LastGrassWriter = LastLeafWriter = LastFoliageDeferred = LastCodeWriter = LastSkinCodeWriter = LastBeamMarker = LastMaterialWriter = LastContrastWriter = LastAlbedoWriter = LastAlbedoLightOnly = false; }
+	}
+
+	__declspec(noinline) inline uint16_t ComputePsFlagsSlow(IDirect3DPixelShader9* ps, PsFlagsSlot& slot) {
+		uint16_t f = 0;
+		if (Writers.count(ps))                f |= kPsWriter;
+		if (MaterialWriters.count(ps))        f |= kPsMaterialWriter;
+		if (ContrastWriters.count(ps))        f |= kPsContrastWriter;
+		if (AlbedoWriters.count(ps))          f |= kPsAlbedoWriter;
+		if (AlbedoLightOnlyWriters.count(ps)) f |= kPsAlbedoLightOnly;
+		if (GrassWriters.count(ps))           f |= kPsGrassWriter;
+		if (LeafWriters.count(ps))            f |= kPsLeafWriter;
+		if (FoliageDeferredHandles.count(ps)) f |= kPsFoliageDeferred;
+		if (CodeWriters.count(ps))            f |= kPsCodeWriter;
+		if (SkinCodeWriters.count(ps))        f |= kPsSkinCodeWriter;
+		if (BeamMarkers.count(ps))            f |= kPsBeamMarker;
+		slot = { ps, f, PsFlagsGen };
+		return f;
+	}
+	__forceinline uint16_t LookupPsFlags(IDirect3DPixelShader9* ps) {
+		if (!ps) return 0;
+		PsFlagsSlot& slot = PsFlagsCache[((UInt32)(((uintptr_t)ps >> 4) * 2654435761u)) >> 23];
+		if (slot.ps == ps && slot.gen == PsFlagsGen) return slot.flags;
+		return ComputePsFlagsSlow(ps, slot);
 	}
 
 	inline IDirect3DSurface9* DrawSurface() { return TextureSurface; }
@@ -1618,16 +1664,23 @@ namespace CapturedNormals {
 		IDirect3DPixelShader9* ps = nullptr;
 		if (Lean()) ps = T.ps;
 		else { d->GetPixelShader(&ps); if (ps) ps->Release(); }
-		if (ps != LastPS) { LastPS = ps; LastWriter = ps && Writers.count(ps) != 0; LastMaterialWriter = ps && MaterialWriters.count(ps) != 0;
-			LastContrastWriter = ps && ContrastWriters.count(ps) != 0;
-			LastAlbedoWriter = ps && AlbedoWriters.count(ps) != 0; LastAlbedoLightOnly = ps && AlbedoLightOnlyWriters.count(ps) != 0;	// UNOFFICIAL 2026-10-31 AlbedoBuffer
+		if (ps != LastPS) {
+			LastPS = ps;
+			const uint16_t f = LookupPsFlags(ps);
+			LastWriter = (f & kPsWriter) != 0;
+			LastMaterialWriter = (f & kPsMaterialWriter) != 0;
+			LastContrastWriter = (f & kPsContrastWriter) != 0;
+			LastAlbedoWriter = (f & kPsAlbedoWriter) != 0;
+			LastAlbedoLightOnly = (f & kPsAlbedoLightOnly) != 0;	// UNOFFICIAL 2026-10-31 AlbedoBuffer
 			// UNOFFICIAL 2026-11-12 foliage records: the grass and leaf shaders write all three (while path tracing replaces the picture)
-			LastGrassWriter = GrassNow && ps && GrassWriters.count(ps) != 0; LastLeafWriter = LeafNow && ps && LeafWriters.count(ps) != 0;
-			LastFoliageDeferred = FoliageDeferred && ps && FoliageDeferredHandles.count(ps) != 0;	// UNOFFICIAL 2026-11-14 DeferredFoliage
-			LastCodeWriter = ps && CodeWriters.count(ps) != 0;	// (2026-11-12 CapturedCoverage: not for these)
-			LastSkinCodeWriter = ps && SkinCodeWriters.count(ps) != 0;
-			LastBeamMarker = ps && BeamMarkers.count(ps) != 0;	// UNOFFICIAL 2026-11-12 HairAndEyes: a hair shader with the mark output
-			if (LastGrassWriter || LastLeafWriter) LastWriter = LastMaterialWriter = LastAlbedoWriter = true; }
+			LastGrassWriter = GrassNow && (f & kPsGrassWriter) != 0;
+			LastLeafWriter = LeafNow && (f & kPsLeafWriter) != 0;
+			LastFoliageDeferred = FoliageDeferred && (f & kPsFoliageDeferred) != 0;	// UNOFFICIAL 2026-11-14 DeferredFoliage
+			LastCodeWriter = (f & kPsCodeWriter) != 0;	// (2026-11-12 CapturedCoverage: not for these)
+			LastSkinCodeWriter = (f & kPsSkinCodeWriter) != 0;
+			LastBeamMarker = (f & kPsBeamMarker) != 0;	// UNOFFICIAL 2026-11-12 HairAndEyes: a hair shader with the mark output
+			if (LastGrassWriter || LastLeafWriter) LastWriter = LastMaterialWriter = LastAlbedoWriter = true;
+		}
 		bool write = LastWriter;
 		if (EyeDrawNow && BeamNow) { BeamEyes++; if (write) BeamEyesRecorded++; }	// UNOFFICIAL 2026-11-12 HairAndEyes (the log's counts)
 		bool contrast = false;	// UNOFFICIAL ShadowContrast: an added lamp pass that gives its lost light to MaterialBuffer's alpha

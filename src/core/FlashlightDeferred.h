@@ -50,7 +50,11 @@ namespace FlashlightDeferred {
 		return f && f->Enabled && CapturedNormals::AlbedoCompiledIn() && ComputeCanRun();
 	}
 	// The G-buffer capture's reader (Render.cpp CapturedNormals::BeginFrame): while the light is on.
-	inline bool Wanted() { return Usable() && TheShaderManager->Effects.Flashlight->spotLightActive; }
+	// Phase 3: check cheap flashlight active flags before ComputeCanRun()/SpirvPresent().
+	inline bool Wanted() {
+		const FlashlightEffect* f = TheShaderManager->Effects.Flashlight;
+		return f && f->Enabled && f->spotLightActive && CapturedNormals::AlbedoCompiledIn() && ComputeCanRun();
+	}
 	inline bool DrewThisFrame() { return DrewFrame == (unsigned)TheFrameRateManager->FrameNumber; }
 
 	// Legacy D3D9 FlashlightDeferred.hlsl fallback retired; TryApplyCompute is the sole deferred flashlight renderer.
