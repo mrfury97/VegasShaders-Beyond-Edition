@@ -232,14 +232,51 @@ namespace AlphaCoverageMips {
 
 	// Strict path predicate for world alpha-tested foliage/trees/bushes/plants/grass.
 	// Never matches decals, glass, fences, bark/stumps/trunks, clutter, characters, or architecture.
+	// Phase 1: zero heap allocation (stack normalize) + 64-bit FNV-1a direct-mapped memo cache.
 	inline bool IsFoliageTexturePath(const char* rawPath) {
 		if (!rawPath || !rawPath[0]) return false;
-		std::string p;
-		p.reserve(std::strlen(rawPath));
+
+		char buf[512];
+		uint64_t h = 14695981039346656037ull;
+		size_t len = 0u;
 		for (const char* s = rawPath; *s; ++s) {
-			char c = (*s == '/') ? '\\' : (char)std::tolower((unsigned char)*s);
-			p.push_back(c);
+			unsigned char u = (unsigned char)*s;
+			if (u == '/') u = '\\';
+			else if (u >= 'A' && u <= 'Z') u = (unsigned char)(u + ('a' - 'A'));
+			h ^= (uint64_t)u;
+			h *= 1099511628211ull;
+			if (len + 1u < sizeof(buf)) buf[len] = (char)u;
+			++len;
 		}
+
+		struct PathCacheSlot {
+			uint64_t hash;
+			uint16_t len;
+			uint8_t  res;
+			uint8_t  valid;
+		};
+		static constexpr uint32_t kCacheCap = 4096u;
+		static PathCacheSlot sCache[kCacheCap] = {};
+		const uint32_t idx = (uint32_t)((h ^ (h >> 32)) & (kCacheCap - 1u));
+		if (len < 65535u && sCache[idx].valid && sCache[idx].hash == h && sCache[idx].len == (uint16_t)len)
+			return sCache[idx].res != 0u;
+
+		std::string heapFallback;
+		const char* p = buf;
+		if (len + 1u < sizeof(buf)) {
+			buf[len] = '\0';
+		} else {
+			heapFallback.reserve(len);
+			for (const char* s = rawPath; *s; ++s) {
+				unsigned char u = (unsigned char)*s;
+				if (u == '/') u = '\\';
+				else if (u >= 'A' && u <= 'Z') u = (unsigned char)(u + ('a' - 'A'));
+				heapFallback.push_back((char)u);
+			}
+			p = heapFallback.c_str();
+		}
+
+		bool match = false;
 		static const char* const kExcludes[] = {
 			"stump", "log", "fallen", "deadwood", "bark", "trunk", "plank", "board", "crate", "sign",
 			"bench", "fence", "bridge", "roof", "wall", "door", "floor", "cabin", "house", "lodge",
@@ -247,20 +284,52 @@ namespace AlphaCoverageMips {
 			"road", "rubble", "debris", "glass", "window", "decal", "blood", "smoke", "particle",
 			"hair", "beard", "eyelash", "character", "armor", "clothes", "weapon"
 		};
+		bool excluded = false;
 		for (const char* ex : kExcludes) {
-			if (p.find(ex) != std::string::npos) return false;
+			if (std::strstr(p, ex) != nullptr) { excluded = true; break; }
 		}
-		static const char* const kIncludes[] = {
-			"\\grass\\", "\\trees\\", "\\flora\\", "\\foliage\\", "\\plants\\", "\\vegetation\\",
-			"treeevergreen", "treepine", "treeleaf", "treebranch", "treefrond", "treecanopy",
-			"pinetree", "pinebranch", "pineneedle", "evergreen", "foliage", "spruce", "cedar",
-			"fern", "shrub", "bush", "joshua", "yucca", "creosote", "sagebrush", "tumbleweed",
-			"cactus", "agave", "vine", "ivy", "leaf", "leaves", "frond", "weed", "seagrass", "grass"
+		if (!excluded) {
+			static const char* const kIncludes[] = {
+				"\\grass\\", "\\trees\\", "\\flora\\", "\\foliage\\", "\\plants\\", "\\vegetation\\",
+				"treeevergreen", "treepine", "treeleaf", "treebranch", "treefrond", "treecanopy",
+				"pinetree", "pinebranch", "pineneedle", "evergreen", "foliage", "spruce", "cedar",
+				"fern", "shrub", "bush", "joshua", "yucca", "creosote", "sagebrush", "tumbleweed",
+				"cactus", "agave", "vine", "ivy", "leaf", "leaves", "frond", "weed", "seagrass", "grass"
+			};
+			for (const char* inc : kIncludes) {
+				if (std::strstr(p, inc) != nullptr) { match = true; break; }
+			}
+		}
+
+		if (len < 65535u) {
+			sCache[idx].hash = h;
+			sCache[idx].len = (uint16_t)len;
+			sCache[idx].res = match ? 1u : 0u;
+			sCache[idx].valid = 1u;
+		}
+		return match;
+	}
+
+	// Per-frame L1 pointer cache for NiSourceTexture* callers (zero ABA risk: stamped by frameSeq).
+	inline bool IsFoliageTexture(const void* texKey, const char* rawPath, uint32_t frameSeq) {
+		if (!texKey || !rawPath || !rawPath[0]) return false;
+		struct TexSlot {
+			const void* key;
+			uint32_t    frame;
+			uint8_t     res;
+			uint8_t     pad[3];
 		};
-		for (const char* inc : kIncludes) {
-			if (p.find(inc) != std::string::npos) return true;
-		}
-		return false;
+		static constexpr uint32_t kTexCap = 2048u;
+		static TexSlot sTexCache[kTexCap] = {};
+		const uint32_t idx = (((uint32_t)((uintptr_t)texKey >> 4) * 2654435761u) >> 21) & (kTexCap - 1u);
+		TexSlot& slot = sTexCache[idx];
+		if (slot.key == texKey && slot.frame == frameSeq)
+			return slot.res != 0u;
+		const bool r = IsFoliageTexturePath(rawPath);
+		slot.key = texKey;
+		slot.frame = frameSeq;
+		slot.res = r ? 1u : 0u;
+		return r;
 	}
 
 	inline RebuildResult RebuildDdsInPlace(uint8_t* ddsBytes, size_t ddsSize, float alphaCutoff) {

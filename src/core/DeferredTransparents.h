@@ -58,7 +58,7 @@ namespace DeferredTransparents {
 	// only while the light pass lights this frame's world (its game lamp is then out of the table)
 	inline bool FlashlightRows(float out[3][4]) {
 		D3DXVECTOR4 params[3];
-		if (!FlashlightDeferred::Usable() || !FlashlightDeferred::LightParams(params)) return false;
+		if (!FlashlightDeferred::LightParams(params)) return false;
 		for (int k = 0; k < 3; k++) { out[k][0] = params[k].x; out[k][1] = params[k].y; out[k][2] = params[k].z; out[k][3] = params[k].w; }
 		return true;
 	}

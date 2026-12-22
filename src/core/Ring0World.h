@@ -125,10 +125,112 @@ namespace Ring0World {
 	};
 
 	namespace detail {
+		// Flat open-addressed NiGeometry* -> OwnedInfo table (replaces std::unordered_map on TryClaimPass hot path).
+		struct FlatOwnedMap {
+			struct Entry {
+				const NiGeometry* key = nullptr;
+				OwnedInfo val = {};
+			};
+			std::vector<Entry> slots;
+			uint32_t mask = 0u;
+			uint32_t count = 0u;
+
+			static inline uint32_t Hash(const NiGeometry* p) noexcept {
+				uint32_t h = (uint32_t)((uintptr_t)p >> 4);
+				h ^= h >> 16; h *= 0x7feb352du;
+				h ^= h >> 15; h *= 0x846ca68bu;
+				h ^= h >> 16;
+				return h;
+			}
+
+			bool Empty() const noexcept { return count == 0u; }
+
+			void Clear() {
+				if (!slots.empty()) {
+					for (auto& e : slots) e.key = nullptr;
+				}
+				count = 0u;
+			}
+
+			void Grow(uint32_t newCap) {
+				std::vector<Entry> next(newCap);
+				const uint32_t newMask = newCap - 1u;
+				for (const auto& e : slots) {
+					if (!e.key) continue;
+					uint32_t idx = Hash(e.key) & newMask;
+					while (next[idx].key) idx = (idx + 1u) & newMask;
+					next[idx] = e;
+				}
+				slots.swap(next);
+				mask = newMask;
+			}
+
+			const OwnedInfo* Find(const NiGeometry* g) const noexcept {
+				if (!count || !g) return nullptr;
+				uint32_t idx = Hash(g) & mask;
+				for (;;) {
+					const Entry& e = slots[idx];
+					if (!e.key) return nullptr;
+					if (e.key == g) return &e.val;
+					idx = (idx + 1u) & mask;
+				}
+			}
+
+			void Insert(const NiGeometry* g, const OwnedInfo& oi) {
+				if (!g) return;
+				if (slots.empty()) {
+					slots.resize(8192u);
+					mask = 8191u;
+				} else if ((count + 1u) * 2u >= (uint32_t)slots.size()) {
+					Grow((uint32_t)slots.size() * 2u);
+				}
+				uint32_t idx = Hash(g) & mask;
+				for (;;) {
+					Entry& e = slots[idx];
+					if (!e.key) {
+						e.key = g;
+						e.val = oi;
+						count++;
+						return;
+					}
+					if (e.key == g) {
+						e.val = oi;
+						return;
+					}
+					idx = (idx + 1u) & mask;
+				}
+			}
+
+			// Backward-shift deletion keeps probe chains short with zero tombstones.
+			void Erase(const NiGeometry* g) noexcept {
+				if (!count || !g) return;
+				uint32_t idx = Hash(g) & mask;
+				for (;;) {
+					if (!slots[idx].key) return;
+					if (slots[idx].key == g) break;
+					idx = (idx + 1u) & mask;
+				}
+				uint32_t hole = idx;
+				uint32_t cur = (hole + 1u) & mask;
+				while (slots[cur].key) {
+					const uint32_t ideal = Hash(slots[cur].key) & mask;
+					const uint32_t distCur = (cur - ideal) & mask;
+					const uint32_t distHole = (cur - hole) & mask;
+					if (distCur >= distHole) {
+						slots[hole] = slots[cur];
+						hole = cur;
+					}
+					cur = (cur + 1u) & mask;
+				}
+				slots[hole].key = nullptr;
+				count--;
+			}
+		};
+
 		inline Ring0Classifier::SlotAllocator sSlots;
 		inline std::vector<Ring0Cell>         sCells;
 		inline std::vector<TESObjectCELL*>    sLastGridCells;
-		inline std::unordered_map<const NiGeometry*, OwnedInfo> sOwned;
+		inline FlatOwnedMap                   sOwned;
 		inline Ring0Classifier::PtrRefCountSet sActiveBuffDataRefs;
 		inline Ring0Classifier::FlatNodeMap   sWholeNodeMap;
 		inline bool                           sWholeNodeMapDirty = false;
@@ -304,9 +406,10 @@ namespace Ring0World {
 			if (ge.active && ge.bd)
 				sActiveBuffDataRefs.Remove(ge.bd);
 			if (ge.geom) {
-				auto it = sOwned.find(ge.geom);
-				if (it != sOwned.end() && it->second.slotIdx == ge.slotIdx)
-					sOwned.erase(it);
+				if (const OwnedInfo* cur = sOwned.Find(ge.geom)) {
+					if (cur->slotIdx == ge.slotIdx)
+						sOwned.Erase(ge.geom);
+				}
 			}
 			if (ge.slotIdx != Ring0Classifier::SlotAllocator::kInvalid) {
 				WriteInstIndexCount(ge.instTemplate, 0u);
@@ -363,7 +466,7 @@ namespace Ring0World {
 	} // namespace detail
 
 	inline void InvalidateAll() {
-		detail::sOwned.clear();
+		detail::sOwned.Clear();
 		detail::sActiveBuffDataRefs.Clear();
 		detail::sWholeNodeMap.Clear();
 		detail::sWholeNodeMapDirty = false;
@@ -501,22 +604,20 @@ namespace Ring0World {
 	}
 
 	inline const OwnedInfo* LookupOwned(const NiGeometry* g) noexcept {
-		if (!g || detail::sOwned.empty()) return nullptr;
-		auto it = detail::sOwned.find(g);
-		if (it == detail::sOwned.end() || !it->second.active) return nullptr;
-		return &it->second;
+		const OwnedInfo* oi = detail::sOwned.Find(g);
+		return (oi && oi->active) ? oi : nullptr;
 	}
 
 	inline void DemoteByGeom(const NiGeometry* g) {
 		if (!g) return;
-		auto it = detail::sOwned.find(g);
-		if (it == detail::sOwned.end()) return;
-		const uint32_t ci = it->second.cellIdx;
-		const uint32_t ri = it->second.refIdx;
+		const OwnedInfo* oi = detail::sOwned.Find(g);
+		if (!oi) return;
+		const uint32_t ci = oi->cellIdx;
+		const uint32_t ri = oi->refIdx;
 		if (ci < detail::sCells.size())
 			detail::DemoteRefInternal(detail::sCells[ci], ri);
 		else
-			detail::sOwned.erase(it);
+			detail::sOwned.Erase(g);
 	}
 
 	inline Stats GetStats() noexcept {
@@ -723,7 +824,7 @@ namespace Ring0World {
 				const uint32_t gBegin = (uint32_t)c.geoms.size();
 				bool allOk = !sawDynamic;
 				for (NiGeometry* g : tmpGeoms) {
-					if (detail::sOwned.find(g) != detail::sOwned.end()) { allOk = false; continue; }
+					if (detail::sOwned.Find(g) != nullptr) { allOk = false; continue; }
 					const uint32_t slot = detail::sSlots.Alloc();
 					if (slot == Ring0Classifier::SlotAllocator::kInvalid) { allOk = false; break; }
 					RawInstance raw = {};
@@ -775,7 +876,7 @@ namespace Ring0World {
 					oi.isSpecular = isSpec;
 					oi.hasRmaos   = hasRmaos;
 					oi.active     = true;
-					detail::sOwned[g] = oi;
+					detail::sOwned.Insert(g, oi);
 					detail::MarkSlotDirty(slot);
 				}
 				const uint32_t gCount = (uint32_t)c.geoms.size() - gBegin;
@@ -903,7 +1004,7 @@ namespace Ring0World {
 			if (!FlushDirtySlots(flushSlot)) return false;
 		}
 
-		return !detail::sOwned.empty();
+		return !detail::sOwned.Empty();
 	}
 
 } // namespace Ring0World

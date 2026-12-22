@@ -1338,6 +1338,30 @@ namespace DeepProbe {
 					if (!dup) seen[seenCount++] = m;
 				}
 			}
+			// Prefer EBP frame chain for vsDriverLeaves so stale return addresses in uninitialized d3d9.dll stack locals never pollute Section 7c.
+			if (exclMod >= 0 && d.modRole[exclMod] == rDriver && len >= 8) {
+				DWORD ebp = ctx.Ebp;
+				const DWORD esp = ctx.Esp;
+				const DWORD stackEnd = esp + len;
+				for (unsigned depth = 0; depth < 32 && ebp >= esp && ebp + 8 <= stackEnd && (ebp & 3u) == 0u; depth++) {
+					const DWORD off = (ebp - esp) >> 2;
+					const DWORD nextEbp = w[off];
+					const DWORD retAddr = w[off + 1];
+					if (retAddr >= 0x10000u) {
+						const int m = ModuleAt(st, retAddr);
+						if (m >= 0 && AfterCall(st, retAddr)) {
+							const ModRole r = d.modRole[m];
+							if (r == rGame || r == rVegasShaders || r == rNvsePlugin || r == rOtherTool) {
+								driverCaller = m;
+								driverCallerAddr = retAddr;
+								break;
+							}
+						}
+					}
+					if (nextEbp <= ebp || nextEbp - ebp > 65536u) break;
+					ebp = nextEbp;
+				}
+			}
 			if (nearMod < 0) nearMod = exclMod;	// no plugin above it: the own (exclusive) module
 
 			if (exclMod >= 0) {

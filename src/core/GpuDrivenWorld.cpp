@@ -786,15 +786,21 @@ namespace {
 		return h;
 	}
 
-	// Zero-per-frame-allocation flat open-addressing pointer set (O(1) generation-stamped Clear).
+	// Cache-friendly open-addressing pointer set (O(1) generation-stamped Clear, 1-cycle empty check, L1/L2-sized with 2x grow).
 	struct FlatPtrSet {
-		static constexpr UInt32 kCap  = 131072u;
-		static constexpr UInt32 kMask = kCap - 1u;
+		static constexpr UInt32 kMaxCap = 131072u;
 		struct Slot { const void* key; UInt32 gen; };
 		std::vector<Slot> slots;
+		UInt32 cap = 0u;
+		UInt32 mask = 0u;
+		UInt32 initCap = 2048u;
 		UInt32 gen = 0u;
+		UInt32 count = 0u;
+
+		explicit FlatPtrSet(UInt32 initialCap = 2048u) : initCap(initialCap) {}
 
 		void Clear() {
+			count = 0u;
 			if (slots.empty()) return;
 			if (++gen == 0u) {
 				gen = 1u;
@@ -802,32 +808,55 @@ namespace {
 			}
 		}
 
+		void Grow(UInt32 newCap) {
+			std::vector<Slot> next(newCap, { nullptr, 0u });
+			const UInt32 newMask = newCap - 1u;
+			const UInt32 g = gen ? gen : 1u;
+			for (UInt32 i = 0u; i < cap; i++) {
+				if (slots[i].gen != g) continue;
+				const void* key = slots[i].key;
+				UInt32 idx = HashPtr32(key) & newMask;
+				while (next[idx].gen == g) idx = (idx + 1u) & newMask;
+				next[idx] = { key, g };
+			}
+			slots.swap(next);
+			cap = newCap;
+			mask = newMask;
+			gen = g;
+		}
+
 		void Insert(const void* p) {
 			if (!p) return;
 			if (slots.empty()) {
-				slots.assign(kCap, { nullptr, 0u });
+				cap = initCap;
+				mask = cap - 1u;
+				slots.assign(cap, { nullptr, 0u });
 				gen = 1u;
+			} else if ((count + 1u) * 2u >= cap && cap < kMaxCap) {
+				Grow(cap * 2u);
 			}
-			UInt32 idx = HashPtr32(p) & kMask;
-			for (UInt32 step = 0u; step < kCap; step++) {
+			UInt32 idx = HashPtr32(p) & mask;
+			for (UInt32 step = 0u; step < cap; step++) {
 				Slot& s = slots[idx];
-				if (s.gen != gen || s.key == p) {
+				if (s.gen != gen) {
 					s.key = p;
 					s.gen = gen;
+					count++;
 					return;
 				}
-				idx = (idx + 1u) & kMask;
+				if (s.key == p) return;
+				idx = (idx + 1u) & mask;
 			}
 		}
 
 		bool Contains(const void* p) const {
-			if (!p || slots.empty() || gen == 0u) return false;
-			UInt32 idx = HashPtr32(p) & kMask;
-			for (UInt32 step = 0u; step < kCap; step++) {
+			if (!count || !p) return false;
+			UInt32 idx = HashPtr32(p) & mask;
+			for (UInt32 step = 0u; step < cap; step++) {
 				const Slot& s = slots[idx];
 				if (s.gen != gen) return false;
 				if (s.key == p) return true;
-				idx = (idx + 1u) & kMask;
+				idx = (idx + 1u) & mask;
 			}
 			return false;
 		}
@@ -959,12 +988,12 @@ namespace {
 	std::vector<GpuWorldInstance> sInstances;
 	std::vector<float>           sBones;
 	std::vector<float>           sTmpSkinBones;
-	FlatPtrSet                   sClaimedPasses;
-	FlatPtrSet                   sClaimedAdGeom;
-	FlatPtrSet                   sClaimedL30Geom;
-	FlatPtrSet                   sClaimedSkinGeom;
-	FlatPtrSet                   sClaimedParallaxGeom;
-	FlatPtrSet                   sClaimedBlendPasses;
+	FlatPtrSet                   sClaimedPasses{ 16384u };
+	FlatPtrSet                   sClaimedAdGeom{ 2048u };
+	FlatPtrSet                   sClaimedL30Geom{ 2048u };
+	FlatPtrSet                   sClaimedSkinGeom{ 2048u };
+	FlatPtrSet                   sClaimedParallaxGeom{ 2048u };
+	FlatPtrSet                   sClaimedBlendPasses{ 2048u };
 	std::vector<GpuWorldInstance> sBlendInsts;
 	std::vector<DrawIndexedIndirectCmd> sBlendCmds;
 	FrameTexCache                sFrameTexCache;
@@ -4124,7 +4153,7 @@ namespace {
 		NiSourceTexture* rawNormTex = (tex[1] && *tex[1]) ? *tex[1] : nullptr;
 		NiSourceTexture* rawGlowTex = (tex[2] && *tex[2]) ? *tex[2] : nullptr;
 		const bool isPathAlphaFoliage = alphaTest && !isSkinned && !isStaticDecal &&
-			AlphaCoverageMips::IsFoliageTexturePath(diffuseTex->ddsPath1);
+			AlphaCoverageMips::IsFoliageTexture(diffuseTex, diffuseTex->ddsPath1, sInnerFrameSeq);
 		if (!isSkinned && !(fl0 & BSShaderProperty::Landscape) && TheRenderManager && TheRenderManager->device) {
 			const float dx = (float)((double)g->m_worldTransform.pos.x - sCamOrigin[0]);
 			const float dy = (float)((double)g->m_worldTransform.pos.y - sCamOrigin[1]);
@@ -7298,7 +7327,7 @@ namespace {
 					const bool shAlphaTest = shAlpha && (shAlpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) != 0u &&
 						(shAlpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK) == 0u;
 					const bool useAlphaCovMip = !isSkinned && shAlphaTest &&
-						(hasPlantWind || (diffuseTex && AlphaCoverageMips::IsFoliageTexturePath(diffuseTex->ddsPath1)));
+						(hasPlantWind || (diffuseTex && AlphaCoverageMips::IsFoliageTexture(diffuseTex, diffuseTex->ddsPath1, sInnerFrameSeq)));
 					bool okTex = false;
 					if (useAlphaCovMip) {
 						const UInt16 fn = (UInt16)((shAlpha->flags >> 10) & 7u);
@@ -8034,7 +8063,7 @@ void RenderReflCubePass(
 				const bool cbAlphaTest = wantAlpha && !isSkinned && cbAlpha &&
 					(cbAlpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) != 0u &&
 					(cbAlpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK) == 0u &&
-					AlphaCoverageMips::IsFoliageTexturePath(diffuseTex->ddsPath1);
+					AlphaCoverageMips::IsFoliageTexture(diffuseTex, diffuseTex->ddsPath1, sInnerFrameSeq);
 				bool okTex = false;
 				if (cbAlphaTest) {
 					const UInt16 fn = (UInt16)((cbAlpha->flags >> 10) & 7u);

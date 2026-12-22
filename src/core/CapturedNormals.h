@@ -1365,13 +1365,17 @@ namespace CapturedNormals {
 	// DXVK only: the native runtime puts its own device-table entries back now and then (EnsureHooked), and a Set call that slipped past
 	// the tracking would leave a stale record; there the hook keeps asking the device.
 	inline bool Lean() { return Tracked && LeanHooked && LeanWanted && DxvkCompute::HasExtension(); }
-	inline IDirect3DSurface9* TargetNow(IDirect3DDevice9* d, DWORD i) {
-		if (Lean()) return T.rt[i];
+	// Out-of-line D3D9 fallback so TargetNow has no /GS cookie and inlines cleanly on the Lean() fast path.
+	__declspec(noinline) inline IDirect3DSurface9* TargetAsk(IDirect3DDevice9* d, DWORD i) {
 		IDirect3DSurface9* s = nullptr;
 		if (SUCCEEDED(d->GetRenderTarget(i, &s)) && s) s->Release();
 		return s;
 	}
-	inline DWORD StateNowToday(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD fallback) {
+	__forceinline IDirect3DSurface9* TargetNow(IDirect3DDevice9* d, DWORD i) {
+		if (Lean()) return T.rt[i];
+		return TargetAsk(d, i);
+	}
+	__declspec(noinline) inline DWORD StateNowToday(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD fallback) {
 		if (Lean()) switch (st) {
 			case D3DRS_COLORWRITEENABLE: return T.colorWrite;
 			case D3DRS_ALPHABLENDENABLE: return T.blend;
@@ -1418,7 +1422,7 @@ namespace CapturedNormals {
 		}
 		return StateAsk(d, st, fallback);
 	}
-	inline DWORD StateNow(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD fallback) {
+	__forceinline DWORD StateNow(IDirect3DDevice9* d, D3DRENDERSTATETYPE st, DWORD fallback) {
 		if (LeanHooks::On) return StateNowLean(d, st, fallback);	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
 		return StateNowToday(d, st, fallback);
 	}

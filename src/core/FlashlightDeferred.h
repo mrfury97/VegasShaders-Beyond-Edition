@@ -117,12 +117,31 @@ namespace FlashlightDeferred {
 	};
 
 	inline bool BuildFrameState(FrameState& out) {
+		const FlashlightEffect* f = TheShaderManager ? TheShaderManager->Effects.Flashlight : nullptr;
+		// Check cheapest gate first before Usable() / ComputeCanRun() / D3D9 queries.
+		if (!f || !f->Enabled || !f->spotLightActive || !f->SpotLight) {
+			out = FrameState{};
+			return false;
+		}
+		static UInt32 sCachedFrame = 0xFFFFFFFFu;
+		static const NiSpotLight* sCachedLight = nullptr;
+		static FrameState sCachedState = {};
+		const UInt32 curFrame = TheFrameRateManager ? (UInt32)TheFrameRateManager->FrameNumber : 0xFFFFFFFEu;
+		if (curFrame == sCachedFrame && sCachedLight == f->SpotLight) {
+			out = sCachedState;
+			return out.valid;
+		}
 		out = FrameState{};
-		const FlashlightEffect* f = TheShaderManager->Effects.Flashlight;
-		if (!Usable() || !f->spotLightActive || !f->SpotLight) return false;
+		if (!Usable()) {
+			sCachedFrame = curFrame; sCachedLight = f->SpotLight; sCachedState = out;
+			return false;
+		}
 		const NiSpotLight& light = *f->SpotLight;
 		const float reach = light.Spec.r;
-		if (!(reach > 1.0f)) return false;
+		if (!(reach > 1.0f)) {
+			sCachedFrame = curFrame; sCachedLight = f->SpotLight; sCachedState = out;
+			return false;
+		}
 
 		const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
 		const NiPoint3& lp = light.m_worldTransform.pos;
@@ -164,6 +183,9 @@ namespace FlashlightDeferred {
 
 		out.sceneIsLinear = LinearScene::Linear;
 		out.valid = true;
+		sCachedFrame = curFrame;
+		sCachedLight = f->SpotLight;
+		sCachedState = out;
 		return true;
 	}
 
