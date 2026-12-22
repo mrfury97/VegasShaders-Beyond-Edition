@@ -21,19 +21,14 @@ settings section/key, `TESR_*` names, preset formats, log line tags, and the leg
 New code that touches a runtime file or folder goes through `Paths::` (or `VS_LOGS_FOLDER` for the logs), never a literal path.
 
 ## Build/deploy workflow
-The user does **not** use `build.bat`. They compile the DLL themselves and always patch a
-live install by hand. When a change touches this repo, tell them exactly which files to copy
-and where, rather than pointing at `build.bat` or assuming a fresh `robocopy /mir` deploy:
+Do **not** use `build.bat` for local builds. On this PC, build with MSBuild into `F:\VS-build` (`vs-build-deploy` skill) and install only changed files into MO2 `VegasShaders-1.1.0` via a backup/restore script while `FalloutNV.exe` is closed. When writing manual deploy instructions for another PC or tester, list the exact changed files and target paths:
 - `VegasShaders.dll` (+ `.pdb` if useful for a crash) -> `<deploy>\nvse\Plugins\`. If that folder still has an old
   `NewVegasReloaded.dll`, tell them to delete or rename it (two copies of the plugin must not load).
 - Any new/changed runtime `.hlsl` files under `src/hlsl/NewVegas/Shaders/` -> the same relative
   path under `<deploy>\Shaders\VegasShaders\Shaders\` (these are loaded/compiled at runtime,
   not built into the DLL). On an install that still has only the old `Shaders\NewVegasReloaded\` folder the DLL
   uses that folder, so copy there instead (or move the whole old folder to the new name first).
-- Mention `Shaders\VegasShaders\Shaders\Cache\` as the place to clear if a shader change
-  doesn't seem to take effect (`ShaderRecord::LoadShader` caches compiled/preprocessed shaders
-  per name and normally auto-recompiles on content change, but it's a reasonable troubleshooting
-  step)
+- **Shader cache:** `ShaderRecord::LoadShader` auto-invalidates on content change — do **not** tell the user to wipe `Shaders\VegasShaders\Shaders\Cache\`. Always run offline compiles AND the runtime shader gate (`tools/log_gate.py`) after launch.
 
 ## Key architecture
 - `src/core/ImGuiManager.cpp` — ImGui settings overlay (DX9 + Win32 backend)
@@ -113,7 +108,7 @@ Always check xNVSE (`src/NewVegas/nvse/`) before writing custom hooks for anythi
   `src/hlsl/NewVegas/`, mirroring the game's `Shaders\VegasShaders\` layout). Index: `src/effects/INDEX.md` (`tools/effects_index.py`).
 - **Read the effect's README.md before changing it, and update it in the same change.** A stale doc is worse than none.
 - Settings defaults: edit the fragment (`src/effects/<Name>/defaults.toml`, or `resource/defaults/<Name>.toml` / `Core.toml` for sections
-  without an effect folder), then `py -3.11 -I tools/defaults_tool.py merge .`; `check` verifies the committed
+  without an effect folder), then `py -3.10 -I tools/defaults_tool.py merge .`; `check` verifies the committed
   `resource/VegasShaders.defaults.toml` matches. A new section also needs its line in `resource/defaults/ORDER.txt`.
 - Frame order: `src/core/EffectChain.cpp` (two ordered step tables, pre- and post-tonemap). Adding an effect = a step there, a member in
   `ShaderManager` (Effects struct + registration), its folder, its README.
