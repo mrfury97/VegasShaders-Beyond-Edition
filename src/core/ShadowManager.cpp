@@ -2858,7 +2858,7 @@ void ShadowManager::RenderShadowMaps() {
 					WalkShadowMap(sm);
 					std::vector<std::pair<NiGeometry*, UInt8>> oldOrder, newOrder;
 					for (UInt8 pass = kSunOpaque; pass <= kSunDisplaceLand; pass++) {
-						std::stack<NiGeometry*>& list = SunPassOf(pass)->GeometryList;
+						auto& list = SunPassOf(pass)->GeometryList;
 						while (!list.empty()) { oldOrder.emplace_back(list.top(), pass); list.pop(); }
 						for (auto c = SunCasters[i].rbegin(); c != SunCasters[i].rend(); ++c) if (c->pass == pass) newOrder.emplace_back(c->geometry, pass);
 					}
@@ -3839,9 +3839,13 @@ void ShadowManager::RenderShadowMaps() {
 			// Render targets set in function.
 			RenderShadowSpotlight(nearSpots, i);
 
-			std::string message = "ShadowManager::RenderShadowSpotLight";
-			message += std::to_string(i);
-			shadowMapTimer.LogTime(message.c_str());
+			static const char* const kSpotNames[4] = {
+				"ShadowManager::RenderShadowSpotLight0",
+				"ShadowManager::RenderShadowSpotLight1",
+				"ShadowManager::RenderShadowSpotLight2",
+				"ShadowManager::RenderShadowSpotLight3",
+			};
+			shadowMapTimer.LogTime((i >= 0 && i < 4) ? kSpotNames[i] : "ShadowManager::RenderShadowSpotLight");
 		}
 	}
 

@@ -233,7 +233,11 @@ namespace Ring0World {
 		inline FlatOwnedMap                   sOwned;
 		inline Ring0Classifier::PtrRefCountSet sActiveBuffDataRefs;
 		inline Ring0Classifier::FlatNodeMap   sWholeNodeMap;
+		inline Ring0Classifier::FlatNodeMap   sWholeRefMap;
 		inline bool                           sWholeNodeMapDirty = false;
+		inline bool                           sBucketMasksDirty = true;
+		inline uint8_t                        sCachedMainBucketMask = 0u;
+		inline uint8_t                        sCachedShadowBucketMask = 0u;
 		inline std::vector<uint32_t>          sDirtySlots;
 		inline std::vector<uint8_t>           sDirtyMark; // dedup dirty slot uploads within a frame
 		inline double   sAnchor[3]      = {};
@@ -419,6 +423,7 @@ namespace Ring0World {
 			}
 			ge.active = false;
 			ge.currentlyVisible = false;
+			sBucketMasksDirty = true;
 		}
 
 		inline void ReleaseCell(Ring0Cell& c) {
@@ -433,6 +438,7 @@ namespace Ring0World {
 			c.ingested = false;
 			c.alive = false;
 			sWholeNodeMapDirty = true;
+			sBucketMasksDirty = true;
 		}
 
 		inline void DemoteRefInternal(Ring0Cell& c, uint32_t refIdx) {
@@ -440,6 +446,7 @@ namespace Ring0World {
 			Ring0RefEntry& r = c.refs[refIdx];
 			if (r.demoted) return;
 			sWholeNodeMap.Deactivate(r.node);
+			sWholeRefMap.Deactivate(r.refr);
 			r.demoted = true;
 			r.wholeRefRetained = false;
 			sDemotedTotal++;
@@ -461,6 +468,7 @@ namespace Ring0World {
 				ge.currentlyVisible = visible;
 				WriteInstIndexCount(ge.instTemplate, visible ? ge.savedIndexCount : 0u);
 				MarkSlotDirty(ge.slotIdx);
+				sBucketMasksDirty = true;
 			}
 		}
 	} // namespace detail
@@ -469,7 +477,11 @@ namespace Ring0World {
 		detail::sOwned.Clear();
 		detail::sActiveBuffDataRefs.Clear();
 		detail::sWholeNodeMap.Clear();
+		detail::sWholeRefMap.Clear();
 		detail::sWholeNodeMapDirty = false;
+		detail::sBucketMasksDirty = true;
+		detail::sCachedMainBucketMask = 0u;
+		detail::sCachedShadowBucketMask = 0u;
 		detail::sCells.clear();
 		detail::sLastGridCells.clear();
 		detail::sDirtySlots.clear();
@@ -492,6 +504,10 @@ namespace Ring0World {
 
 	inline bool IsWholeNodeRetained(const void* fadeNode) noexcept {
 		return fadeNode != nullptr && detail::sWholeNodeMap.Find(fadeNode) != nullptr;
+	}
+
+	inline bool IsWholeRefRetained(const void* refr) noexcept {
+		return refr != nullptr && detail::sWholeRefMap.Find(refr) != nullptr;
 	}
 
 	inline bool UsesBufferData(const NiGeometryBufferData* bd) noexcept {
@@ -518,7 +534,9 @@ namespace Ring0World {
 		if (released > 0u) {
 			detail::sLastGridCells.clear();
 			detail::sWholeNodeMap.Clear();
+			detail::sWholeRefMap.Clear();
 			detail::sWholeNodeMapDirty = true;
+			detail::sBucketMasksDirty = true;
 		}
 		return released;
 	}
@@ -642,6 +660,11 @@ namespace Ring0World {
 	// Returns 4-bit masks matching GpuWorldCull.comp / GpuShadowRing0Cull.comp buckets:
 	// bit 0 = opaque back, bit 1 = opaque two-sided, bit 2 = discard/alpha back, bit 3 = discard/alpha two-sided.
 	inline void GetBucketMasks(uint8_t& outMainMask, uint8_t& outShadowMask) noexcept {
+		if (!detail::sBucketMasksDirty) {
+			outMainMask = detail::sCachedMainBucketMask;
+			outShadowMask = detail::sCachedShadowBucketMask;
+			return;
+		}
 		uint8_t mainM = 0u, shadM = 0u;
 		for (const auto& c : detail::sCells) {
 			if (!c.alive) continue;
@@ -657,13 +680,13 @@ namespace Ring0World {
 				mainM |= bit;
 				if (flags & kFlagCastsShadow)
 					shadM |= (uint8_t)(1u << ((((flags & 0x2u) != 0u) ? 2u : 0u) | (twoSided ? 1u : 0u)));
-				if (mainM == 0xFu && shadM == 0xFu) {
-					outMainMask = mainM;
-					outShadowMask = shadM;
-					return;
-				}
+				if (mainM == 0xFu && shadM == 0xFu) break;
 			}
+			if (mainM == 0xFu && shadM == 0xFu) break;
 		}
+		detail::sCachedMainBucketMask = mainM;
+		detail::sCachedShadowBucketMask = shadM;
+		detail::sBucketMasksDirty = false;
 		outMainMask = mainM;
 		outShadowMask = shadM;
 	}
@@ -906,8 +929,11 @@ namespace Ring0World {
 					re.demoted = false;
 					re.wholeRefRetained = allOk;
 					c.refs.push_back(re);
-					if (re.wholeRefRetained)
+					if (re.wholeRefRetained) {
 						detail::sWholeNodeMap.Insert(re.node, ci, refIdx, re.refFid);
+						detail::sWholeRefMap.Insert(re.refr, ci, refIdx, re.refFid);
+					}
+					detail::sBucketMasksDirty = true;
 				}
 			}
 			if (c.ingestCursor >= (uint32_t)c.pendingRefs.size()) {
@@ -970,13 +996,16 @@ namespace Ring0World {
 		// Rebuild whole-node lookup after any cell eviction or replacement so indices stay exact
 		if (detail::sWholeNodeMapDirty) {
 			detail::sWholeNodeMap.Clear();
+			detail::sWholeRefMap.Clear();
 			for (uint32_t ci = 0u; ci < (uint32_t)detail::sCells.size(); ci++) {
 				const Ring0Cell& c = detail::sCells[ci];
 				if (!c.alive) continue;
 				for (uint32_t ri = 0u; ri < (uint32_t)c.refs.size(); ri++) {
 					const Ring0RefEntry& r = c.refs[ri];
-					if (!r.demoted && r.wholeRefRetained && r.node)
+					if (!r.demoted && r.wholeRefRetained && r.node) {
 						detail::sWholeNodeMap.Insert(r.node, ci, ri, r.refFid);
+						detail::sWholeRefMap.Insert(r.refr, ci, ri, r.refFid);
+					}
 				}
 			}
 			detail::sWholeNodeMapDirty = false;

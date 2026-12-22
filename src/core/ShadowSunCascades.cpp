@@ -92,6 +92,24 @@ unsigned ShadowManager::SunOcclusionMask(NiAVObject* Node, const NiBound* Bound,
 namespace {
 	UInt8 SunFormKindMask[256] = {};
 	float SunMinRadius[4] = {};
+	float SunMinRadiusMax = 0.0f;
+	bool  SunMinRadiusAny = false;
+
+	// Conservative world AABB vs active NiFrustumPlanes test (matches NiBound::WhichSide sign convention).
+	inline bool CellBoxInFrustum(const NiFrustumPlanes* planes, float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
+		if (!planes) return true;
+		const UInt32 active = planes->ActivePlanes;
+		for (UInt32 p = 0; p < NiFrustumPlanes::MaxPlanes; p++) {
+			if (!(active & (1u << p))) continue;
+			const NiPlane& pl = planes->CullingPlanes[p];
+			const float px = pl.Normal.x >= 0.0f ? maxX : minX;
+			const float py = pl.Normal.y >= 0.0f ? maxY : minY;
+			const float pz = pl.Normal.z >= 0.0f ? maxZ : minZ;
+			if (pl.Normal.x * px + pl.Normal.y * py + pl.Normal.z * pz < pl.Constant)
+				return false;
+		}
+		return true;
+	}
 }
 
 void ShadowManager::WalkSunCascades(unsigned mask) {
@@ -100,12 +118,18 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 	WalkSunDynamic = false;
 	if (!mask) return;
 
+	SunMinRadiusMax = 0.0f;
+	SunMinRadiusAny = false;
 	for (int k = 0; k < 256; k++) SunFormKindMask[k] = 0u;
 	for (unsigned rest = mask, c; rest; ) {
 		rest = ForEachSunCascade(rest, c);
 		const ShadowsExteriorEffect::FormsStruct* f = SunForms[c];
 		const UInt8 bit = (UInt8)(1u << c);
 		SunMinRadius[c] = f->MinRadius;
+		if (f->MinRadius > 0.0f) {
+			SunMinRadiusAny = true;
+			if (f->MinRadius > SunMinRadiusMax) SunMinRadiusMax = f->MinRadius;
+		}
 		for (int k = 0; k < 256; k++) {
 			typedef TESForm::FormType Kind;
 			bool allow = true;
@@ -152,7 +176,26 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 
 void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 	HookTimer::Scope _htCell(HookTimer::kShadowWalkSunCell);
-	if (!Cell || Cell->IsInterior()) return;
+	if (!Cell || Cell->IsInterior() || !mask) return;
+
+	// Narrow mask to only cascades whose orthographic frustum intersects this cell's padded world AABB (half-cell XY overhang + 32k Z column).
+	if (Cell->coords) {
+		const float minX = (float)Cell->coords->x * 4096.0f - 2048.0f;
+		const float minY = (float)Cell->coords->y * 4096.0f - 2048.0f;
+		const float maxX = minX + 8192.0f;
+		const float maxY = minY + 8192.0f;
+		const float camZ = TheRenderManager ? TheRenderManager->CameraPosition.z : 0.0f;
+		const float minZ = camZ - 16384.0f;
+		const float maxZ = camZ + 16384.0f;
+		unsigned cellMask = 0u;
+		for (unsigned rest = mask, c; rest; ) {
+			rest = ForEachSunCascade(rest, c);
+			if (CellBoxInFrustum(SunPlanes[c], minX, minY, minZ, maxX, maxY, maxZ))
+				cellMask |= 1u << c;
+		}
+		mask = cellMask;
+		if (!mask) return;
+	}
 
 	unsigned landMask = 0;
 	for (unsigned rest = mask, c; rest; ) { rest = ForEachSunCascade(rest, c); if (SunForms[c]->Terrain) landMask |= 1u << c; }
@@ -173,26 +216,30 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 	if (OrthoProbe::Recording || SunShadowStats::Current) bypassRing0 = false;
 #endif
 	for (TList<TESObjectREFR>::Entry* entry = &Cell->objectList.First; entry; entry = entry->next) {
+		if (entry->next) _mm_prefetch((const char*)entry->next, _MM_HINT_T0);
 		TESObjectREFR* const ref = entry->item;
 		if (!ref || (ref->flags & TESForm::FormFlags::kFormFlags_NotCastShadows) != 0 || !ref->baseForm) continue;
-		unsigned candMask = (unsigned)SunFormKindMask[ref->baseForm->formType] & mask;
-		if (!candMask) continue;
-		NiNode* const refNode = ref->GetNode();
-		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
 		const UInt8 rft = ref->baseForm->formType;
+		unsigned candMask = (unsigned)SunFormKindMask[rft] & mask;
+		if (!candMask) continue;
+		// Check Ring-0 whole-ref bypass BEFORE ref->GetNode() to avoid cold renderData/NiNode DRAM chases on bypassed statics.
 		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection ||
 			rft == TESForm::FormType::kFormType_MoveableStatic) &&
-			GpuDrivenWorld::IsRing0SunShadowBypassed(refNode)) {
+			GpuDrivenWorld::IsRing0SunShadowBypassedRef(ref)) {
 			continue;
 		}
+		NiNode* const refNode = ref->GetNode();
+		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
 		const NiBound* const refBound = refNode->GetWorldBound();
-		if (refBound) {
+		if (SunMinRadiusAny && refBound) {
 			const float r = refBound->Radius;
-			for (unsigned rest = candMask, c; rest; ) {
-				rest = ForEachSunCascade(rest, c);
-				if (r < SunMinRadius[c]) candMask &= ~(1u << c);
+			if (r < SunMinRadiusMax) {
+				for (unsigned rest = candMask, c; rest; ) {
+					rest = ForEachSunCascade(rest, c);
+					if (r < SunMinRadius[c]) candMask &= ~(1u << c);
+				}
+				if (!candMask) continue;
 			}
-			if (!candMask) continue;
 		}
 		unsigned inMask = 0;
 		for (unsigned rest = candMask, c; rest; ) {
@@ -223,12 +270,16 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 
 	const bool skipLoadedLod = isLOD && !isLand && TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.LodSkipLoaded;
 	const float outerLodR = isLOD ? (isLand ? OuterRingLod::GetActiveTerRadius() : OuterRingLod::GetActiveObjRadius()) : 0.0f;
+	const bool checkFade = !WalkSunIsTree && !GpuDrivenWorld::IsOuterActive();
+	const float casterFadeMin = checkFade ? TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin : 0.0f;
+	const bool checkMinRadius = !isLand && SunMinRadiusAny;
 	// The cascades of 'm' whose size limit this object's bound reaches (land has none).
-	auto bigEnough = [this, isLand](NiAVObject* object, unsigned m) {
-		if (isLand) return m;
-		const float radius = object->GetWorldBoundRadius();
+	auto bigEnoughBound = [checkMinRadius](const NiBound* b, unsigned m) {
+		if (!checkMinRadius) return m;
+		const float radius = b ? b->Radius : 0.0f;
+		if (radius >= SunMinRadiusMax) return m;
 		unsigned out = 0;
-		for (unsigned c; m; ) { m = ForEachSunCascade(m, c); if (radius >= SunForms[c]->MinRadius) out |= 1u << c; }
+		for (unsigned c; m; ) { m = ForEachSunCascade(m, c); if (radius >= SunMinRadius[c]) out |= 1u << c; }
 		return out;
 	};
 
@@ -249,7 +300,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 		if (object == nullptr) continue;
 		NiNode* node = object->IsNiNode();
 		if (!node || (node->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling containers
-		m = bigEnough(node, m);
+		m = bigEnoughBound(checkMinRadius ? node->GetWorldBound() : nullptr, m);
 		if (!m) continue;
 
 		if (node->IsKindOf<NiSwitchNode>()) {
@@ -268,7 +319,8 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 		for (int i = 0; i < node->m_children.end; i++) {
 			NiAVObject* child = node->m_children.data[i];
 			if (!child || (child->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling children
-			unsigned cm = bigEnough(child, m);
+			NiBound* childBound = child->GetWorldBound();
+			unsigned cm = bigEnoughBound(childBound, m);
 			if (!cm) continue;
 
 			// Frustum culling, per cascade.
@@ -282,15 +334,15 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			}
 			else {
 				unsigned in = 0;
-				for (unsigned t = cm, c; t; ) { t = ForEachSunCascade(t, c); if (child->WithinFrustum(SunPlanes[c])) in |= 1u << c; }
+				for (unsigned t = cm, c; t; ) { t = ForEachSunCascade(t, c); if (childBound && childBound->WithinFrustum(SunPlanes[c])) in |= 1u << c; }
 				cm = in;
 			}
 			if (!cm) continue;
-			if (!isLOD) cm = SunCastMask(child->GetWorldBound(), cm);	// UNOFFICIAL 2026-11-04 CasterCulling: skip LOD chunks (distant ridges taller than CasterDrop cast into Near/Middle at low sun)
-			if (cm && isLand && !isLOD) cm = SunOcclusionMask(child, child->GetWorldBound(), cm);	// UNOFFICIAL 2026-11-29 Occlusion: land squares
+			if (!isLOD) cm = SunCastMask(childBound, cm);	// UNOFFICIAL 2026-11-04 CasterCulling: skip LOD chunks (distant ridges taller than CasterDrop cast into Near/Middle at low sun)
+			if (cm && isLand && !isLOD) cm = SunOcclusionMask(child, childBound, cm);	// UNOFFICIAL 2026-11-29 Occlusion: land squares
 			if (!cm) continue;
 
-			if (!WalkSunIsTree && !GpuDrivenWorld::IsOuterActive() && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CasterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
+			if (checkFade && child->IsFadeNode() && static_cast<BSFadeNode*>(child)->FadeAlpha < casterFadeMin) { FrameJournal::FadeDrops++; continue; } // stop rendering fadenodes below a certain opacity (UNOFFICIAL 2026-10-28: CasterFadeMin)
 			if (skipLoadedLod && IsLodInLoadedCells(child)) continue; // object LOD inside the loaded cells
 			if (outerLodR > 0.0f && IsLodInOuterRadius(child, outerLodR)) continue;
 			queueOrTake(child, cm, isLand && isLOD);

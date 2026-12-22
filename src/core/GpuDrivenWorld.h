@@ -138,6 +138,7 @@ namespace GpuDrivenWorld {
 	void BeginShadowFrame();
 	bool IsRing0SunShadowActive();
 	bool IsRing0SunShadowBypassed(const void* fadeNode);
+	bool IsRing0SunShadowBypassedRef(const void* refr);
 	void RenderSunShadowPass(
 		IDirect3DDevice9* dev,
 		const D3DXMATRIX& lightVP,

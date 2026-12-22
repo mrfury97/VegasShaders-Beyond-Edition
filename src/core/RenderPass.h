@@ -66,7 +66,7 @@ public:
 	static void BindDiffuseOf(NiGeometry* Geo);
 	static void BindGlowOf(NiGeometry* Geo);
 
-	std::stack<NiGeometry*>	GeometryList;	// collected casters, drawn and emptied by RenderAccum
+	std::stack<NiGeometry*, std::vector<NiGeometry*>>	GeometryList;	// collected casters, drawn and emptied by RenderAccum (vector-backed: zero per-frame deque allocs)
 
 	// per-pass hooks: collect a geometry (true when this pass takes it), set its shader constants, draw it, name its constants
 	virtual bool AccumObject(NiGeometry* geometry) { return true; }

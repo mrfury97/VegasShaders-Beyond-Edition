@@ -7139,6 +7139,12 @@ bool IsRing0SunShadowBypassed(const void* fadeNode) {
 	return true;
 }
 
+bool IsRing0SunShadowBypassedRef(const void* refr) {
+	if (!IsRing0SunShadowActive() || !Ring0World::IsWholeRefRetained(refr)) return false;
+	sRing0ShadowSkipped++;
+	return true;
+}
+
 namespace {
 	void RenderShadowPassInternal(
 		IDirect3DDevice9* dev,
