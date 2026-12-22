@@ -23,6 +23,7 @@
 #include <vector>
 #include "RenderPass.h"
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): NotedSlot
+#include "HookTimer.h"
 
 namespace ObjectMotion {
 
@@ -133,6 +134,7 @@ namespace ObjectMotion {
 
 	// After a world-context RenderPassStandard (rigid geometry).
 	inline void NoteRigid(NiGeometry* geo) {
+		HookTimer::Scope _htOm(HookTimer::kObjectMotionNoteRigid);
 		if (!Live || !geo) return;
 		const UInt32 frame = NoteFrame;
 		if (LeanHooks::On && NotedHit(geo, frame)) return;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): see NotedSlot
@@ -193,6 +195,7 @@ namespace ObjectMotion {
 
 	// After a world-context RenderPassSkinned: the game has just made this skin's bone matrices for this frame's camera.
 	inline void NoteSkinned(NiGeometry* geo) {
+		HookTimer::Scope _htOm(HookTimer::kObjectMotionNoteSkinned);
 		if (!Live || !geo) return;
 		NiSkinInstance* skin = geo->skinInstance;
 		if (!skin || !skin->BoneMatrixes || !skin->Bones || skin->Bones > 512 || !skin->SkinPartition) return;
@@ -225,6 +228,7 @@ namespace ObjectMotion {
 
 	// Same as NoteSkinned, using bone matrices built directly by GpuDrivenWorld instead of skin->BoneMatrixes.
 	inline void NoteSkinnedMatrices(NiGeometry* geo, const float* boneMats, UInt32 boneCount) {
+		HookTimer::Scope _htOm(HookTimer::kObjectMotionNoteSkinned);
 		if (!Live || !geo || !boneMats || !boneCount || boneCount > 512) return;
 		NiSkinInstance* skin = geo->skinInstance;
 		if (!skin || !skin->SkinPartition) return;
@@ -400,6 +404,7 @@ namespace ObjectMotion {
 
 	// ShaderManager::RenderEffectsPreTonemapping, right after RenderDepthAndNormals.
 	inline void Render(IDirect3DDevice9* d, IDirect3DTexture9* depth) {
+		HookTimer::Scope _htOm(HookTimer::kObjectMotionRender);
 		Data.x = 0.0f;
 		Data.y = 0.0f;
 		if (!Live || !depth) return;

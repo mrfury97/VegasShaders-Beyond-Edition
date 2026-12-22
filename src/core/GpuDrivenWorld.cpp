@@ -2,6 +2,7 @@
 // Hybrid Vulkan GPU-driven static world renderer paired with DXVK fork patch 0038 (ID3D9NvrExtBindless).
 
 #include "GpuDrivenWorld.h"
+#include "HookTimer.h"
 #include "GpuWorldEligibility.h"
 #include "Ring0Classifier.h"
 #include "Ring0World.h"
@@ -4846,7 +4847,10 @@ bool BeginRing0Accumulate(NiCamera* camera) {
 	auto flushAll = [&](const Ring0World::RawInstance* src, uint32_t cnt) -> bool {
 		return sRing0InstBuf && UploadBufferChunked(r0Ext, sRing0InstBuf, 0u, src, cnt * (UINT)sizeof(GpuWorldInstance));
 	};
-	sRing0Active = Ring0World::TickFrame(true, true, sCamOrigin, BuildRing0Geom, flushSlot, flushAll);
+	{
+		HookTimer::Scope _htR0(HookTimer::kGdwRing0Tick);
+		sRing0Active = Ring0World::TickFrame(true, true, sCamOrigin, BuildRing0Geom, flushSlot, flushAll);
+	}
 	sRing0TickedThisFrame = true;
 	return sRing0Active && (Ring0World::WholeNodeCount() > 0u);
 }
@@ -4963,6 +4967,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 
 	if (!EnsureInitialized()) return;
 	sListReady = true;
+	HookTimer::Scope _htBegin(HookTimer::kGdwBeginFrame);
 
 	if (sQpcInvMs == 0.0) {
 		LARGE_INTEGER freq;
@@ -5080,6 +5085,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	}
 
 	if (isExterior && sRing0Ready && sRing0Wanted && !IsMaterialDebugViewActive()) {
+		HookTimer::Scope _htR0(HookTimer::kGdwRing0Tick);
 		if (ID3D9NvrExt* r0Ext = DxvkCompute::Extension()) {
 			auto flushSlot = [&](uint32_t slotIdx, const Ring0World::RawInstance& raw) -> bool {
 				return sRing0InstBuf && SUCCEEDED(r0Ext->UpdateBuffer(sRing0InstBuf, slotIdx * (UINT)sizeof(GpuWorldInstance), (UINT)sizeof(GpuWorldInstance), raw.data));
@@ -5133,6 +5139,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 			const bool isLeaf = wantLeaves && isLeafPass;
 			UInt32 index = 0;
 			if (!isClaimable && !isNoLight && !isGrass && !isLeaf) {
+				HookTimer::Scope _htUncl(HookTimer::kGdwUnclaimedScan);
 				if (p->id != 0u && !(p->id >= 0x25Cu && p->id <= 0x287u)) {
 					if ((UInt8)ThisCall(0x00853130, renderer + 0x0C, (UInt32)p->id, &index)) {
 						UInt8* grp = *(UInt8**)(renderer + 8) + index * 0x68u;
@@ -5166,18 +5173,21 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 					const UInt8* pass = (const UInt8*)node[2];
 					if (!pass) continue;
 					if (isClaimable) {
+						HookTimer::Scope _htClaim(HookTimer::kGdwTryClaimPass);
 						if (!TryClaimPass(pass, p->id, budgetMeshes, budgetBytes, isExterior)) {
 							if (!sClaimedPasses.Contains(pass)) RecordUnclaimed(p->id, pass);
 						}
 						continue;
 					}
 					if (isNoLight) {
+						HookTimer::Scope _htNoLight(HookTimer::kGdwTryClaimNoLight);
 						if (!TryClaimNoLightPass(pass, p->id, budgetMeshes, budgetBytes, isExterior)) {
 							if (!sClaimedPasses.Contains(pass)) RecordUnclaimed(p->id, pass);
 						}
 						continue;
 					}
 					if (isLeaf) {
+						HookTimer::Scope _htLeaf(HookTimer::kGdwGrassLeaf);
 						const auto* rpv = (const PointShadowForward::RenderPassView*)pass;
 						const bool hasPtLight = (rpv->numLights > 0u && rpv->lights && rpv->lights[0] && rpv->lights[0]->bPointLight);
 						if (!GpuWorldEligibility::IsClaimableLeafPass(p->id, leafLampsLive, hasPtLight)) {
@@ -5267,6 +5277,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 						sLeafClaimed++;
 						continue;
 					}
+					HookTimer::Scope _htGrassCand(HookTimer::kGdwGrassLeaf);
 					NiGeometry* g = *(NiGeometry* const*)pass;
 					if (!g || !g->geomData || !g->geomData->m_pkBuffData) { sGrassFallback++; continue; }
 					const NiGeometryData* gd = g->geomData;
@@ -5309,6 +5320,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	}
 
 	if (wantGrass && !sGrassCandidates.empty()) {
+		HookTimer::Scope _htGrassBuild(HookTimer::kGdwGrassLeaf);
 		// Sort grass candidates front-to-back BEFORE applying caps or forwarding to RtCore, so
 		// foreground grass never flips to D3D9 fallback or loses RT shadows when rotating the camera.
 		std::sort(sGrassCandidates.begin(), sGrassCandidates.end(),
@@ -5408,6 +5420,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	}
 
 	if (wantGrass) {
+		HookTimer::Scope _htGrassSort(HookTimer::kGdwGrassLeaf);
 		if ((sInnerFrameSeq % 120u) == 0u && sGrassPatchCache.size() > 64u) {
 			for (auto it = sGrassPatchCache.begin(); it != sGrassPatchCache.end(); ) {
 				if (sInnerFrameSeq - it->second.lastSeenFrame > 300u) {
@@ -5620,6 +5633,7 @@ bool ShouldSkipPass(const void* pass) {
 }
 
 void RenderWorld(IDirect3DDevice9* dev) {
+	HookTimer::Scope _htRenderWorld(HookTimer::kGdwRenderWorld);
 	sPendingPayload.valid = false;
 	const bool isExterior = TheShaderManager && TheShaderManager->GameState.isExterior;
 	const bool outerEnvOk = isExterior && DeferredRenderer::SunRuns() && OnePassDepth::Mode == 0 && !IsMaterialDebugViewActive();

@@ -33,6 +33,7 @@
 #include "../NewVegas/nvse/GameNi.h"
 #include "../NewVegas/Managers.h"
 #include "../core/SettingManager.h"
+#include "HookTimer.h"
 
 namespace GpuDrivenWorld { void ForgetSourceTexture(IDirect3DBaseTexture9* dTex); }
 namespace OuterRingLod { bool IsStreamingHot(); }
@@ -802,6 +803,7 @@ namespace detail {
 	}
 
 	inline void ObserveWorldTexture(IDirect3DDevice9* dev, NiSourceTexture* tex, float distSq = 0.0f) {
+		HookTimer::Scope _htTo(HookTimer::kTextureOffloadObserve);
 		if (!detail::Enabled || !AssetBank::IsReady() || !detail::AssetExt || !dev || !tex) return;
 		NiDX9TextureData* rd = tex->GetDX9RendererData();
 		if (!rd || !rd->dTexture) return;

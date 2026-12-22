@@ -42,6 +42,7 @@
 #include <vector>
 #include <unordered_map>
 #include <tlhelp32.h>
+#include <dbghelp.h>
 #include <intrin.h>
 #include <share.h>
 #include <stdio.h>
@@ -54,6 +55,7 @@
 #include "DxvkCompute.h"
 #include "EffectChain.h"
 #include "GpuDrivenWorld.h"
+#include "HookTimer.h"
 #include "DeepProbeWriter.h"
 #include "DeepProbeVerdict.h"
 
@@ -201,6 +203,7 @@ namespace DeepProbe {
 	static constexpr double kStageBinMs = 0.05;
 	static constexpr unsigned kSnapCount = 11;					// once-a-second history: 10 whole seconds
 	static constexpr unsigned kExeSlots = 8192;					// FalloutNV.exe hot addresses (bounded table)
+	static constexpr unsigned kVsSlots = 8192;					// VegasShaders.dll hot addresses & D3D9 call sites (bounded tables)
 	static constexpr unsigned kFrameRing = 1024;
 	static constexpr unsigned kSpikeRing = 64;
 	static constexpr unsigned kSpikeTop = 4;
@@ -286,6 +289,11 @@ namespace DeepProbe {
 		double avgMs = 0.0, maxMs = 0.0;
 		unsigned calls = 0;
 	};
+	struct HookTimerRow {
+		std::string name;
+		double avgMs = 0.0, maxMs = 0.0, callsPerFrame = 0.0;
+		unsigned long long calls = 0;
+	};
 	struct DrawModRow {
 		std::string modName;
 		unsigned draws = 0, skinned = 0;
@@ -342,6 +350,7 @@ namespace DeepProbe {
 		std::vector<ShaderGpuRow> shaderGpu;
 		std::vector<GameShaderRow> gameShaders;
 		std::vector<VsCpuStepRow> vsCpuSteps;
+		std::vector<HookTimerRow> hookTimers;
 		std::vector<DrawModRow> drawMods;
 		std::vector<DrawMeshRow> drawMeshes;
 		std::vector<SpikeRow> spikes;		// newest first
@@ -689,6 +698,11 @@ namespace DeepProbe {
 			unsigned missed;
 			volatile LONG watchdogTrips;
 			ExeLeaf exeLeaves[kExeSlots];
+			ExeLeaf vsLeaves[kVsSlots];
+			ExeLeaf vsDriverLeaves[kVsSlots];
+
+			// Main-thread scoped hook sub-timers (copied in PostReport)
+			HookTimer::Stat hookStats[HookTimer::kSlotCount];
 
 			// frames (main thread)
 			unsigned renderedFrames;				// every render call while capturing
@@ -1222,6 +1236,19 @@ namespace DeepProbe {
 			st->touchedN = 0;
 		}
 
+		// Lock-free open-addressed hot-address table insert (sampler thread only).
+		// key = (bucket << 24) | rva (rva < 16 MB), 0 = empty.
+		inline void RecordLeaf(ExeLeaf* table, unsigned slots, unsigned bucket, DWORD rva) {
+			if (rva == 0 || rva >= (1u << 24)) return;
+			const LONG k = (LONG)((bucket << 24) | rva);
+			UInt32 h = ((UInt32)k * 2654435761u) & (slots - 1);
+			for (unsigned probe = 0; probe < 32; probe++, h = (h + 1) & (slots - 1)) {
+				ExeLeaf& e = table[h];
+				if (e.key == k) { e.count++; break; }
+				if (e.key == 0) { e.count = 1; MemoryBarrier(); e.key = k; break; }
+			}
+		}
+
 		inline void TakeSample(CaptureState* st, unsigned t) {
 			HANDLE th = st->threadHandles[t];
 			const UInt8* teb = st->teb[t];
@@ -1275,6 +1302,7 @@ namespace DeepProbe {
 			int exclMod = (leafMod >= 0 && leafRole != rSystemWrap) ? leafMod : -1;
 			DWORD exclAddr = exclMod >= 0 ? ctx.Eip : 0;
 			int driverCaller = -1;
+			DWORD driverCallerAddr = 0;
 			// near: the leaf when it is a plugin, else the first plugin among the next nearDepth validated return addresses
 			int nearMod = (leafMod >= 0 && IsPluginRole(leafRole)) ? leafMod : -1;
 			unsigned validated = 0;
@@ -1302,6 +1330,7 @@ namespace DeepProbe {
 				if (exclMod >= 0 && driverCaller < 0 && d.modRole[exclMod] == rDriver &&
 					(r == rGame || r == rVegasShaders || r == rNvsePlugin || r == rOtherTool)) {
 					driverCaller = m;
+					driverCallerAddr = v;
 				}
 				if (r != rSystemWrap && seenCount < 32) {
 					bool dup = false;
@@ -1318,20 +1347,18 @@ namespace DeepProbe {
 					if (inKernel) d.modKernelSamples[exclMod]++;
 				}
 				if (d.modRole[exclMod] == rGame && t == 0 && exclAddr >= d.modBase[exclMod]) {
-					const DWORD rva = exclAddr - d.modBase[exclMod];
-					// key = (bucket << 24) | rva: bucket <= kBucketCount < 128, so the key is positive; rva 0 (the PE header) is never code
-					if (rva > 0 && rva < (1u << 24)) {
-						const LONG k = (LONG)((bucket << 24) | rva);
-						UInt32 h = ((UInt32)k * 2654435761u) & (kExeSlots - 1);
-						for (unsigned probe = 0; probe < 32; probe++, h = (h + 1) & (kExeSlots - 1)) {
-							ExeLeaf& e = d.exeLeaves[h];
-							if (e.key == k) { e.count++; break; }
-							if (e.key == 0) { e.count = 1; MemoryBarrier(); e.key = k; break; }
-						}
-					}
+					RecordLeaf(d.exeLeaves, kExeSlots, bucket, exclAddr - d.modBase[exclMod]);
+				}
+				if (d.modRole[exclMod] == rVegasShaders && t == 0 && exclAddr >= d.modBase[exclMod]) {
+					RecordLeaf(d.vsLeaves, kVsSlots, bucket, exclAddr - d.modBase[exclMod]);
 				}
 				if (d.modRole[exclMod] == rDriver && t == 0 && driverCaller >= 0) {
 					d.driverCallerSamples[driverCaller]++;
+					if (d.modRole[driverCaller] == rVegasShaders && driverCallerAddr > d.modBase[driverCaller]) {
+						// Return address points after the call instruction; subtract 1 so symbol/line lookup hits the call site itself.
+						const DWORD retRva = driverCallerAddr - d.modBase[driverCaller];
+						RecordLeaf(d.vsDriverLeaves, kVsSlots, bucket, retRva > 1u ? (retRva - 1u) : retRva);
+					}
 				}
 			}
 			for (int k = 0; k < seenCount; k++) {
@@ -1764,6 +1791,21 @@ namespace DeepProbe {
 			}
 			std::sort(sum.vsCpuSteps.begin(), sum.vsCpuSteps.end(), [](const VsCpuStepRow& a, const VsCpuStepRow& b) { return a.avgMs > b.avgMs; });
 
+			// Main-thread VS hook sub-timers (flat __rdtsc() slots; 0 cost when probe is off)
+			const double hookTicksPerMs = in.ticksPerMs > 1.0 ? in.ticksPerMs : 3000000.0;
+			for (unsigned i = 0; i < HookTimer::kSlotCount; i++) {
+				const HookTimer::Stat& hs = d.hookStats[i];
+				if (!hs.calls) continue;
+				HookTimerRow r;
+				r.name = HookTimer::kSlotNames[i];
+				r.avgMs = (double)hs.ticks / hookTicksPerMs / frameDiv;
+				r.maxMs = (double)hs.maxTicks / hookTicksPerMs;
+				r.callsPerFrame = (double)hs.calls / frameDiv;
+				r.calls = hs.calls;
+				sum.hookTimers.push_back(std::move(r));
+			}
+			std::sort(sum.hookTimers.begin(), sum.hookTimers.end(), [](const HookTimerRow& a, const HookTimerRow& b) { return a.avgMs > b.avgMs; });
+
 			// CpuSplit stages
 			const unsigned bFrames = d.bucketFrames ? d.bucketFrames : 1;
 			sum.ai1BusyMs = d.bucketSumMs[CpuSplit::bAI1Busy] / bFrames;
@@ -1971,12 +2013,18 @@ namespace DeepProbe {
 				sum.verdict = DeepProbeVerdict::ClassifyVerdict(vi, &adjDxvk);
 			}
 
-			// Top FalloutNV.exe addresses
-			std::vector<std::pair<UInt32, unsigned>> exeList;
-			for (unsigned i = 0; i < kExeSlots; i++) {
-				if (d.exeLeaves[i].key && d.exeLeaves[i].count) exeList.push_back({ (UInt32)d.exeLeaves[i].key, (unsigned)d.exeLeaves[i].count });
-			}
-			std::sort(exeList.begin(), exeList.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+			// Top FalloutNV.exe and VegasShaders.dll hot addresses / D3D9 call sites
+			auto collectLeaves = [](const ExeLeaf* table, unsigned slots) {
+				std::vector<std::pair<UInt32, unsigned>> out;
+				for (unsigned i = 0; i < slots; i++) {
+					if (table[i].key && table[i].count) out.push_back({ (UInt32)table[i].key, (unsigned)table[i].count });
+				}
+				std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+				return out;
+			};
+			std::vector<std::pair<UInt32, unsigned>> exeList = collectLeaves(d.exeLeaves, kExeSlots);
+			std::vector<std::pair<UInt32, unsigned>> vsList = collectLeaves(d.vsLeaves, kVsSlots);
+			std::vector<std::pair<UInt32, unsigned>> vsDriverList = collectLeaves(d.vsDriverLeaves, kVsSlots);
 
 			// Format full text report
 			std::string txt;
@@ -2098,6 +2146,13 @@ namespace DeepProbe {
 					appendf("  %-34.34s %8.3f %8.3f %8u\n", s.name.c_str(), s.avgMs, s.maxMs, s.calls);
 				}
 			}
+			if (!sum.hookTimers.empty()) {
+				appendf("\n  VS Hook Sub-Timers (Main-Thread CPU, 0-cost when probe off):\n");
+				appendf("  %-36s %9s %9s %10s %10s\n", "Hook / Phase", "Avg ms/f", "Max ms", "Calls/f", "Calls");
+				for (const auto& h : sum.hookTimers) {
+					appendf("  %-36.36s %9.3f %9.3f %10.1f %10llu\n", h.name.c_str(), h.avgMs, h.maxMs, h.callsPerFrame, h.calls);
+				}
+			}
 			appendf("\n");
 
 			appendf("--- 5b. SHADERS (%s) -------------------------------------------------\n",
@@ -2196,6 +2251,156 @@ namespace DeepProbe {
 						(unsigned)rva, exeList[i].second, pct, b < CpuSplit::kBucketCount ? CpuSplit::BucketNames[b] : "-");
 				}
 				appendf("\n");
+			}
+
+			if ((!vsList.empty() || !vsDriverList.empty()) && mainTotal > 0) {
+				// Optional writer-thread-only PDB symbolizer via dynamic dbghelp.dll.
+				// Uses a unique pseudo-handle (never collides with CrashLogger/NVSE) and skips if free 32-bit VAS < 400 MB.
+				struct VsPdbSym {
+					HMODULE hDbg = nullptr;
+					HANDLE hSym = (HANDLE)(uintptr_t)0x56534450u; // 'VSDP'
+					DWORD64 modBase = 0;
+					bool ready = false;
+					std::string status;
+
+					using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
+					using SymInitializeFn = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
+					using SymLoadModuleExFn = DWORD64(WINAPI*)(HANDLE, HANDLE, PCSTR, PCSTR, DWORD64, DWORD, PMODLOAD_DATA, DWORD);
+					using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
+					using SymGetLineFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD, PIMAGEHLP_LINE64);
+					using SymCleanupFn = BOOL(WINAPI*)(HANDLE);
+
+					SymFromAddrFn pFromAddr = nullptr;
+					SymGetLineFn pGetLine = nullptr;
+					SymCleanupFn pCleanup = nullptr;
+
+					void Init(const Counters& cnt, int mCount, bool allowLoad) {
+						if (!allowLoad) { status = "deferred (live autosave; resolve offline with tools\\resolve_vs_rvas.py)"; return; }
+						int vsMod = -1;
+						for (int m = 0; m < mCount; m++) {
+							if (cnt.modRole[m] == rVegasShaders) { vsMod = m; break; }
+						}
+						if (vsMod < 0 || !cnt.modPaths[vsMod][0]) { status = "module path unavailable"; return; }
+						std::string dllPath = cnt.modPaths[vsMod];
+						const size_t slash = dllPath.find_last_of("\\/");
+						const size_t dot = dllPath.find_last_of('.');
+						if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) { status = "no pdb beside DLL"; return; }
+						const std::string pdbPath = dllPath.substr(0, dot) + ".pdb";
+						if (GetFileAttributesA(pdbPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+							status = "no PDB beside DLL (resolve offline: py -3.10 -I tools\\resolve_vs_rvas.py <report>)";
+							return;
+						}
+						MEMORYSTATUSEX ms = { sizeof(ms) };
+						if (GlobalMemoryStatusEx(&ms) && ms.ullAvailVirtual < 400ULL * 1024 * 1024) {
+							status = "skipped (low 32-bit VAS headroom; resolve offline: py -3.10 -I tools\\resolve_vs_rvas.py <report>)";
+							return;
+						}
+						hDbg = LoadLibraryA("dbghelp.dll");
+						if (!hDbg) { status = "dbghelp.dll unavailable"; return; }
+						auto pSetOpt = (SymSetOptionsFn)GetProcAddress(hDbg, "SymSetOptions");
+						auto pInit = (SymInitializeFn)GetProcAddress(hDbg, "SymInitialize");
+						auto pLoad = (SymLoadModuleExFn)GetProcAddress(hDbg, "SymLoadModuleEx");
+						pFromAddr = (SymFromAddrFn)GetProcAddress(hDbg, "SymFromAddr");
+						pGetLine = (SymGetLineFn)GetProcAddress(hDbg, "SymGetLineFromAddr64");
+						pCleanup = (SymCleanupFn)GetProcAddress(hDbg, "SymCleanup");
+						if (!pSetOpt || !pInit || !pLoad || !pFromAddr || !pCleanup) {
+							FreeLibrary(hDbg); hDbg = nullptr;
+							status = "dbghelp exports missing";
+							return;
+						}
+						const std::string dir = (slash != std::string::npos) ? dllPath.substr(0, slash) : ".";
+						pSetOpt(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
+						if (!pInit(hSym, dir.c_str(), FALSE)) {
+							FreeLibrary(hDbg); hDbg = nullptr;
+							status = "SymInitialize failed";
+							return;
+						}
+						const DWORD64 reqBase = cnt.modBase[vsMod] ? (DWORD64)cnt.modBase[vsMod] : 0x10000000ull;
+						modBase = pLoad(hSym, nullptr, dllPath.c_str(), nullptr, reqBase, cnt.modSize[vsMod], nullptr, 0);
+						if (!modBase) {
+							pCleanup(hSym);
+							FreeLibrary(hDbg); hDbg = nullptr;
+							status = "SymLoadModuleEx failed";
+							return;
+						}
+						ready = true;
+						status = "PDB resolved";
+					}
+
+					static std::string ShortFile(const char* path) {
+						if (!path || !path[0]) return "";
+						std::string s(path);
+						std::string low = s;
+						for (char& c : low) c = (char)tolower((unsigned char)c);
+						const size_t srcPos = low.rfind("\\src\\");
+						if (srcPos != std::string::npos) return s.substr(srcPos + 1);
+						const size_t slash = s.find_last_of("\\/");
+						return slash != std::string::npos ? s.substr(slash + 1) : s;
+					}
+
+					std::string Resolve(DWORD rva) const {
+						if (!ready || !pFromAddr) return "";
+						alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256] = {};
+						SYMBOL_INFO* si = (SYMBOL_INFO*)buf;
+						si->SizeOfStruct = sizeof(SYMBOL_INFO);
+						si->MaxNameLen = 256;
+						DWORD64 disp = 0;
+						const DWORD64 addr = modBase + (DWORD64)rva;
+						if (!pFromAddr(hSym, addr, &disp, si)) return "";
+						char out[512];
+						std::string loc;
+						if (pGetLine) {
+							IMAGEHLP_LINE64 ln = {};
+							ln.SizeOfStruct = sizeof(ln);
+							DWORD ldisp = 0;
+							if (pGetLine(hSym, addr, &ldisp, &ln) && ln.FileName) {
+								char lb[256];
+								sprintf_s(lb, " (%s:%lu)", ShortFile(ln.FileName).c_str(), (unsigned long)ln.LineNumber);
+								loc = lb;
+							}
+						}
+						sprintf_s(out, " -> %s+0x%llX%s", si->Name, (unsigned long long)disp, loc.c_str());
+						return out;
+					}
+
+					~VsPdbSym() {
+						if (ready && pCleanup) pCleanup(hSym);
+						if (hDbg) FreeLibrary(hDbg);
+					}
+				};
+
+				VsPdbSym pdbSym;
+				pdbSym.Init(d, modCount, in.final);
+
+				if (!vsList.empty()) {
+					appendf("--- 7b. TOP VegasShaders.dll HOT ADDRESSES (%s) ---\n", pdbSym.status.c_str());
+					for (size_t i = 0; i < vsList.size() && i < 25; i++) {
+						const unsigned b = vsList[i].first >> 24;
+						const DWORD rva = vsList[i].first & 0x00FFFFFFu;
+						const double pct = 100.0 * vsList[i].second / mainTotal;
+						const double ms = (pct * 0.01) * refFrameMs;
+						const std::string sym = pdbSym.Resolve(rva);
+						appendf("  VegasShaders.dll+0x%06X  %5u samples (%5.2f%%, %5.3f ms/f)  [%s]%s\n",
+							(unsigned)rva, vsList[i].second, pct, ms,
+							b < CpuSplit::kBucketCount ? CpuSplit::BucketNames[b] : "-", sym.c_str());
+					}
+					appendf("\n");
+				}
+
+				if (!vsDriverList.empty()) {
+					appendf("--- 7c. TOP VegasShaders.dll -> D3D9 CALL SITES (%s) ---\n", pdbSym.status.c_str());
+					for (size_t i = 0; i < vsDriverList.size() && i < 25; i++) {
+						const unsigned b = vsDriverList[i].first >> 24;
+						const DWORD rva = vsDriverList[i].first & 0x00FFFFFFu;
+						const double pct = 100.0 * vsDriverList[i].second / mainTotal;
+						const double ms = (pct * 0.01) * refFrameMs;
+						const std::string sym = pdbSym.Resolve(rva);
+						appendf("  VegasShaders.dll+0x%06X  %5u samples (%5.2f%%, %5.3f ms/f)  [%s]%s\n",
+							(unsigned)rva, vsDriverList[i].second, pct, ms,
+							b < CpuSplit::kBucketCount ? CpuSplit::BucketNames[b] : "-", sym.c_str());
+					}
+					appendf("\n");
+				}
 			}
 
 			if (!sum.spikes.empty()) {
@@ -2373,6 +2578,7 @@ namespace DeepProbe {
 			auto in = std::make_shared<ReportInput>();
 			SnapshotEnvStats(st, st->device);
 			memcpy(&in->d, &st->d, sizeof(Counters));
+			memcpy(in->d.hookStats, HookTimer::Stats, sizeof(in->d.hookStats));
 			in->live = st->live;
 			in->final = final;
 			in->exactShaderGpu = st->exactShaderGpu;
@@ -2542,6 +2748,8 @@ namespace DeepProbe {
 			GpuTimer::ProbeActive = true;
 			CpuSplit::OnFrameBuckets = &OnCpuSplitBuckets;
 			EffectChain::OnStepCpu = &OnVsCpuStep;
+			HookTimer::Reset();
+			HookTimer::Active = true;
 			ScriptDepth = 0;
 			ScriptActive = ScriptHookOk;
 
@@ -2572,6 +2780,7 @@ namespace DeepProbe {
 
 			InCensusFrame = false;
 			ScriptActive = false;
+			HookTimer::Active = false;
 			EffectChain::OnStepCpu = nullptr;
 			CpuSplit::OnFrameBuckets = nullptr;
 			GpuTimer::OnSample = nullptr;

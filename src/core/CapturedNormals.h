@@ -37,6 +37,7 @@
 #include "GpuProfiler.h"	// UNOFFICIAL ShadowContrast step timer	// UNOFFICIAL 2026-10-29 lean hook: AfterStateBlock
 #include "RtCore.h"	// UNOFFICIAL 2026-11-15 RT master switches (RtCore::Gated: the grass records for the RT GI)
 #include "VmCoat.h"
+#include "HookTimer.h"
 
 namespace RtPathTrace { bool Replacing(); }	// UNOFFICIAL 2026-11-12 (core/RtPathTrace.h): the foliage records are written only while it is true
 
@@ -1597,6 +1598,7 @@ namespace CapturedNormals {
 	}
 
 	inline void BeforeDraw(IDirect3DDevice9* d) {
+		HookTimer::Scope _htCn(HookTimer::kCapturedNormalsBeforeDraw);
 		if (SharedDrawState::WatchingDepth && !SharedDrawState::DepthWrittenSinceCopy) {
 			DWORD zw = TRUE;
 			if (Tracked) zw = T.zWrite;

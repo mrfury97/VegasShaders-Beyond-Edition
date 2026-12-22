@@ -24,6 +24,7 @@
 #include "Occlusion.h"	// UNOFFICIAL 2026-11-29 occluded shadow casters
 #include "GpuDrivenWorld.h"
 #include "ShadowManagerInternal.h"
+#include "HookTimer.h"
 using namespace ShadowManagerInternal;
 
 // UNOFFICIAL 2026-11-04 (from Physically-Based-Reloaded ShadowManager::CastsIntoView, per cascade of the one walk) caster culling: the
@@ -94,6 +95,7 @@ namespace {
 }
 
 void ShadowManager::WalkSunCascades(unsigned mask) {
+	HookTimer::Scope _htWsc(HookTimer::kShadowWalkSunCascades);
 	for (int c = 0; c < 4; c++) SunCasters[c].clear();
 	WalkSunDynamic = false;
 	if (!mask) return;
@@ -149,6 +151,7 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 }
 
 void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
+	HookTimer::Scope _htCell(HookTimer::kShadowWalkSunCell);
 	if (!Cell || Cell->IsInterior()) return;
 
 	unsigned landMask = 0;

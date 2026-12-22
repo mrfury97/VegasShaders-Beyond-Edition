@@ -23,6 +23,7 @@
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean caster check and cube draws
 #include "GpuDrivenWorld.h"
 #include "OuterRingLod.h"
+#include "HookTimer.h"
 using namespace ShadowManagerInternal;
 
 namespace {
@@ -2465,6 +2466,7 @@ static bool DrawSunLayer(IDirect3DDevice9* Device, ShadowsExteriorEffect* Shadow
 }
 
 void ShadowManager::RenderShadowMaps() {
+	HookTimer::Scope _htSm(HookTimer::kShadowRenderShadowMaps);
 	// UNOFFICIAL 2026-11-29 Occlusion (core/Occlusion.h): the newest occluder grid moved to this frame's camera, before any shadow map (their
 	// casters are tested against it); the main view's gathering reuses it.
 	if (WorldSceneGraph && WorldSceneGraph->camera) Occlusion::BeginMain(WorldSceneGraph->camera);

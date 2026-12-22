@@ -23,6 +23,7 @@
 #include "../../core/IOWorker2.h"	// UNOFFICIAL 2026-10-20: second loading thread (its once-a-minute log line)
 #include "../../core/CpuSplit.h"	// UNOFFICIAL 2026-10-21: game update split (F10 profiling only)
 #include "../../core/DeepProbe.h"	// UNOFFICIAL 2026-11-21: Help > Performance probe... (full DLL/script/draw census)
+#include "../../core/HookTimer.h"	// Phase 0: zero-cost-when-off main-thread hook sub-timers
 #include "../../core/LeanHooks.h"	// UNOFFICIAL 2026-11-30 engine-cpu-2x: the LeanHooks master switch
 #include "../../core/ConstantFilter.h"
 #include "../../core/BoneMatrixBatch.h"	// UNOFFICIAL 2026-11-24 batched bone-matrix uploads
@@ -6383,6 +6384,7 @@ static bool IsWaterDepthPassOutsideFrustum(NiGeometry* geo) {
 }
 
 void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
+	HookTimer::Scope _htStd(HookTimer::kRenderPassStandardHook);
 	OnePassDepth::HookSeen = true;
 	if (OnePassDepth::InDepth) { DepthOnlyStandard(Pass, Arg2, Arg3, Arg4); return; }	// UNOFFICIAL LampsDepthFirst, step 1
 	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && gSkipWaterPlanarThisFrame && gWaterDepthCull.valid) {
@@ -6567,8 +6569,11 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 				}
 			}
 		}
-		if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
-		else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
+		{
+			HookTimer::ExcludeScope _htVanilla(_htStd);
+			if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
+			else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
+		}
 		if (appliedOuterClip) {
 			static constexpr float kZeroClip[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			TheRenderManager->device->SetPixelShaderConstantF(95, kZeroClip, 1);
@@ -6601,6 +6606,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 }
 
 void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
+	HookTimer::Scope _htSkin(HookTimer::kRenderPassSkinnedHook);
 	if (OnePassDepth::InDepth) { if (GpuTimer::Enabled) OnePassDepth::StatSkinned += 1; return; }	// UNOFFICIAL LampsDepthFirst: no depth step (step 2 draws it)
 #if NVR_TEST_TOOLS
 	LampsInOnePass::Census::Note(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL, diagnostic (F10 only)
@@ -6665,7 +6671,10 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	DeferredRenderer::BeforeDraw(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot), TheRenderManager->device);	// UNOFFICIAL 2026-11-14 fd-fixes: a blended draw takes the forward record
 	if (DeferredRenderer::SwappedFrom) RmaosDraw::AfterBind();
 	if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry, true, (int)ShaderSplit::CurrentContext);
-	RenderPassSkinned(Pass, Arg2, Arg3, Arg4);
+	{
+		HookTimer::ExcludeScope _htVanilla(_htSkin);
+		RenderPassSkinned(Pass, Arg2, Arg3, Arg4);
+	}
 	RestoreSkinHighlightMuteIfLeaked();	// UNOFFICIAL: guard against early return on null continuation partition buffer skipping PostGeometry
 	DeferredRenderer::AfterDraw(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot));	// UNOFFICIAL 2026-11-14 full deferred renderer: mark / count
 	DeferredTransparents::AfterDraw(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-11-15 forward+: mark / count

@@ -17,6 +17,7 @@
 #include "GpuProfiler.h"
 #include "ShadowPool.h"
 #include "PointShadowForward.h"
+#include "HookTimer.h"
 
 namespace ShadowAtlas {
 
@@ -166,6 +167,7 @@ namespace ShadowAtlas {
 		Update(d, LastLiveSlots);
 	}
 	inline void Update(IDirect3DDevice9* d, int liveSlots) {
+		HookTimer::Scope _htSa(HookTimer::kShadowAtlasUpdate);
 		if (!CompiledIn() || !Ensure(d)) return;
 		LastLiveSlots = liveSlots;
 		auto uv = [&](PointShadowForward::Slot& slot, UINT x, UINT y, UINT n) {
