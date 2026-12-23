@@ -153,17 +153,31 @@ namespace BlendedLayerFix {
 	}
 
 	inline bool IsGlassNamedGeometry(const NiGeometry* geometry, const BSShaderProperty* shade) {
-		if (geometry && geometry->m_pcName &&
-			(ContainsInsensitive(geometry->m_pcName, "glass") || ContainsInsensitive(geometry->m_pcName, "window") || ContainsInsensitive(geometry->m_pcName, "bottle")))
-			return true;
+		const char* gName = geometry ? geometry->m_pcName : nullptr;
+		const NiSourceTexture* diffuse = nullptr;
+		const char* dPath = nullptr;
 		if (shade && const_cast<BSShaderProperty*>(shade)->IsLightingProperty()) {
 			const auto* lighting = reinterpret_cast<const BSShaderPPLightingProperty*>(shade);
-			const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
-			if (diffuse && diffuse->ddsPath1 &&
-				(ContainsInsensitive(diffuse->ddsPath1, "glass") || ContainsInsensitive(diffuse->ddsPath1, "window") || ContainsInsensitive(diffuse->ddsPath1, "bottle")))
-				return true;
+			diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+			dPath = diffuse ? diffuse->ddsPath1 : nullptr;
 		}
-		return false;
+		// Phase 6: 1024-slot direct-mapped cache eliminates repeated case-insensitive substring scans in Rnd world draws (2nd).
+		struct GlassNameSlot { const NiGeometry* geo; const char* gName; const NiSourceTexture* diff; const char* dPath; UInt8 result; UInt8 valid; };
+		static GlassNameSlot sCache[1024] = {};
+		const UInt32 h = (UInt32)((((uintptr_t)geometry >> 4) ^ ((uintptr_t)diffuse >> 3)) * 2654435761u) >> 22;
+		GlassNameSlot& slot = sCache[h];
+		if (slot.valid && slot.geo == geometry && slot.gName == gName && slot.diff == diffuse && slot.dPath == dPath)
+			return slot.result != 0u;
+		bool isGlass = false;
+		if (gName &&
+			(ContainsInsensitive(gName, "glass") || ContainsInsensitive(gName, "window") || ContainsInsensitive(gName, "bottle"))) {
+			isGlass = true;
+		} else if (dPath &&
+			(ContainsInsensitive(dPath, "glass") || ContainsInsensitive(dPath, "window") || ContainsInsensitive(dPath, "bottle"))) {
+			isGlass = true;
+		}
+		slot = { geometry, gName, diffuse, dPath, (UInt8)(isGlass ? 1u : 0u), 1u };
+		return isGlass;
 	}
 
 	inline bool IsSurfaceOverlayPass(const NiGeometry* geometry, UInt16 passEnum, bool& outSuppressNoLightZWrite, bool& outTempDecalFlag) {

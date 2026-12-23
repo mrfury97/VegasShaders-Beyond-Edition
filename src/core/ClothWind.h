@@ -121,6 +121,24 @@ namespace ClothWind {
 		TexVerdict(std::pair<std::string, bool>&& from) : std::pair<std::string, bool>(std::move(from)) {}
 	};
 	inline std::unordered_map<const void*, TexVerdict> ByTexture;
+	// Phase 6: 2048-slot direct-mapped front cache for ByTexture lookups (ClassifyTexture / ForGeometry / MaterialWForLean).
+	struct ByTexFrontSlot { const void* tex; const char* path; UInt32 gen; UInt8 cloth; UInt8 known; };
+	inline ByTexFrontSlot ByTexFront[2048] = {};
+	inline UInt32 ByTexFrontGen = 1u;
+	inline void InvalidateByTexFront() {
+		if (++ByTexFrontGen == 0u) { memset(ByTexFront, 0, sizeof(ByTexFront)); ByTexFrontGen = 1u; }
+	}
+	inline bool IsKnownClothTextureFast(const NiSourceTexture* diffuse) {
+		if (!diffuse) return false;
+		ByTexFrontSlot& slot = ByTexFront[((UInt32)(((uintptr_t)diffuse >> 4) * 2654435761u)) >> 21];
+		if (slot.gen == ByTexFrontGen && slot.tex == diffuse && slot.path == diffuse->ddsPath1)
+			return slot.known && slot.cloth;
+		auto it = ByTexture.find(diffuse);
+		const bool known = (it != ByTexture.end());
+		const bool cloth = known && it->second.second;
+		slot = { diffuse, diffuse->ddsPath1, ByTexFrontGen, (UInt8)(cloth ? 1u : 0u), (UInt8)(known ? 1u : 0u) };
+		return cloth;
+	}
 	inline float WorldDir[3] = { 1.0f, 0.0f, 0.0f };
 	inline float Phase[4] = {};			// main wave, gust, flutter 1, flutter 2 (cycles, wrapped)
 	inline double Cycles[4] = {};		// the same, integrated, plus the rate each runs at now (cycles per second)
@@ -273,12 +291,18 @@ namespace ClothWind {
 	}
 	inline bool ClassifyTexture(const NiSourceTexture* diffuse) {
 		if (!diffuse || !diffuse->ddsPath1) return false;
+		ByTexFrontSlot& fslot = ByTexFront[((UInt32)(((uintptr_t)diffuse >> 4) * 2654435761u)) >> 21];
+		if (fslot.gen == ByTexFrontGen && fslot.tex == diffuse && fslot.path == diffuse->ddsPath1 && fslot.known)
+			return fslot.cloth != 0u;
 		auto known = ByTexture.find(diffuse);
-		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1))
+		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1)) {
+			fslot = { diffuse, diffuse->ddsPath1, ByTexFrontGen, (UInt8)(known->second.second ? 1u : 0u), 1u };
 			return known->second.second;
-		if (ByTexture.size() >= 4096) ByTexture.clear();
+		}
+		if (ByTexture.size() >= 4096) { ByTexture.clear(); InvalidateByTexFront(); }
 		const bool cloth = IsClothTexture(diffuse->ddsPath1);
 		ByTexture[diffuse] = { std::string(diffuse->ddsPath1), cloth };
+		fslot = { diffuse, diffuse->ddsPath1, ByTexFrontGen, (UInt8)(cloth ? 1u : 0u), 1u };
 		return cloth;
 	}
 	// The FILE name's words name a body part (ExcludeParts: a hat or gloves sharing the garment's folder, a body's skin).
@@ -1270,7 +1294,7 @@ namespace ClothWind {
 				try { text = TheSettingManager->Config.DefaultConfig.at("_Shaders").at("Cloth").at("Main").at(key).as_string(); }
 				catch (...) {}
 			}
-			if (from != text) { from = text; SplitList(text.c_str(), out); ByTexture.clear(); }
+			if (from != text) { from = text; SplitList(text.c_str(), out); ByTexture.clear(); InvalidateByTexFront(); }
 		};
 		readList("Keywords", WordsFrom, Words, "cape,cloak,duster,flag,banner,curtain,drape,tarp,poncho,robe,scarf,tent");
 		readList("Exclude", ExcludeFrom, Excluded, nullptr);
@@ -1560,8 +1584,9 @@ namespace ClothWind {
 		// (UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): on, the path compared once per texture per RenderHook call, LeanHooks.h TexSame)
 		if (known != ByTexture.end() && (LeanHooks::On ? LeanHooks::TexSame(known->second.Tag, known->second.first, diffuse->ddsPath1) : known->second.first == diffuse->ddsPath1)) cloth = known->second.second;
 		else {
-			if (ByTexture.size() >= 4096) ByTexture.clear();	// 2026-10-17: entries are per texture object and were never dropped; the answer is worked out again on demand (same result)
+			if (ByTexture.size() >= 4096) { ByTexture.clear(); InvalidateByTexFront(); }	// 2026-10-17: entries are per texture object and were never dropped; the answer is worked out again on demand (same result)
 			cloth = IsClothTexture(diffuse->ddsPath1); ByTexture[diffuse] = { std::string(diffuse->ddsPath1), cloth };
+			InvalidateByTexFront();
 			if (cloth || (S.LogMatches && (skinned || LooksLikeCloth(diffuse->ddsPath1)))) {
 				const NiGeometryData* gd = geometry->geomData;
 				Logger::Log("Cloth wind: %s %s (%s '%s', %u vertices%s)", cloth ? "CLOTH" : "not cloth:", diffuse->ddsPath1, skinned ? "skinned" : "static",

@@ -3887,6 +3887,28 @@ namespace {
 		return 0u;
 	}
 
+	// Phase 6: detect BSFaceGenNiNode ancestors so custom/modded NPC head meshes (even without "FaceGen*" name)
+	// stay on D3D9 for CPU facial morphing/lip-sync while static SkinShader body/arm/hand meshes can claim into GDW.
+	bool HasFaceGenNodeAncestor(const NiGeometry* g) {
+		if (!g) return false;
+		static const NiRTTI* sFaceGenNodeRtti = nullptr;
+		const NiNode* cur = g->m_parent;
+		for (int depth = 0; cur && (uintptr_t)cur >= 0x10000u && depth < 6; depth++, cur = cur->m_parent) {
+			const NiRTTI* r = cur->GetRTTI();
+			if (sFaceGenNodeRtti) {
+				for (; r; r = r->parent) if (r == sFaceGenNodeRtti) return true;
+			} else {
+				for (; r; r = r->parent) {
+					if (r->name && std::strcmp(r->name, "BSFaceGenNiNode") == 0) {
+						sFaceGenNodeRtti = r;
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass, bool isSkinShader = false, bool skipSkinSpec = false, bool isParallaxShader = false) {
 		if (!g || !prop) return;
 		const FoldFog::PassArrayView* pa = (const FoldFog::PassArrayView*)prop->pRenderPassArray;
@@ -4298,9 +4320,12 @@ namespace {
 			DeferredSkin::Refresh();
 			const SkinShaders* skinSh = TheShaderManager ? TheShaderManager->Shaders.Skin : nullptr;
 			const BSShaderProperty* sp0 = (const BSShaderProperty*)prop;
+			// Phase 6: allow static-VB skinned SkinShader body/arm/hand meshes carrying FaceGen (0x400) for fg0/fg1
+			// skin-tone tinting; facial meshes (FaceGen*, BSFaceGenNiNode, VOLATILE, controller, D3DUSAGE_DYNAMIC) are
+			// rejected immediately below by IsCpuMorphedGeometry and GetOrUploadMesh.
 			skinAllowed = DeferredSkin::Live && DeferredRenderer::GBufferV2() &&
 				skinSh && skinSh->Active() && skinSh->DebugView == 0 &&
-				sp0 && (sp0->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) == 0u &&
+				sp0 && (sp0->ulFlags[0] & BSShaderProperty::Hair) == 0u &&
 				(sp0->ulFlags[0] & (1u << BSSP_DYNAMIC_DECAL)) == 0u &&
 				(sp0->ulFlags[0] & (1u << BSSP_DECAL)) == 0u;
 		}
@@ -4356,12 +4381,19 @@ namespace {
 		if (isDynDecal || (isSkinned && hasDecal)) return FailPass(FbDecal);
 		const bool isStaticDecal = !isSkinned && hasDecal;
 		if (wantParallax && (isSkinned || isStaticDecal)) return FailPass(FbParallax);
-		// Keep CPU-morphed FaceGen / VOLATILE / FaceGen* sub-meshes (lip-sync, blinking, expressions) on D3D9.
-		if (GpuWorldEligibility::IsCpuMorphedGeometry(curFl0, gd->m_usDirtyFlags, g->m_pcName))
+		// Keep CPU-morphed FaceGen / VOLATILE / FaceGen* / BSFaceGenNiNode sub-meshes (lip-sync, blinking, expressions) on D3D9,
+		// while allowing static-VB skinned SkinShader body/arm/hand meshes that use FaceGen (0x400) only for fg0/fg1 tinting.
+		const bool allowFaceGenSkinTint = isSkinShader && isSkinned;
+		const bool underFaceGenNode = (allowFaceGenSkinTint && (curFl0 & BSShaderProperty::FaceGen) != 0u)
+			? HasFaceGenNodeAncestor(g)
+			: false;
+		if (GpuWorldEligibility::IsCpuMorphedGeometry(curFl0, gd->m_usDirtyFlags, g->m_pcName,
+			allowFaceGenSkinTint, underFaceGenNode, g->m_controller != nullptr))
 			return FailPass(FbOtherFlags);
 		UInt32 otherSkip0 = isSkinned
 			? (kOtherSkipFlags0 & ~0x00000002u)
 			: (kOtherSkipFlags0 & ~BSShaderProperty::Model_Space_Normals);
+		if (allowFaceGenSkinTint) otherSkip0 &= ~BSShaderProperty::FaceGen;
 		if (shaderVt == kVtblShadowLight || shaderVt == kVtblParallaxShader) otherSkip0 &= ~0x00000008u; // opaque Vertex_Alpha (!ALPHA_BLEND_MASK && fAlpha>=0.999)
 		if (fl0 & otherSkip0) {
 			const UInt32 hit0 = fl0 & otherSkip0;
@@ -4511,7 +4543,9 @@ namespace {
 		const bool useEnvMap = !isSkinShader && isEnvMapped && matInfo.envLive && (!hasRmaos || !matInfo.rmaosMetalFromMap);
 		UINT envCubeSlot = 0u;
 		bool wantsLegacyEnv = false;
-		if (!isSkinShader && isEnvMapped && !hasRmaos && !useEnvMap && !isSkinned && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
+		// Phase 6: GW_MAT_LEGACY_ENV in GpuWorld.frag is 100% world-space (matches EnvTemplate.hlsl SKIN),
+		// so skinned chrome/metal/sunglasses meshes can also absorb their 0x248 BSSM_2x_ENVMAP pass into GDW.
+		if (!isSkinShader && isEnvMapped && !hasRmaos && !useEnvMap && sBindlessCubeReady && !EyeMesh::Is(pp) && tex[4] && *tex[4]) {
 			wantsLegacyEnv = RegisterCubeSourceTexture(*tex[4], envCubeSlot);
 		}
 		const bool isFaceGen = isSkinShader && ((fl0 & BSShaderProperty::FaceGen) != 0u);

@@ -117,10 +117,20 @@ namespace GpuWorldEligibility {
 		return -1;
 	}
 
-	// Reject CPU-morphed geometry (FaceGen lip-sync/blinking/expressions, VOLATILE buffers, FaceGen* sub-meshes)
-	// so static sMeshCache never freezes animated vertices on D3D9-owned facial meshes.
-	inline bool IsCpuMorphedGeometry(uint32_t shadeFl0, uint16_t dirtyFlags, const char* geomName) noexcept {
-		if ((shadeFl0 & 0x00000400u) != 0u) return true;          // BSShaderProperty::FaceGen
+	// Reject CPU-morphed geometry (FaceGen lip-sync/blinking/expressions, VOLATILE buffers, FaceGen* sub-meshes,
+	// BSFaceGenNiNode children, and animated-controller FaceGen meshes) so static sMeshCache never freezes animated
+	// vertices on D3D9-owned facial meshes.
+	// Phase 6: bone-skinned SkinShader body/arm/hand meshes (e.g. Arms:0, LeftHand01) carry BSShaderProperty::FaceGen
+	// (0x400) solely for fg0/fg1 skin-tone tint maps (static VBs, not under BSFaceGenNiNode, not FaceGen*, no morph
+	// controller, and GetOrUploadMesh still rejects D3DUSAGE_DYNAMIC VBs).
+	inline bool IsCpuMorphedGeometry(
+		uint32_t shadeFl0,
+		uint16_t dirtyFlags,
+		const char* geomName,
+		bool allowFaceGenSkinTint = false,
+		bool underFaceGenNode = false,
+		bool hasController = false) noexcept {
+		if (underFaceGenNode) return true;
 		if ((dirtyFlags & 0x7000u) == 0x2000u) return true;        // NiGeometryData::VOLATILE consistency
 		if (geomName) {
 			static constexpr char kPrefix[] = "facegen";
@@ -131,6 +141,9 @@ namespace GpuWorldEligibility {
 				if (c != static_cast<unsigned char>(kPrefix[i])) { match = false; break; }
 			}
 			if (match) return true;
+		}
+		if ((shadeFl0 & 0x00000400u) != 0u) {                      // BSShaderProperty::FaceGen
+			if (!allowFaceGenSkinTint || hasController) return true;
 		}
 		return false;
 	}

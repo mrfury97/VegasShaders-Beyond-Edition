@@ -5991,8 +5991,7 @@ static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHi
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
 		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
 		if (diffuse) {
-			auto cloth = ClothWind::ByTexture.find(diffuse);
-			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) materialClass = 3.0f;
+			if (ClothWind::IsKnownClothTextureFast(diffuse)) materialClass = 3.0f;
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}
@@ -6139,8 +6138,7 @@ static bool MaterialWForToday(const void* Pass, float& w, bool inSpan) {
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
 		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
 		if (diffuse) {
-			auto cloth = ClothWind::ByTexture.find(diffuse);
-			if (cloth != ClothWind::ByTexture.end() && cloth->second.second) materialClass = 3.0f;
+			if (ClothWind::IsKnownClothTextureFast(diffuse)) materialClass = 3.0f;
 			else if (!geometry->skinInstance && (PlantPass(geometry) || TreeFoliagePass(diffuse))) materialClass = 5.0f;
 		}
 	}

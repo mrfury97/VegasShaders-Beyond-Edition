@@ -2062,7 +2062,13 @@ static void TestPhaseCSkinEligibility() {
 	CHECK(IsSkinCompanionPass(0x132u, false) && IsSkinCompanionPass(0x149u, false), "DIFFUSE passes skipped");
 	CHECK(!IsSkinCompanionPass(0x15Du, false) && IsSkinCompanionPass(0x15Du, true), "specular obeys MuteGameHighlights");
 	CHECK(!IsSkinCompanionPass(0x107u, true), "base pass not companion");
-	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "Arms01"), "FaceGen flag rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "Arms01"), "FaceGen flag rejected on non-SkinShader");
+	CHECK(!IsCpuMorphedGeometry(0x00000400u, 0x0000u, "Arms01", true, false, false), "Phase 6: static SkinShader Arms01 body tint allowed");
+	CHECK(!IsCpuMorphedGeometry(0x00000400u, 0x4000u, "LeftHand01", true, false, false), "Phase 6: static SkinShader LeftHand01 body tint allowed");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "FaceGenFace", true, false, false), "Phase 6: FaceGenFace name still rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "CustomHead", true, true, false), "Phase 6: BSFaceGenNiNode child rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "CustomHead", true, false, true), "Phase 6: FaceGen mesh with controller rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x2000u, "Arms01", true, false, false), "Phase 6: VOLATILE Arms01 still rejected");
 	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x2000u, "CustomHead"), "VOLATILE dirtyFlags rejected");
 	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x0000u, "FaceGenMouth"), "FaceGenMouth name rejected");
 	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x0000u, "facegenface"), "facegenface case-insensitive rejected");

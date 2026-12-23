@@ -40,8 +40,19 @@ namespace FlashlightDeferred {
 		else if (LeanHooks::Sample(LeanHooks::CheckSpirv)) LeanHooks::Count(LeanHooks::CheckSpirv, SpirvHas == DxvkCompute::HasSpirv("FlashlightDeferred"));
 		return SpirvHas;
 	}
+	inline unsigned CanRunFrame = 0;
+	inline bool CanRunValid = false, CanRunCached = false;
 	inline bool ComputeCanRun() {
-		return !ComputeFailed && DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9("FlashlightDeferred") &&
+		if (ComputeFailed) return false;
+		if (LeanHooks::On && TheFrameRateManager && LeanHooks::OnFrameThread()) {
+			const unsigned frame = (unsigned)TheFrameRateManager->FrameNumber;
+			if (CanRunValid && frame == CanRunFrame) return CanRunCached;
+			CanRunCached = DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9("FlashlightDeferred") && SpirvPresent();
+			CanRunFrame = frame;
+			CanRunValid = true;
+			return CanRunCached;
+		}
+		return DxvkCompute::PassesOnRect() && !DxvkCompute::KeptOnD3D9("FlashlightDeferred") &&
 			SpirvPresent();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): was DxvkCompute::HasSpirv("FlashlightDeferred"), which SpirvPresent calls while off
 	}
 	// Set up to draw: the effect and its deferred mode on, the G-buffer compiled in, and the compute pass ready.
