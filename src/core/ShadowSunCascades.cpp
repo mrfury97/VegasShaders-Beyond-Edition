@@ -23,6 +23,7 @@
 #include "GpuProfiler.h"
 #include "Occlusion.h"	// UNOFFICIAL 2026-11-29 occluded shadow casters
 #include "GpuDrivenWorld.h"
+#include "Ring0World.h"
 #include "ShadowManagerInternal.h"
 #include "HookTimer.h"
 using namespace ShadowManagerInternal;
@@ -94,6 +95,25 @@ namespace {
 	float SunMinRadius[4] = {};
 	float SunMinRadiusMax = 0.0f;
 	bool  SunMinRadiusAny = false;
+	float SunFarActorDistSq = 0.0f;
+	float SunCamPos[3] = {};
+
+	// Phase 8: inline sphere-vs-active-planes frustum check (replaces out-of-line NiBound::WithinFrustum + WhichSide).
+	__forceinline bool SphereInFrustumFast(const NiBound* bound, const NiFrustumPlanes* planes) {
+		if (!bound || !planes) return true;
+		const float cx = bound->Center.x, cy = bound->Center.y, cz = bound->Center.z;
+		const float negR = -bound->Radius;
+		UInt32 active = planes->ActivePlanes;
+		while (active) {
+			unsigned long p = 0;
+			_BitScanForward(&p, active);
+			active &= active - 1u;
+			const NiPlane& pl = planes->CullingPlanes[p];
+			if (pl.Normal.x * cx + pl.Normal.y * cy + pl.Normal.z * cz - pl.Constant < negR)
+				return false;
+		}
+		return true;
+	}
 
 	// Conservative world AABB vs active NiFrustumPlanes test (matches NiBound::WhichSide sign convention).
 	inline bool CellBoxInFrustum(const NiFrustumPlanes* planes, float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
@@ -120,6 +140,15 @@ void ShadowManager::WalkSunCascades(unsigned mask) {
 
 	SunMinRadiusMax = 0.0f;
 	SunMinRadiusAny = false;
+	const float farActorDist = TheSettingManager ? TheSettingManager->GetSettingF("Main.Main.ReducedQuality", "FarActorShadowDist") : 0.0f;
+	SunFarActorDistSq = (farActorDist > 0.0f) ? (farActorDist * farActorDist) : 0.0f;
+	if (TheRenderManager) {
+		SunCamPos[0] = TheRenderManager->CameraPosition.x;
+		SunCamPos[1] = TheRenderManager->CameraPosition.y;
+		SunCamPos[2] = TheRenderManager->CameraPosition.z;
+	} else {
+		SunCamPos[0] = SunCamPos[1] = SunCamPos[2] = 0.0f;
+	}
 	for (int k = 0; k < 256; k++) SunFormKindMask[k] = 0u;
 	for (unsigned rest = mask, c; rest; ) {
 		rest = ForEachSunCascade(rest, c);
@@ -211,9 +240,9 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 #endif
 	}
 
-	bool bypassRing0 = GpuDrivenWorld::IsRing0SunShadowActive();
+	bool bypassRing0 = GpuDrivenWorld::IsRing0SunShadowActive() && (Ring0World::WholeRefCount() > 0u);
 #if NVR_TEST_TOOLS
-	if (OrthoProbe::Recording || SunShadowStats::Current) bypassRing0 = false;
+	if (OrthoProbe::Recording || SunShadowStats::Current || SunVerifyActive) bypassRing0 = false;
 #endif
 	for (TList<TESObjectREFR>::Entry* entry = &Cell->objectList.First; entry; entry = entry->next) {
 		if (entry->next) {
@@ -228,12 +257,27 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		// Check Ring-0 whole-ref bypass BEFORE ref->GetNode() to avoid cold renderData/NiNode DRAM chases on bypassed statics.
 		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection ||
 			rft == TESForm::FormType::kFormType_MoveableStatic) &&
-			GpuDrivenWorld::IsRing0SunShadowBypassedRef(ref)) {
+			Ring0World::IsWholeRefRetained(ref)) {
 			continue;
 		}
 		NiNode* const refNode = ref->GetNode();
 		if (!refNode || (refNode->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) continue;
 		const NiBound* const refBound = refNode->GetWorldBound();
+		const bool isActor = (rft == TESForm::FormType::kFormType_NPC || rft == TESForm::FormType::kFormType_Creature ||
+			rft == TESForm::FormType::kFormType_LeveledCreature);
+		if (isActor && refBound && (candMask & (1u << MapFar)) && !SunVerifyActive) {
+			// Phase 8: drop tiny critters (< 24u) and very distant actors (> FarActorShadowDist) from Cascade 2 (MapFar).
+			if (refBound->Radius < 24.0f) {
+				candMask &= ~(1u << MapFar);
+			} else if (SunFarActorDistSq > 0.0f) {
+				const float dx = refBound->Center.x - SunCamPos[0];
+				const float dy = refBound->Center.y - SunCamPos[1];
+				const float dz = refBound->Center.z - SunCamPos[2];
+				if (dx * dx + dy * dy + dz * dz > SunFarActorDistSq)
+					candMask &= ~(1u << MapFar);
+			}
+			if (!candMask) continue;
+		}
 		if (SunMinRadiusAny && refBound) {
 			const float r = refBound->Radius;
 			if (r < SunMinRadiusMax) {
@@ -247,7 +291,7 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		unsigned inMask = 0;
 		for (unsigned rest = candMask, c; rest; ) {
 			rest = ForEachSunCascade(rest, c);
-			if (refNode->WithinFrustum(SunPlanes[c])) inMask |= 1u << c;
+			if (SphereInFrustumFast(refBound, SunPlanes[c])) inMask |= 1u << c;
 		}
 		if (!inMask) continue;
 		inMask = SunCastMask(refBound, inMask);	// UNOFFICIAL 2026-11-04 CasterCulling
@@ -258,8 +302,10 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		OrthoProbe::CurrentRef = ref;
 #endif
 		WalkSunDynamic = RefMovesByKind(ref, refNode, false);
-		WalkSunIsTree = ref->baseForm->formType == TESForm::FormType::kFormType_Tree;
+		WalkSunIsTree = rft == TESForm::FormType::kFormType_Tree;
+		WalkSunIsActor = isActor;
 		WalkSunChildren(refNode, inMask, false, false);
+		WalkSunIsActor = false;
 		WalkSunIsTree = false;
 		WalkSunDynamic = false;
 #if NVR_TEST_TOOLS
@@ -293,6 +339,11 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 		if (object->IsGeometry()) WalkSunObject(object, m, lodLand);
 		else pending.emplace_back(object, m);
 	};
+	if (!Root->IsGeometry()) {
+		if ((Root->m_flags & NiAVObject::NiFlags::APP_CULLED) != 0) return;
+		mask = bigEnoughBound(checkMinRadius ? Root->GetWorldBound() : nullptr, mask);
+		if (!mask) return;
+	}
 	queueOrTake(Root, mask, isLand && isLOD);
 
 	while (!pending.empty()) {
@@ -303,8 +354,6 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 		if (object == nullptr) continue;
 		NiNode* node = object->IsNiNode();
 		if (!node || (node->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling containers
-		m = bigEnoughBound(checkMinRadius ? node->GetWorldBound() : nullptr, m);
-		if (!m) continue;
 
 		if (node->IsKindOf<NiSwitchNode>()) {
 			// NiSwitchNode - only the active child (if there is one) goes to the shadow map.
@@ -315,7 +364,9 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			NiAVObject* active = node->m_children.data[switchNode->m_iIndex];
 			if (!active || (skipLoadedLod && IsLodInLoadedCells(active)) || (outerLodR > 0.0f && IsLodInOuterRadius(active, outerLodR)))
 				continue;
-			queueOrTake(active, m, false);
+			unsigned am = bigEnoughBound(checkMinRadius ? active->GetWorldBound() : nullptr, m);
+			if (!am) continue;
+			queueOrTake(active, am, false);
 			continue;
 		}
 
@@ -327,6 +378,11 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 				_mm_prefetch((const char*)children[i + 1]->m_kWorldBound, _MM_HINT_T0);
 			NiAVObject* child = children[i];
 			if (!child || (child->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling children
+			// Phase 8: skip empty leaf NiNodes (e.g. ~40+ unused skeleton finger/toe/twist bones per NPC) before bound/frustum checks.
+			if (!child->IsGeometry()) {
+				NiNode* cn = child->IsNiNode();
+				if (!cn || cn->m_children.end <= 0) continue;
+			}
 			NiBound* childBound = child->GetWorldBound();
 			unsigned cm = bigEnoughBound(childBound, m);
 			if (!cm) continue;
@@ -342,7 +398,7 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			}
 			else {
 				unsigned in = 0;
-				for (unsigned t = cm, c; t; ) { t = ForEachSunCascade(t, c); if (childBound && childBound->WithinFrustum(SunPlanes[c])) in |= 1u << c; }
+				for (unsigned t = cm, c; t; ) { t = ForEachSunCascade(t, c); if (childBound && SphereInFrustumFast(childBound, SunPlanes[c])) in |= 1u << c; }
 				cm = in;
 			}
 			if (!cm) continue;
@@ -364,6 +420,20 @@ void ShadowManager::WalkSunObject(NiAVObject* Object, unsigned mask, bool isLODL
 	auto* geo = static_cast<NiGeometry*>(Object);
 	if (geo->shader == nullptr || !CheckShaderFlags(geo)) return;	// as in AccumObject
 	if (IsExplodedShadowCaster(geo, isLODLand || AccumulatingLand)) return;
+	if (WalkSunIsActor && !SunVerifyActive) {
+		// Phase 8: internal facial sub-parts (eyes/teeth/tongue/mouth) sit inside the skull and never cast visible exterior sun shadows.
+		if (geo->m_pcName && strncmp(geo->m_pcName, "FaceGen", 7) == 0) {
+			const char* sub = geo->m_pcName + 7;
+			if (strncmp(sub, "Eye", 3) == 0 || strncmp(sub, "Teeth", 5) == 0 ||
+				strncmp(sub, "Tongue", 6) == 0 || strncmp(sub, "Mouth", 5) == 0)
+				return;
+		}
+		// Phase 8: drop tiny < 10u non-body actor accessories from Cascade 2 (MapFar) while keeping full body/head/hair/hat/weapon silhouette.
+		if ((mask & (1u << MapFar)) && geo->m_kWorldBound && geo->m_kWorldBound->Radius < 10.0f) {
+			mask &= ~(1u << MapFar);
+			if (!mask) return;
+		}
+	}
 #if NVR_TEST_TOOLS
 	OrthoProbe::NoteGeometry(geo);
 #endif

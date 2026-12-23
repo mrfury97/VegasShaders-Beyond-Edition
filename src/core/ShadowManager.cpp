@@ -2786,6 +2786,7 @@ void ShadowManager::RenderShadowMaps() {
 			const unsigned cacheMaxAge = (unsigned)max(TheSettingManager->GetSettingI("Main.Main.ReducedQuality", "SunCacheMaxAge"), 1);
 			const float cacheMoveShare = max(TheSettingManager->GetSettingF("Main.Main.ReducedQuality", "SunCacheMoveShare"), 0.0f);
 			const bool cachedDistant = (TheSettingManager->SettingsMain.Main.CachedDistantShadows || byChange) && !staggered;
+			const unsigned farMoverInterval = (unsigned)std::clamp(TheSettingManager->GetSettingI("Main.Main.ReducedQuality", "FarMoverShadowInterval"), 1, 8);
 			const bool captureStaticOld = fx->DeferredCapturePending && !fx->ShadowAtlasSurfaceMSAA && fx->ShadowAtlasOldSurface;
 			if (captureStaticOld || (SunFadeDeferred::Fading && fx->ShadowDynamicNeedsClear)) ForceAllCascades = true;
 			// UNOFFICIAL 2026-10-31 SunLayers (DrawSunLayer above): the middle and far cascades from a kept static layer + a per-frame overlay
@@ -2802,6 +2803,9 @@ void ShadowManager::RenderShadowMaps() {
 			const bool leanDraws = fx->Settings.Exteriors.SunLeanDraws;	// RenderPass::Lean around the new path's draws
 #if NVR_TEST_TOOLS
 			const int verify = fx->Settings.Exteriors.SunVerify;
+			SunVerifyActive = (verify != 0);
+#else
+			SunVerifyActive = false;
 #endif
 			// UNOFFICIAL 2026-10-27 displacement shadows (DisplaceShadows.h): from here to EndCascades the cell land near the camera is
 			// sorted into the displaced land's pass.
@@ -2992,13 +2996,23 @@ void ShadowManager::RenderShadowMaps() {
 					sOuterCasterGen[i] = OuterRingLod::GetCasterGeneration();
 					sOuterShadowFrame[i] = FrameCounter;
 					sPrevOuterActive[i] = outerActiveNow;
+					CascadeMoverAge[i] = 0u;
 					SunStats.Scheduled[i]++;
 				}
-				else if (cachedCascade && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
-					update = true;
-					SunStats.ForCharacters[i]++;
-					cascadeWhy[i] = "character";
-					if (byChange) SunCacheReasons[i][3]++;
+				else if (cachedCascade) {
+					// Phase 8: cap mover-only refreshes of Cascade 2 (MapFar, ~16-45 m) to every FarMoverShadowInterval frames
+					// while camera moves/turns, sun steps, outer-grid changes, and scheduled refreshes still fire immediately.
+					const bool allowMoverRefresh = (i != MapFar) || (CascadeMoverAge[i] + 1u >= farMoverInterval);
+					if (allowMoverRefresh && (CascadeHadMover[i] || MoversInCascade(i, sm, innerDepth))) {
+						update = true;
+						CascadeMoverAge[i] = 0u;
+						SunStats.ForCharacters[i]++;
+						cascadeWhy[i] = "character";
+						if (byChange) SunCacheReasons[i][3]++;
+					}
+					else if (i == MapFar) {
+						CascadeMoverAge[i]++;
+					}
 				}
 				if (byChange && cachedCascade) { if (update) CascadeAge[i] = 0; else { CascadeAge[i]++; SunCacheReasons[i][4]++; } }
 				if (update) {
@@ -4011,6 +4025,7 @@ void ShadowManager::BlurShadowAtlas(unsigned cascadeMask) {
 
 void ShadowManager::OnDeviceLost() {
 	SunLayers::OnDeviceLost();
+	memset(CascadeMoverAge, 0, sizeof(CascadeMoverAge));
 	for (const ShadowPool::Cube& c : ShadowPool::Cubes) StaticCubeSerials.erase(c.texture);
 	ShadowPool::Release();
 	ShadowPool::Failed = false;

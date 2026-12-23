@@ -129,6 +129,7 @@ public:
 	D3DXVECTOR3				CascadeRefreshForward[4] = {};
 	D3DXVECTOR3				CascadeRefreshSun[4] = {};
 	unsigned				CascadeAge[4] = {};
+	unsigned				CascadeMoverAge[4] = {};
 	unsigned				SunCacheReasons[4][5] = {};	// per cascade: age, sun, moved, character, kept
 	float					MoverShadowStretch = 0.0f;
 	// UNOFFICIAL optional contact-hardening sun shadows (Shaders/Includes/Shadow.hlsl, SampleShadowAtlasContact; compiled

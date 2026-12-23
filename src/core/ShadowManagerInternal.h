@@ -6,6 +6,8 @@
 namespace ShadowManagerInternal {
 inline bool AccumulatingLand = false;
 inline bool WalkSunIsTree = false;
+inline bool WalkSunIsActor = false;
+inline bool SunVerifyActive = false;
 inline TESObjectREFR* LayerAccumRef = nullptr;
 inline const std::unordered_set<const void*>* LayerOverlayRefs = nullptr;
 inline bool LayerTreesMoving = true;

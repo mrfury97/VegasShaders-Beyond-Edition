@@ -502,6 +502,10 @@ namespace Ring0World {
 		return detail::sWholeNodeMap.Count();
 	}
 
+	inline uint32_t WholeRefCount() noexcept {
+		return detail::sWholeRefMap.Count();
+	}
+
 	inline bool IsWholeNodeRetained(const void* fadeNode) noexcept {
 		return fadeNode != nullptr && detail::sWholeNodeMap.Find(fadeNode) != nullptr;
 	}
