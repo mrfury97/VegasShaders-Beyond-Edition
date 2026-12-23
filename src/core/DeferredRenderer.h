@@ -114,20 +114,22 @@ namespace DeferredRenderer {
 	constexpr unsigned kSlots = 32768;	// (a power of two: the hash masks with kSlots - 1)
 	static_assert((kSlots & (kSlots - 1)) == 0, "kSlots must be a power of two");
 	inline unsigned long long StatMarkFailed = 0;
-	inline const void* Key[kSlots] = {};
-	inline UInt32 Frame[kSlots] = {};
-	inline bool Plain[kSlots] = {};		// the object's base record has no SPECULAR (see Skip)
+	// Phase 5: interleaved slot keeps key, frame tag, and plain flag in one cache line (vs 3 separate arrays across 288 KB).
+	struct MarkSlot { const void* key; UInt32 frame; bool plain; };
+	inline MarkSlot Slots[kSlots] = {};
 	inline bool* PlainOf = nullptr;		// (Marked: the slot found)
 	inline bool Marked(const void* geometry, bool insert) {
 		unsigned h = (unsigned)(((uintptr_t)geometry >> 4) * 2654435761u) & (kSlots - 1);
 		for (unsigned probe = 0; probe < 64; probe++, h = (h + 1) & (kSlots - 1)) {
-			if (Frame[h] == FrameId && Key[h] == geometry) { PlainOf = &Plain[h]; return true; }
-			if (Frame[h] != FrameId) {
-				if (!insert) return false;
-				Key[h] = geometry; Frame[h] = FrameId; Plain[h] = false;
-				PlainOf = &Plain[h];
-				return true;
+			MarkSlot& s = Slots[h];
+			if (s.frame == FrameId) {
+				if (s.key == geometry) { PlainOf = &s.plain; return true; }
+				continue;
 			}
+			if (!insert) return false;
+			s.key = geometry; s.frame = FrameId; s.plain = false;
+			PlainOf = &s.plain;
+			return true;
 		}
 		if (insert) StatMarkFailed++;	// (2026-11-16) a mark that failed (not a lookup that found nothing)
 		return false;	// table full: the object keeps its passes (drawn twice is wrong, so: not marked = its lamp passes drawn AND lit by the pass;

@@ -1118,6 +1118,22 @@ namespace ClothWind {
 	inline std::unordered_map<std::string, Verdict> Verdicts;		// texture | shape | vertices
 	struct VerdictRef { UInt16 vertices = 0; const void* texture = nullptr; Verdict* v = nullptr; };
 	inline std::unordered_map<const void*, VerdictRef> VerdictOfData;	// per NiGeometryData: its entry above
+	// Phase 5: 2048-slot direct-mapped front cache for hot shadow/world VerdictOfData lookups.
+	struct VerdictFrontSlot { const void* gd; Verdict* v; UInt32 gen; };
+	inline VerdictFrontSlot VerdictFront[2048] = {};
+	inline UInt32 VerdictFrontGen = 1u;
+	inline void InvalidateVerdictFront() {
+		if (++VerdictFrontGen == 0u) { memset(VerdictFront, 0, sizeof(VerdictFront)); VerdictFrontGen = 1u; }
+	}
+	inline Verdict* LookupCachedVerdict(const void* gd) {
+		if (!gd) return nullptr;
+		VerdictFrontSlot& slot = VerdictFront[((UInt32)(((uintptr_t)gd >> 4) * 2654435761u)) >> 21];
+		if (slot.gen == VerdictFrontGen && slot.gd == gd) return slot.v;
+		auto it = VerdictOfData.find(gd);
+		Verdict* v = (it != VerdictOfData.end()) ? it->second.v : nullptr;
+		slot = { gd, v, VerdictFrontGen };
+		return v;
+	}
 	inline UInt32 AutoLogged = 0;
 	inline float AutoShareUsed = -1.0f;
 	inline void LogVerdict(const Verdict& v, const char* why) {
@@ -1141,11 +1157,12 @@ namespace ClothWind {
 		auto it = VerdictOfData.find(gd);
 		if (it != VerdictOfData.end() && it->second.vertices == gd->m_usVertices && it->second.texture == diffuse) v = it->second.v;
 		else {
-			if (VerdictOfData.size() >= 4096) VerdictOfData.clear();
+			if (VerdictOfData.size() >= 4096) { VerdictOfData.clear(); InvalidateVerdictFront(); }
 			const std::string path = Norm(diffuse->ddsPath1);
 			const std::string key = path + "|" + (geometry->m_pcName ? geometry->m_pcName : "") + "|" + std::to_string(gd->m_usVertices);
 			v = &Verdicts[key];
 			VerdictOfData[gd] = { gd->m_usVertices, diffuse, v };
+			InvalidateVerdictFront();
 			if (v->state == 0) {
 				v->vertices = gd->m_usVertices;
 				v->name = std::string("'") + (geometry->m_pcName ? geometry->m_pcName : "?") + "' (" + diffuse->ddsPath1 + ", " + std::to_string(gd->m_usVertices) + " vertices)";
@@ -1153,7 +1170,7 @@ namespace ClothWind {
 				const Skeleton& k = SkeletonOf(geometry);
 				// (2026-11-18) a bone slot not live yet (an item's dropped bones before the game binds its skin): no verdict kept, asked
 				// again at a later draw (it would have said "no legs" for good)
-				if (k.unsure) { v->state = 0; VerdictOfData.erase(gd); return nullptr; }
+				if (k.unsure) { v->state = 0; VerdictOfData.erase(gd); InvalidateVerdictFront(); return nullptr; }
 				std::vector<UInt16> tris;
 				const NiSkinPartition* sp = geometry->skinInstance ? geometry->skinInstance->SkinPartition : nullptr;
 				if (IsForcedOff(path)) LogVerdict(*v, "ForceOff");
@@ -1260,7 +1277,7 @@ namespace ClothWind {
 		readList("ExcludeParts", ExcludePartsFrom, ExcludedParts, nullptr);
 		const std::string forceOffWas = ForceOffFrom;
 		readList("ForceOff", ForceOffFrom, ForcedOff, nullptr);	// 2026-10-20
-		if (ForceOffFrom != forceOffWas) { VerdictOfData.clear(); Verdicts.clear(); AutoLogged = 0; }	// AutoDetect judges again
+		if (ForceOffFrom != forceOffWas) { VerdictOfData.clear(); InvalidateVerdictFront(); Verdicts.clear(); AutoLogged = 0; }	// AutoDetect judges again
 		S.MotionDrag = std::clamp(TheSettingManager->GetSettingF(section, "MotionDrag"), 0.0f, 0.3f);
 		S.MotionMax = std::clamp(TheSettingManager->GetSettingF(section, "MotionMax"), 0.0f, 80.0f);
 		S.MotionSpring = std::clamp(TheSettingManager->GetSettingF(section, "MotionSpring"), 0.2f, 6.0f);
@@ -1285,7 +1302,7 @@ namespace ClothWind {
 		S.AutoDetect = TheSettingManager->GetSettingI(section, "AutoDetect") != 0;	// 2026-10-20 (see AutoVerdictOf)
 		S.AutoShare = std::clamp(TheSettingManager->GetSettingF(section, "AutoShare"), 0.0f, 50.0f);
 		S.LogAuto = TheSettingManager->GetSettingI(section, "LogAuto") != 0;
-		if (S.AutoShare != AutoShareUsed) { AutoShareUsed = S.AutoShare; VerdictOfData.clear(); Verdicts.clear(); AutoLogged = 0; }	// judged again (the worker measures again)
+		if (S.AutoShare != AutoShareUsed) { AutoShareUsed = S.AutoShare; VerdictOfData.clear(); InvalidateVerdictFront(); Verdicts.clear(); AutoLogged = 0; }	// judged again (the worker measures again)
 		WeightsMadeNow = 0;
 		S.LimbGap = std::clamp(TheSettingManager->GetSettingF(section, "LimbGap"), -5.0f, 30.0f);
 		S.LimbFade = std::clamp(TheSettingManager->GetSettingF(section, "LimbFade"), 0.5f, 40.0f);

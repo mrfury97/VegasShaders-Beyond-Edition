@@ -1025,9 +1025,44 @@ namespace {
 		bool hasMatInfo = false;
 		MaterialInfo matInfo = {};
 	};
+	// Phase 5: compact flat open-addressed index table + dense pool replacing std::unordered_map<const NiGeometry*, GeoClaimCacheEntry>
+	// (0 per-node heap allocs, O(1) generation-bumped clear, ~128 KB table footprint on 32-bit VAS).
+	struct FlatGeoClaimMap {
+		static constexpr UInt32 kSlots = 16384u;
+		static constexpr UInt32 kMask  = kSlots - 1u;
+		static constexpr UInt32 kMaxEntries = 10240u;
+		struct Slot { const NiGeometry* key; UInt16 idx; UInt16 gen; };
+		Slot slots[kSlots] = {};
+		std::vector<GeoClaimCacheEntry> pool;
+		UInt16 gen = 1u;
+		void clear() {
+			pool.clear();
+			if (++gen == 0u) { std::memset(slots, 0, sizeof(slots)); gen = 1u; }
+		}
+		size_t size() const { return pool.size(); }
+		GeoClaimCacheEntry& FindOrInsert(const NiGeometry* key) {
+			if (pool.size() >= kMaxEntries) clear();
+			UInt32 idx = HashPtr32(key) & kMask;
+			for (UInt32 p = 0u; p < kSlots; p++) {
+				Slot& s = slots[idx];
+				if (s.gen != gen) {
+					const UInt16 newIdx = (UInt16)pool.size();
+					pool.emplace_back();
+					s.key = key;
+					s.idx = newIdx;
+					s.gen = gen;
+					return pool[newIdx];
+				}
+				if (s.key == key) return pool[s.idx];
+				idx = (idx + 1u) & kMask;
+			}
+			clear();
+			return FindOrInsert(key);
+		}
+	};
 	UInt32 sMeshPoolEpoch = 1u;
 	std::unordered_map<IDirect3DBaseTexture9*, UINT> sSteadyTexSlots;
-	std::unordered_map<const NiGeometry*, GeoClaimCacheEntry> sGeoClaimCache;
+	FlatGeoClaimMap              sGeoClaimCache;
 	UInt32                       sGeoClaimCacheRev = 0u;
 	UInt32                       sGeoClaimCacheMatRev = 0u;
 	UInt64                       sGeoClaimCacheDynKey = 0ull;
@@ -3592,13 +3627,13 @@ namespace {
 	};
 
 	// Phase 4: single-SEH bone builder (1 __try per mesh instead of 1 per bone) + fast IEEE-754 finite checks.
-	__declspec(noinline) bool PrepareSkinnedBonesLoop(
+	template<bool ComputeBounds>
+	__declspec(noinline) bool PrepareSkinnedBonesLoopT(
 		const NiSkinInstance* skin,
 		const NiSkinData* sd,
 		const NiSkinPartition::Partition* const* parts,
 		UInt32 partCount,
 		const double camOrigin[3],
-		bool computeBounds,
 		float* outBones,
 		UInt8* boneBuilt,
 		float outBmin[][3],
@@ -3614,10 +3649,21 @@ namespace {
 				float bmin0 = FLT_MAX, bmin1 = FLT_MAX, bmin2 = FLT_MAX;
 				float bmax0 = -FLT_MAX, bmax1 = -FLT_MAX, bmax2 = -FLT_MAX;
 				for (UInt32 b = 0; b < pBonesCount; b++) {
+					if (b + 2u < pBonesCount) {
+						const UInt16 nb = pBones[b + 2u];
+						if (nb < totalSkinBones) {
+							const NiAVObject* nbone = boneObjs[nb];
+							if ((uintptr_t)nbone >= 0x10000u) {
+								_mm_prefetch((const char*)nbone, _MM_HINT_T0);
+								_mm_prefetch((const char*)nbone + 64, _MM_HINT_T0);
+								_mm_prefetch((const char*)nbone + 128, _MM_HINT_T0);
+							}
+						}
+					}
 					const UInt16 gb = pBones[b];
 					if (gb >= totalSkinBones) return false;
 					if (boneBuilt[gb]) {
-						if (!computeBounds) continue;
+						if constexpr (!ComputeBounds) continue;
 						const NiTransform& a = boneObjs[gb]->m_worldTransform;
 						const NiBound& bnd = boneData[gb].Bound;
 						const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
@@ -3657,7 +3703,7 @@ namespace {
 					for (int k = 0; k < 12; k++) bad |= ((bits[k] & 0x7F800000u) == 0x7F800000u);
 					if (bad) return false;
 
-					if (computeBounds) {
+					if constexpr (ComputeBounds) {
 						const NiBound& bnd = boneData[gb].Bound;
 						const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
 						const float cy = (float)((double)a.pos.y + (double)a.scale * (a.rot.data[1][0] * bnd.Center.x + a.rot.data[1][1] * bnd.Center.y + a.rot.data[1][2] * bnd.Center.z) - camOrigin[1]);
@@ -3668,7 +3714,7 @@ namespace {
 						if (cz - rad < bmin2) bmin2 = cz - rad; if (cz + rad > bmax2) bmax2 = cz + rad;
 					}
 				}
-				if (computeBounds) {
+				if constexpr (ComputeBounds) {
 					if (!IsFiniteFast(bmin0) || !IsFiniteFast(bmin1) || !IsFiniteFast(bmin2) ||
 						!IsFiniteFast(bmax0) || !IsFiniteFast(bmax1) || !IsFiniteFast(bmax2) ||
 						!(bmin0 < bmax0 && bmin1 < bmax1 && bmin2 < bmax2)) return false;
@@ -3680,6 +3726,22 @@ namespace {
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			return false;
 		}
+	}
+
+	inline bool PrepareSkinnedBonesLoop(
+		const NiSkinInstance* skin,
+		const NiSkinData* sd,
+		const NiSkinPartition::Partition* const* parts,
+		UInt32 partCount,
+		const double camOrigin[3],
+		bool computeBounds,
+		float* outBones,
+		UInt8* boneBuilt,
+		float outBmin[][3],
+		float outBmax[][3]) {
+		return computeBounds
+			? PrepareSkinnedBonesLoopT<true>(skin, sd, parts, partCount, camOrigin, outBones, boneBuilt, outBmin, outBmax)
+			: PrepareSkinnedBonesLoopT<false>(skin, sd, parts, partCount, camOrigin, outBones, boneBuilt, outBmin, outBmax);
 	}
 
 	__declspec(noinline) bool ComputeSkinnedBoundsLoop(
@@ -4257,31 +4319,11 @@ namespace {
 		const BSShaderPPLightingProperty* pp = (const BSShaderPPLightingProperty*)prop;
 		const UInt32 curFl0 = pp->ulFlags[0];
 		const UInt32 curFl1 = pp->ulFlags[1];
-		const NiGeometryBufferData* curBd = gd->m_pkBuffData;
-		const void* curParent = g->m_parent;
-		GeoClaimCacheEntry& ce = sGeoClaimCache[g];
-		if (ce.gd != gd || ce.buffData != curBd || ce.shade != prop || ce.shader != g->shader ||
-			ce.parent != curParent || ce.fl0 != curFl0 || ce.fl1 != curFl1 || ce.isSkinned != isSkinned) {
-			ce = {};
-			ce.gd = gd;
-			ce.buffData = curBd;
-			ce.shade = prop;
-			ce.shader = g->shader;
-			ce.parent = curParent;
-			ce.fl0 = curFl0;
-			ce.fl1 = curFl1;
-			ce.isSkinned = isSkinned;
-		}
-		UInt32 outerRefFid = 0u;
-		if (isExterior && !isSkinned && OuterRingLod::HasRenderableData()) {
-			if (!ce.hasOuterRef) {
-				ce.outerRefFid = SafeResolveGeometryRefFid(g);
-				ce.hasOuterRef = true;
-			}
-			outerRefFid = ce.outerRefFid;
-		}
-		const bool outerCovered = (outerRefFid != 0u) && OuterRingLod::IsRefCoveredByOuter(outerRefFid);
-		if (pp->fAlpha < 0.999f || (!outerCovered && pp->fFadeAlpha < 0.01f) || pp->fDepthBias != 0.0f) return FailPass(FbAlphaBias);
+		const UInt32 fl0 = curFl0;
+		const UInt32 fl1 = curFl1;
+
+		// Phase 5: cheap alpha/flag/FaceGen rejections BEFORE touching sGeoClaimCache or SEH SafeResolveGeometryRefFid.
+		if (pp->fAlpha < 0.999f || pp->fDepthBias != 0.0f) return FailPass(FbAlphaBias);
 
 		const NiAlphaProperty* alpha = g->propertyState.m_spAlphaProperty;
 		if (alpha && (alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK)) return FailPass(FbAlphaBias);
@@ -4297,8 +4339,6 @@ namespace {
 				: ((float)alpha->alphaTestRef / 255.0f))
 			: 0.0f;
 
-		const UInt32 fl0 = pp->ulFlags[0];
-		const UInt32 fl1 = pp->ulFlags[1];
 		if (GpuWorldEligibility::RequiresNifZStateFlags(propVt) &&
 			((fl0 & 0x80000000u) == 0u || (fl1 & 0x00000001u) == 0u)) return FailPass(FbZState); // require ZBuffer_Test & ZBuffer_Write
 
@@ -4346,6 +4386,32 @@ namespace {
 			RecordSkipFlagBits(fl1 & kSkipFlags1, sSkipFl1Bits);
 			return FailPass(FbOtherFlags);
 		}
+
+		const NiGeometryBufferData* curBd = gd->m_pkBuffData;
+		const void* curParent = g->m_parent;
+		GeoClaimCacheEntry& ce = sGeoClaimCache.FindOrInsert(g);
+		if (ce.gd != gd || ce.buffData != curBd || ce.shade != prop || ce.shader != g->shader ||
+			ce.parent != curParent || ce.fl0 != curFl0 || ce.fl1 != curFl1 || ce.isSkinned != isSkinned) {
+			ce = {};
+			ce.gd = gd;
+			ce.buffData = curBd;
+			ce.shade = prop;
+			ce.shader = g->shader;
+			ce.parent = curParent;
+			ce.fl0 = curFl0;
+			ce.fl1 = curFl1;
+			ce.isSkinned = isSkinned;
+		}
+		UInt32 outerRefFid = 0u;
+		if (isExterior && !isSkinned && OuterRingLod::HasRenderableData()) {
+			if (!ce.hasOuterRef) {
+				ce.outerRefFid = SafeResolveGeometryRefFid(g);
+				ce.hasOuterRef = true;
+			}
+			outerRefFid = ce.outerRefFid;
+		}
+		const bool outerCovered = (outerRefFid != 0u) && OuterRingLod::IsRefCoveredByOuter(outerRefFid);
+		if (!outerCovered && pp->fFadeAlpha < 0.01f) return FailPass(FbAlphaBias);
 
 		const bool isEnvMapped = (fl0 & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0u;
 		const bool skipNorm = (fl1 & BSShaderProperty::Skip_Normal_Maps) != 0u;
@@ -7466,7 +7532,23 @@ namespace {
 				if (g) origList.push_back(g);
 			}
 
-			for (NiGeometry* g : origList) {
+			const size_t nOrig = origList.size();
+			for (size_t gi = 0u; gi < nOrig; gi++) {
+				if (gi + 2u < nOrig) {
+					_mm_prefetch((const char*)origList[gi + 2u], _MM_HINT_T0);
+					_mm_prefetch((const char*)origList[gi + 2u] + 128, _MM_HINT_T0);
+				}
+				if (gi + 1u < nOrig) {
+					const NiGeometry* ng = origList[gi + 1u];
+					if (ng->propertyState.m_spShadeProperty)
+						_mm_prefetch((const char*)ng->propertyState.m_spShadeProperty + 192, _MM_HINT_T0);
+					if (ng->geomData) {
+						_mm_prefetch((const char*)ng->geomData, _MM_HINT_T0);
+						if (ng->geomData->m_pkBuffData)
+							_mm_prefetch((const char*)ng->geomData->m_pkBuffData, _MM_HINT_T0);
+					}
+				}
+				NiGeometry* g = origList[gi];
 				const UInt32 vt = *(const UInt32*)g;
 				if (vt != kVtblTriShape && vt != kVtblTriStrips) {
 					sShadowKeepScratch.push_back(g);
@@ -7509,8 +7591,8 @@ namespace {
 					} else if (ClothWind::ClassifyTexture(diffuseTex)) {
 						windKeep = true;
 					} else if (isSkinned && ClothWind::S.AutoDetect) {
-						auto av = ClothWind::VerdictOfData.find(gd);
-						if (av == ClothWind::VerdictOfData.end() || !av->second.v || av->second.v->state == 2)
+						const ClothWind::Verdict* cv = ClothWind::LookupCachedVerdict(gd);
+						if (!cv || cv->state == 2)
 							windKeep = true;
 					}
 				}

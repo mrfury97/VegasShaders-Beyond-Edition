@@ -524,8 +524,16 @@ namespace ShaderSplit {
 	// otherwise the leading letters of the shader name (PAR = parallax objects, SKIN, SM3 = hair and eyes, STLEAF =
 	// tree leaves, GRASS, SKY, WATER, ...). Worked out once per shader.
 	static unsigned char LabelFor(const NiD3DPixelShader* shader) {
+		// Phase 5: 256-slot direct-mapped front cache avoids std::unordered_map lookup on every SetShaders bind.
+		struct LabelSlot { const NiD3DPixelShader* shader; unsigned char label; unsigned char valid; };
+		static LabelSlot sFront[256] = {};
+		LabelSlot& slot = sFront[((UInt32)(((uintptr_t)shader >> 4) * 2654435761u)) >> 24];
+		if (slot.valid && slot.shader == shader) return slot.label;
 		auto found = LabelOfShader.find(shader);
-		if (found != LabelOfShader.end()) return found->second;
+		if (found != LabelOfShader.end()) {
+			slot = { shader, found->second, 1 };
+			return found->second;
+		}
 		char name[16] = {};
 		const char* source = shader ? shader->Name : nullptr;
 		const char* terrain = source && TheShaderManager->Shaders.Terrain ? TheShaderManager->Shaders.Terrain->GetTemplate(source).Name : nullptr;
@@ -549,6 +557,7 @@ namespace ShaderSplit {
 		}
 		const unsigned char label = FindOrAddLabel(name);
 		LabelOfShader[shader] = label;
+		slot = { shader, label, 1 };
 		return label;
 	}
 
@@ -1959,7 +1968,8 @@ namespace MaterialRulesDraw {
 	}
 
 	static int RuleFor(NiGeometry* geometry, bool log) {
-		BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+		// Phase 5: direct propertyState read avoids linked-list GetProperty(kType_Shade) walk on every draw.
+		BSShaderProperty* property = (BSShaderProperty*)geometry->propertyState.m_spShadeProperty;
 		if (!property) return 0;
 		const UInt32 vtable = *(UInt32*)property;
 		if (vtable != 0x10AE0D0 && vtable != 0x10B9910) return 0;	// BSShaderPPLightingProperty, Lighting30ShaderProperty (nvse/class_vtbls.h)
@@ -5948,10 +5958,21 @@ static __forceinline bool IsBip01Lean(const char* name) {
 }
 static bool HangsOnSkeleton(const NiGeometry* geometry) {
 	if (!LeanHooks::On) return HangsOnSkeletonToday(geometry);
+	// Phase 5: per-frame direct-mapped cache avoids repeated 32-deep Bip01 parent walks across passes of the same NPC/prop geometry.
+	struct HangsSlot { const NiGeometry* geo; const NiNode* parent; UInt32 frame; UInt8 hangs; };
+	static HangsSlot sCache[4096] = {};
+	const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+	const NiNode* parent = geometry->m_parent;
+	HangsSlot& slot = sCache[((UInt32)(((uintptr_t)geometry >> 4) * 2654435761u)) >> 20];
 	bool hangs = false;
-	const NiNode* node = geometry->m_parent;
-	for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent)
-		if (node->m_pcName && IsBip01Lean(node->m_pcName)) { hangs = true; break; }
+	if (slot.geo == geometry && slot.parent == parent && slot.frame == frame) {
+		hangs = (slot.hangs != 0u);
+	} else {
+		const NiNode* node = parent;
+		for (int depth = 0; node && depth < 32; ++depth, node = node->m_parent)
+			if (node->m_pcName && IsBip01Lean(node->m_pcName)) { hangs = true; break; }
+		slot = { geometry, parent, frame, (UInt8)(hangs ? 1u : 0u) };
+	}
 	if (LeanHooks::Sample(LeanHooks::CheckBip01)) LeanHooks::Count(LeanHooks::CheckBip01, hangs == HangsOnSkeletonToday(geometry));
 	return hangs;
 }
@@ -5965,7 +5986,7 @@ static bool MaterialWForLean(const void* Pass, float& w, bool inSpan, int ruleHi
 	NiGeometry* geometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 	if (!geometry) return false;
 	float materialClass = 0.0f;	// 0: neither cloth nor plant yet (today's 1 or 2, decided below)
-	BSShaderProperty* property = (BSShaderProperty*)geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+	BSShaderProperty* property = (BSShaderProperty*)geometry->propertyState.m_spShadeProperty;
 	if (property && property->IsLightingProperty()) {
 		NiSourceTexture** textures = ((BSShaderPPLightingProperty*)property)->ppTextures[0];
 		const NiSourceTexture* diffuse = textures ? *textures : nullptr;
@@ -6515,8 +6536,9 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		const bool worldCtx = (ShaderSplit::CurrentContext == ShaderSplit::World);
 		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
 		const bool outerActive = worldCtx && GpuDrivenWorld::IsOuterActive();
+		// Phase 5: direct propertyState read avoids GetProperty(kType_Shade) linked-list walk.
 		const NiProperty* spCached = (worldCtx && (outerActive || TextureOffload::detail::Enabled) && rpv && rpv->geometry)
-			? rpv->geometry->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+			? (const NiProperty*)rpv->geometry->propertyState.m_spShadeProperty : nullptr;
 		BSShaderProperty* bssCached = isBSShaderProp(spCached) ? static_cast<BSShaderProperty*>(const_cast<NiProperty*>(spCached)) : nullptr;
 		bool hasRefFid = false;
 		UInt32 cachedRefFid = 0u;
@@ -6529,7 +6551,9 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 		};
 		if (worldCtx && outerActive && rpv && rpv->geometry && !rpv->geometry->skinInstance) {
 			const bool isLodOrBillboard = bssCached && (((bssCached->ulFlags[1] & 0x4u) != 0u) || ((bssCached->ulFlags[0] & BSShaderProperty::Tree_Billboard) != 0u));
-			if (!isLodOrBillboard) {
+			// Phase 5: skip SEH SafeResolveGeometryRefFid parent-walk on actor head/hair/gear parts (never OuterRingLod statics).
+			const bool isActorPart = (bssCached && (bssCached->ulFlags[0] & (BSShaderProperty::FaceGen | BSShaderProperty::Hair)) != 0u) || getHangsOnSkeleton();
+			if (!isLodOrBillboard && !isActorPart) {
 				const UInt32 refFid = getRefFid();
 				const bool outerCov = (refFid != 0u) && GpuDrivenWorld::IsOuterRefCovered(refFid);
 				if (outerCov && bssCached && bssCached->fFadeAlpha > 0.001f && bssCached->fFadeAlpha < 1.0f)

@@ -216,7 +216,10 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 	if (OrthoProbe::Recording || SunShadowStats::Current) bypassRing0 = false;
 #endif
 	for (TList<TESObjectREFR>::Entry* entry = &Cell->objectList.First; entry; entry = entry->next) {
-		if (entry->next) _mm_prefetch((const char*)entry->next, _MM_HINT_T0);
+		if (entry->next) {
+			_mm_prefetch((const char*)entry->next, _MM_HINT_T0);
+			if (entry->next->item) _mm_prefetch((const char*)entry->next->item, _MM_HINT_T0);
+		}
 		TESObjectREFR* const ref = entry->item;
 		if (!ref || (ref->flags & TESForm::FormFlags::kFormFlags_NotCastShadows) != 0 || !ref->baseForm) continue;
 		const UInt8 rft = ref->baseForm->formType;
@@ -320,6 +323,8 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 		const int nChildren = node->m_children.end;
 		for (int i = 0; i < nChildren; i++) {
 			if (i + 2 < nChildren && children[i + 2]) _mm_prefetch((const char*)children[i + 2], _MM_HINT_T0);
+			if (i + 1 < nChildren && children[i + 1] && children[i + 1]->m_kWorldBound)
+				_mm_prefetch((const char*)children[i + 1]->m_kWorldBound, _MM_HINT_T0);
 			NiAVObject* child = children[i];
 			if (!child || (child->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling children
 			NiBound* childBound = child->GetWorldBound();
