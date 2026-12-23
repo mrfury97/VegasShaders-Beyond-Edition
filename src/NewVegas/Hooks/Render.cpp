@@ -7562,6 +7562,8 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 			TheShaderManager->Effects.SkinScattering->Unbind();
 		}
 		HiddenObjectCulling::EndWorld();
+		// Phase 7: pure-Vulkan GDW ObjectMotion while the world hardware depth buffer is still bound and complete.
+		if (FrameWorldCalls == 1) GpuDrivenWorld::RenderObjectMotion(TheRenderManager->device);
 		ShaderSplit::EndContext();
 	}
 

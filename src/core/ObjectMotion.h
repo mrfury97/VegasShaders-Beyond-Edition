@@ -36,6 +36,10 @@ namespace ObjectMotion {
 	inline IDirect3DVertexShader9* VS = nullptr;  inline IDirect3DPixelShader9* PS = nullptr;
 	inline UInt32 Frames = 0, DrawnGeometries = 0, DrawnSkinned = 0, Noted = 0, CameraFollowers = 0;
 	inline UInt32 MadeFrame = 0xFFFFFFFF;	// the frame TESR_ObjectMotionBuffer was made in
+	// Phase 7: set by GpuDrivenWorld::RenderObjectMotion when GDW already cleared & drew moving GDW meshes into Surface.
+	inline bool   GdwDrawnThisFrame = false;
+	inline UInt32 GdwDrawnCount = 0;
+	inline UInt32 GdwDrawnTotal = 0;
 	// For the Vulkan readers (TAA.glsl, FSRPrep / FSRUpPrep): the buffer holds THIS frame's (a reader that runs before the effects, as the
 	// upscale before them does, finds last frame's and keeps camera motion only).
 	inline bool Ready() { return Data.x > 0.0f && Texture && MadeFrame == TheFrameRateManager->FrameNumber; }
@@ -96,6 +100,8 @@ namespace ObjectMotion {
 	// Render.cpp, once a frame, before the world draws.
 	inline void BeginFrame() {
 		if (LeanHooks::Changed) NotedClear();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): NotedSlots are kept only while on
+		GdwDrawnThisFrame = false;
+		GdwDrawnCount = 0;
 		Live = !Failed && Wanted();
 		SkipCameraFollow = TheSettingManager->GetSettingI("Main.Main.Quality", "ObjectMotionSkipCameraFollow") != 0;
 		{ SettingManager::Configuration::ConfigNode node; IdentityCheck = !TheSettingManager->Config.FillNode(&node, "Main.Main.Quality", "ObjectMotionIdentity") || node.BoolValue; }
@@ -137,7 +143,14 @@ namespace ObjectMotion {
 	inline float EffMinMove(float dist) { return (std::max)(MinMove, dist * 0.00025f); }
 	inline bool SkipTinyDistant(const NiGeometry* geo, float dist) {
 		const NiBound* b = geo->m_kWorldBound;
-		return b && b->Radius > 0.0f && dist > 256.0f && b->Radius < dist * 0.002f;
+		if (!b || b->Radius <= 0.0f) return false;
+		if (dist > 256.0f && b->Radius < dist * 0.002f) return true;
+		// Phase 7: skip tiny unclaimed FaceGen facial sub-parts (eyes/teeth/tongue/mouth/accessory) past ~6 m (420u),
+		// where a < 10u sub-part is ~1-2 px and covered by the main face/head motion anyway.
+		if (dist > 420.0f && b->Radius < 10.0f && geo->m_pcName && strncmp(geo->m_pcName, "FaceGen", 7) == 0 &&
+			strncmp(geo->m_pcName + 7, "Face", 4) != 0 && strncmp(geo->m_pcName + 7, "Hair", 4) != 0)
+			return true;
+		return false;
 	}
 	inline bool TransformDiffers(const NiTransform& a, const NiTransform& b, float reach, float minMove = MinMove) {
 		const float dx = a.pos.x - b.pos.x, dy = a.pos.y - b.pos.y, dz = a.pos.z - b.pos.z;
@@ -453,6 +466,23 @@ namespace ObjectMotion {
 		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 	}
 
+	inline bool EnsureTarget(IDirect3DDevice9* d, UINT width, UINT height) {
+		if (!d || !width || !height || Failed) return false;
+		if (Texture && Surface && MadeW == width && MadeH == height) return true;
+		Release();
+		if (FAILED(d->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &Texture, NULL)) ||
+			FAILED(Texture->GetSurfaceLevel(0, &Surface))) {
+			Logger::Log("[ERROR] ObjectMotion: could not make the %ux%u motion target: off for the session", width, height);
+			Release();
+			Failed = true;
+			return false;
+		}
+		MadeW = width; MadeH = height;
+		ClearedEmpty = false;
+		Logger::Log("ObjectMotion: motion target %ux%u", width, height);
+		return true;
+	}
+
 	// ShaderManager::RenderEffectsPreTonemapping, right after RenderDepthAndNormals.
 	inline void Render(IDirect3DDevice9* d, IDirect3DTexture9* depth) {
 		HookTimer::Scope _htOm(HookTimer::kObjectMotionRender);
@@ -468,20 +498,30 @@ namespace ObjectMotion {
 			CachedDepthW = depthW = dd.Width;
 			CachedDepthH = depthH = dd.Height;
 		}
-		if (!Texture || MadeW != depthW || MadeH != depthH) {
-			Release();
-			if (FAILED(d->CreateTexture(depthW, depthH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &Texture, NULL)) ||
-				FAILED(Texture->GetSurfaceLevel(0, &Surface))) {
-				Logger::Log("[ERROR] ObjectMotion: could not make the %ux%u motion target: off for the session", depthW, depthH);
-				Release();
-				Failed = true;
-				return;
-			}
-			MadeW = depthW; MadeH = depthH;
-			ClearedEmpty = false;
-			Logger::Log("ObjectMotion: motion target %ux%u", depthW, depthH);
+		const bool gdwValid = GdwDrawnThisFrame && Texture && Surface && MadeW == depthW && MadeH == depthH;
+		if (!gdwValid) {
+			if (!EnsureTarget(d, depthW, depthH)) return;
 		}
 		if (Moving.empty()) {
+			if (gdwValid) {
+				// Phase 7: GDW already cleared & drew all moving GDW meshes into Surface via pure Vulkan; zero D3D9 work needed.
+				ClearedEmpty = false;
+				Data.x = 1.0f;
+				Data.y = (float)GdwDrawnCount;
+				MadeFrame = TheFrameRateManager->FrameNumber;
+				DrawnGeometries += GdwDrawnCount;
+				GdwDrawnTotal += GdwDrawnCount;
+				if (!GpuTimer::Enabled) {
+					Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = GdwDrawnTotal = 0;
+				}
+				else if (++Frames >= 600) {
+					Logger::Log("ObjectMotion: per frame %.1f geometries noted, %.1f moved ones drawn (%.1f skinned, %.1f Vulkan GDW), %.1f left out as following the camera; %u notes found another geometry at a known address (identity check %s)",
+						Noted / (double)Frames, DrawnGeometries / (double)Frames, DrawnSkinned / (double)Frames, GdwDrawnTotal / (double)Frames, CameraFollowers / (double)Frames,
+						Reused, IdentityCheck ? "on" : "off");
+					Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = GdwDrawnTotal = 0;
+				}
+				return;
+			}
 			if (!ClearedEmpty) {
 				d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
 				ClearedEmpty = true;
@@ -491,7 +531,8 @@ namespace ObjectMotion {
 			return;
 		}
 		ClearedEmpty = false;
-		d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));	// "moved with the world"
+		if (!gdwValid)
+			d->ColorFill(Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));	// "moved with the world"
 		Data.x = 1.0f;
 		MadeFrame = TheFrameRateManager->FrameNumber;
 		if (!Compile(d)) { if (Failed) Data.x = 0.0f; return; }
@@ -560,19 +601,20 @@ namespace ObjectMotion {
 		state->SetVertexShader(vs, false); if (vs) vs->Release();
 		state->SetPixelShader(ps, false); if (ps) ps->Release();
 
-		DrawnGeometries += drawnGeos; DrawnSkinned += drawnSkinned;
+		const unsigned gdwAdd = gdwValid ? GdwDrawnCount : 0u;
+		DrawnGeometries += drawnGeos + gdwAdd; DrawnSkinned += drawnSkinned; GdwDrawnTotal += gdwAdd;
 		Data.x = Failed ? 0.0f : 1.0f;
-		Data.y = (float)drawnGeos;
+		Data.y = (float)(drawnGeos + gdwAdd);
 		// UNOFFICIAL 2026-11-19: removed the 600-frame synchronous GPU read-back (StretchRect + GetRenderTargetData + LockRect)
 		// that caused a periodic pipeline-flush hitch during normal play; CPU counters log only when F10 profiling is active.
 		if (!GpuTimer::Enabled) {
-			Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = 0;
+			Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = GdwDrawnTotal = 0;
 		}
 		else if (++Frames >= 600) {
-			Logger::Log("ObjectMotion: per frame %.1f geometries noted, %.1f moved ones drawn (%.1f skinned), %.1f left out as following the camera; %u notes found another geometry at a known address (identity check %s)",
-				Noted / (double)Frames, DrawnGeometries / (double)Frames, DrawnSkinned / (double)Frames, CameraFollowers / (double)Frames,
+			Logger::Log("ObjectMotion: per frame %.1f geometries noted, %.1f moved ones drawn (%.1f skinned, %.1f Vulkan GDW), %.1f left out as following the camera; %u notes found another geometry at a known address (identity check %s)",
+				Noted / (double)Frames, DrawnGeometries / (double)Frames, DrawnSkinned / (double)Frames, GdwDrawnTotal / (double)Frames, CameraFollowers / (double)Frames,
 				Reused, IdentityCheck ? "on" : "off");
-			Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = 0;
+			Frames = DrawnGeometries = DrawnSkinned = Noted = CameraFollowers = Reused = GdwDrawnTotal = 0;
 		}
 	}
 }

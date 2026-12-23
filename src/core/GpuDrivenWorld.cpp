@@ -237,6 +237,22 @@ namespace {
 	};
 	static_assert(sizeof(ShadowRing0Push) == 96, "ShadowRing0Push must match GpuShadowRing0.vert (96 bytes)");
 
+	// Phase 7: Pure-Vulkan GDW ObjectMotion entry + push constants (must match GpuWorldMotion.vert / .frag).
+	constexpr UInt32 kMaxMotionInstances = 4096u;
+	struct alignas(16) GpuMotionEntry {
+		float  prevRow0[4];
+		float  prevRow1[4];
+		float  prevRow2[4];
+		UInt32 meta[4]; // x = worldInstIdx, y = prevBoneBase (skinned), z = flags, w = 0
+	};
+	static_assert(sizeof(GpuMotionEntry) == 64, "GpuMotionEntry must match GpuWorldMotion.vert (64 bytes)");
+
+	struct alignas(16) MotionPushData {
+		float  camDeltaMaxSq[4]; // xyz = curCam - prevCam, w = maxMoveSq
+		UInt32 meta[4];          // x = motionCount, y = worldInstCount, z = maxVerts, w = 0
+	};
+	static_assert(sizeof(MotionPushData) == 32, "MotionPushData must match GpuWorldMotion.vert/.frag (32 bytes)");
+
 	struct alignas(16) GpuWorldFrame {
 		float  vpRows[4][4];
 		float  frustumPlanes[6][4];
@@ -596,7 +612,14 @@ namespace {
 	ID3D9NvrExtBuffer*           sInstanceBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sOuterInstBuf     = nullptr;
 	ID3D9NvrExtBuffer*           sMaterialBuf      = nullptr;
+	ID3D9NvrExtBuffer*           sBoneBufs[2]      = { nullptr, nullptr };
+	UInt32                       sBoneRing         = 0u;
 	ID3D9NvrExtBuffer*           sBoneBuf          = nullptr;
+	ID3D9NvrExtBuffer*           sPrevBoneBuf      = nullptr;
+	ID3D9NvrExtBindlessPipeline* sMotionPipe       = nullptr;
+	ID3D9NvrExtBuffer*           sMotionInstBuf    = nullptr;
+	ID3D9NvrExtBuffer*           sMotionIndBuf     = nullptr;
+	bool                         sMotionReady      = false;
 	ID3D9NvrExtBuffer*           sFrameBuf         = nullptr;
 	ID3D9NvrExtBuffer*           sIndirectBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sCountBuf         = nullptr;
@@ -994,7 +1017,274 @@ namespace {
 	// Per-frame planned work
 	std::vector<GpuWorldInstance> sInstances;
 	std::vector<float>           sBones;
+	std::vector<float>           sPrevBones;
 	std::vector<float>           sTmpSkinBones;
+
+	// Phase 7: Compact open-addressed per-geometry motion history for pure-Vulkan GDW ObjectMotion (zero heap allocs/frame).
+	struct MotionHistEntry {
+		const NiGeometry* geo = nullptr;
+		const void*       data = nullptr;
+		const void*       skin = nullptr;
+		const void*       parent = nullptr;
+		UInt32            seen = 0u;
+		bool              skinned = false;
+		UInt8             partCount = 0u;
+		NiTransform       curXf = {};
+		float             curRow[12] = {};
+		UInt16            partBoneBase[16] = {};
+		UInt16            partBoneCount[16] = {};
+	};
+	struct FlatMotionHistMap {
+		static constexpr UInt32 kCap = 8192u;
+		static constexpr UInt32 kMask = kCap - 1u;
+		std::vector<MotionHistEntry> slots;
+		UInt32 count = 0u;
+		UInt32 lastPruneFrame = 0u;
+
+		void EnsureInit() {
+			if (slots.empty()) slots.resize(kCap);
+		}
+		void Clear() {
+			if (!slots.empty()) {
+				for (auto& s : slots) s.geo = nullptr;
+			}
+			count = 0u;
+		}
+		void Release() {
+			slots.clear();
+			slots.shrink_to_fit();
+			count = 0u;
+		}
+		void Prune(UInt32 curFrame) {
+			if (slots.empty() || count == 0u) return;
+			std::vector<MotionHistEntry> keep;
+			keep.reserve(count);
+			for (const auto& s : slots) {
+				if (s.geo && (curFrame - s.seen) <= 60u)
+					keep.push_back(s);
+			}
+			for (auto& s : slots) s.geo = nullptr;
+			count = 0u;
+			for (const auto& k : keep) {
+				UInt32 idx = ((UInt32)(((uintptr_t)k.geo >> 4) * 2654435761u)) & kMask;
+				for (UInt32 p = 0u; p < kCap; p++) {
+					MotionHistEntry& dst = slots[idx];
+					if (!dst.geo) { dst = k; count++; break; }
+					idx = (idx + 1u) & kMask;
+				}
+			}
+			lastPruneFrame = curFrame;
+		}
+		MotionHistEntry* FindOrInsert(const NiGeometry* geo, UInt32 curFrame) {
+			EnsureInit();
+			if (count > (kCap * 3u) / 4u) Prune(curFrame);
+			if (count >= kCap - 16u) return nullptr;
+			UInt32 idx = ((UInt32)(((uintptr_t)geo >> 4) * 2654435761u)) & kMask;
+			for (UInt32 p = 0u; p < 128u; p++) {
+				MotionHistEntry& s = slots[idx];
+				if (s.geo == geo) return &s;
+				if (!s.geo) {
+					s = {};
+					s.geo = geo;
+					count++;
+					return &s;
+				}
+				idx = (idx + 1u) & kMask;
+			}
+			return nullptr;
+		}
+	};
+	FlatMotionHistMap                    sMotionHist;
+	std::vector<GpuMotionEntry>          sMotionEntries;
+	std::vector<DrawIndexedIndirectCmd>  sMotionCmdsBack;
+	std::vector<DrawIndexedIndirectCmd>  sMotionCmdsTwo;
+	std::vector<DrawIndexedIndirectCmd>  sMotionCmdsPack;
+	double                               sCamOrigin[3] = {};
+	bool                                 sMotionPrevValid = false;
+	UInt32                               sMotionPrevFrame = 0xFFFFFFFFu;
+	UInt32                               sMotionPrevBoneSlot = 0u;
+	double                               sMotionPrevCam[3] = { 0.0, 0.0, 0.0 };
+	bool                                 sWorldDrawnThisFrame = false;
+	bool                                 sWorldMsaa = false;
+	bool                                 sLastWorldMsaa = false;
+	UINT                                 sWorldVpX = 0u, sWorldVpY = 0u, sWorldVpW = 0u, sWorldVpH = 0u;
+	UInt32                               sWorldInstCount = 0u;
+	UInt32                               sMotionDrawnCount = 0u;
+
+	inline bool IsMotionFastPathReady() {
+		return sMotionReady && sMotionPipe && sMotionInstBuf && sMotionIndBuf &&
+			sBoneBufs[0] && sBoneBufs[1] && !sLastWorldMsaa && !TAAEffect::UpscaledBeforeEffects();
+	}
+
+	inline bool MotionBonesMovedSlice(const float* curB, const float* prevB, UInt32 boneCount, const D3DXVECTOR3& camDelta, float minMove) {
+		const float rotThresh = minMove / ObjectMotion::BoneReach;
+		for (UInt32 b = 0u; b < boneCount; b++) {
+			const float* n = curB + (size_t)b * 12u;
+			const float* p = prevB + (size_t)b * 12u;
+			for (int r = 0; r < 3; r++) {
+				for (int k = 0; k < 3; k++)
+					if (fabsf(n[r * 4 + k] - p[r * 4 + k]) > rotThresh) return true;
+				const float dt = (n[r * 4 + 3] + (&camDelta.x)[r]) - p[r * 4 + 3];
+				if (fabsf(dt) > minMove) return true;
+			}
+		}
+		return false;
+	}
+
+	inline void TrackMotionInGdwRigid(NiGeometry* g, const NiTransform& xf, const GpuWorldInstance& inst, UInt32 instIdx) {
+		const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		MotionHistEntry* e = sMotionHist.FindOrInsert(g, frame);
+		if (!e) return;
+		if (e->seen == frame) return;
+		const void* data = g->geomData;
+		const void* skin = g->skinInstance;
+		const void* parent = g->m_parent;
+		const bool other = e->seen != 0u && (e->data != data || e->skin != skin || e->parent != parent);
+		e->data = data; e->skin = skin; e->parent = parent;
+		const bool reused = other && ObjectMotion::IdentityCheck;
+		if (reused) ObjectMotion::Reused++;
+		const bool hasPrev = (e->seen == frame - 1u) && sMotionPrevValid && (sMotionPrevFrame == frame - 1u) && !e->skinned && !reused;
+		const NiTransform prevXf = e->curXf;
+		float prevRow[12];
+		if (hasPrev) std::memcpy(prevRow, e->curRow, sizeof(prevRow));
+
+		e->skinned = false;
+		e->partCount = 0u;
+		e->curXf = xf;
+		std::memcpy(&e->curRow[0], inst.row0, 4u * sizeof(float));
+		std::memcpy(&e->curRow[4], inst.row1, 4u * sizeof(float));
+		std::memcpy(&e->curRow[8], inst.row2, 4u * sizeof(float));
+		e->seen = frame;
+		ObjectMotion::Noted++;
+		if (!hasPrev || sMotionEntries.size() >= kMaxMotionInstances) return;
+
+		const D3DXVECTOR3 camCur((float)sCamOrigin[0], (float)sCamOrigin[1], (float)sCamOrigin[2]);
+		const float dist = ObjectMotion::CamDist(g, camCur);
+		if (ObjectMotion::SkipTinyDistant(g, dist)) return;
+		const float minMove = ObjectMotion::EffMinMove(dist);
+		const float reach = g->m_kWorldBound ? g->m_kWorldBound->Radius : 64.0f;
+		if (!ObjectMotion::TransformDiffers(prevXf, xf, reach, minMove)) return;
+
+		if (ObjectMotion::SkipCameraFollow) {
+			const float mx = (float)(sCamOrigin[0] - sMotionPrevCam[0]);
+			const float my = (float)(sCamOrigin[1] - sMotionPrevCam[1]);
+			const float mz = (float)(sCamOrigin[2] - sMotionPrevCam[2]);
+			NiTransform carried = prevXf;
+			carried.pos.x += mx; carried.pos.y += my; carried.pos.z += mz;
+			if (!ObjectMotion::TransformDiffers(carried, xf, reach, minMove)) {
+				ObjectMotion::CameraFollowers++;
+				return;
+			}
+			const NiBound* bound = g->m_kWorldBound;
+			const float camMove2 = mx * mx + my * my + mz * mz;
+			if (bound && bound->Radius > 512.0f && camMove2 > ObjectMotion::MinMove * ObjectMotion::MinMove) {
+				const float px = carried.pos.x - xf.pos.x, py = carried.pos.y - xf.pos.y, pz = carried.pos.z - xf.pos.z;
+				const float tol = 2.0f * ObjectMotion::MinMove + 0.02f * sqrtf(camMove2);
+				if (px * px + py * py + pz * pz <= tol * tol) {
+					ObjectMotion::CameraFollowers++;
+					return;
+				}
+			}
+		}
+
+		const UInt32 motionIdx = (UInt32)sMotionEntries.size();
+		GpuMotionEntry me = {};
+		std::memcpy(me.prevRow0, &prevRow[0], 4u * sizeof(float));
+		std::memcpy(me.prevRow1, &prevRow[4], 4u * sizeof(float));
+		std::memcpy(me.prevRow2, &prevRow[8], 4u * sizeof(float));
+		me.meta[0] = instIdx;
+		me.meta[1] = 0u;
+		me.meta[2] = 0u;
+		me.meta[3] = 0u;
+		sMotionEntries.push_back(me);
+
+		DrawIndexedIndirectCmd cmd = {};
+		cmd.indexCount    = inst.geom[1];
+		cmd.instanceCount = 1u;
+		cmd.firstIndex    = inst.geom[0];
+		cmd.vertexOffset  = (SInt32)inst.geom[2];
+		cmd.firstInstance = motionIdx;
+		if (inst.geom[3] & kFlagTwoSided) sMotionCmdsTwo.push_back(cmd);
+		else sMotionCmdsBack.push_back(cmd);
+	}
+
+	inline void TrackMotionInGdwSkinned(NiGeometry* g, UInt32 partCount, const UInt32 instBase,
+		const UInt16 partBoneBases[16], const UInt16 partBoneCounts[16]) {
+		const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		MotionHistEntry* e = sMotionHist.FindOrInsert(g, frame);
+		if (!e) return;
+		if (e->seen == frame) return;
+		const void* data = g->geomData;
+		const void* skin = g->skinInstance;
+		const void* parent = g->m_parent;
+		const bool other = e->seen != 0u && (e->data != data || e->skin != skin || e->parent != parent);
+		e->data = data; e->skin = skin; e->parent = parent;
+		const bool reused = other && ObjectMotion::IdentityCheck;
+		if (reused) ObjectMotion::Reused++;
+		const bool hasPrev = (e->seen == frame - 1u) && sMotionPrevValid && (sMotionPrevFrame == frame - 1u) &&
+			e->skinned && !reused && (e->partCount == partCount);
+		UInt16 prevBases[16] = {};
+		UInt16 prevCounts[16] = {};
+		if (hasPrev) {
+			std::memcpy(prevBases, e->partBoneBase, partCount * sizeof(UInt16));
+			std::memcpy(prevCounts, e->partBoneCount, partCount * sizeof(UInt16));
+		}
+
+		e->skinned = true;
+		e->partCount = (UInt8)partCount;
+		for (UInt32 p = 0u; p < partCount; p++) {
+			e->partBoneBase[p]  = partBoneBases[p];
+			e->partBoneCount[p] = partBoneCounts[p];
+		}
+		e->seen = frame;
+		ObjectMotion::Noted++;
+		if (!hasPrev || sMotionEntries.size() + partCount > kMaxMotionInstances) return;
+
+		const D3DXVECTOR3 camCur((float)sCamOrigin[0], (float)sCamOrigin[1], (float)sCamOrigin[2]);
+		const float dist = ObjectMotion::CamDist(g, camCur);
+		if (ObjectMotion::SkipTinyDistant(g, dist)) return;
+		const float minMove = ObjectMotion::EffMinMove(dist);
+		const D3DXVECTOR3 camDelta(
+			(float)(sCamOrigin[0] - sMotionPrevCam[0]),
+			(float)(sCamOrigin[1] - sMotionPrevCam[1]),
+			(float)(sCamOrigin[2] - sMotionPrevCam[2]));
+
+		const size_t prevTotalBones = sPrevBones.size() / 12u;
+		const size_t curTotalBones  = sBones.size() / 12u;
+		bool anyMoved = false;
+		for (UInt32 p = 0u; p < partCount; p++) {
+			if (prevCounts[p] != partBoneCounts[p]) return;
+			if ((size_t)prevBases[p] + prevCounts[p] > prevTotalBones) return;
+			if ((size_t)partBoneBases[p] + partBoneCounts[p] > curTotalBones) return;
+			if (!anyMoved && MotionBonesMovedSlice(
+				&sBones[(size_t)partBoneBases[p] * 12u],
+				&sPrevBones[(size_t)prevBases[p] * 12u],
+				partBoneCounts[p], camDelta, minMove)) {
+				anyMoved = true;
+			}
+		}
+		if (!anyMoved) return;
+
+		for (UInt32 p = 0u; p < partCount; p++) {
+			const GpuWorldInstance& pi = sInstances[instBase + p];
+			const UInt32 motionIdx = (UInt32)sMotionEntries.size();
+			GpuMotionEntry me = {};
+			me.meta[0] = instBase + p;
+			me.meta[1] = prevBases[p];
+			me.meta[2] = kFlagSkinned;
+			me.meta[3] = 0u;
+			sMotionEntries.push_back(me);
+
+			DrawIndexedIndirectCmd cmd = {};
+			cmd.indexCount    = pi.geom[1];
+			cmd.instanceCount = 1u;
+			cmd.firstIndex    = pi.geom[0];
+			cmd.vertexOffset  = (SInt32)pi.geom[2];
+			cmd.firstInstance = motionIdx;
+			if (pi.geom[3] & kFlagTwoSided) sMotionCmdsTwo.push_back(cmd);
+			else sMotionCmdsBack.push_back(cmd);
+		}
+	}
 	FlatPtrSet                   sClaimedPasses{ 16384u };
 	FlatPtrSet                   sClaimedAdGeom{ 2048u };
 	FlatPtrSet                   sClaimedL30Geom{ 2048u };
@@ -1066,7 +1356,6 @@ namespace {
 	UInt32                       sGeoClaimCacheRev = 0u;
 	UInt32                       sGeoClaimCacheMatRev = 0u;
 	UInt64                       sGeoClaimCacheDynKey = 0ull;
-	double                       sCamOrigin[3] = {};
 	bool                         sUseHdr       = false;
 	float                        sHdrEmitScale = 1.0f;
 	UInt32                       sClaimedCount  = 0;
@@ -1675,6 +1964,9 @@ namespace {
 		sRing0AccumSkipped = 0u;
 		sGrassTuftCpu.clear();
 		sGrassTuftCpu.shrink_to_fit();
+		sMotionHist.Clear();
+		sMotionPrevValid = false;
+		sPrevBones.clear();
 		sGeoClaimCache.clear();
 		sMeshPoolEpoch++;
 		sVertAlloc.Reset(kMaxVertices);
@@ -1724,6 +2016,9 @@ namespace {
 		sSteadyTexSlots.clear();
 		sFrameTexCache.Clear();
 		sFrameRawTexCache.Clear();
+		sMotionHist.Clear();
+		sMotionPrevValid = false;
+		sPrevBones.clear();
 		sGeoClaimCache.clear();
 		sMeshPoolEpoch++;
 		sVertAlloc.Reset(kMaxVertices);
@@ -1902,7 +2197,11 @@ namespace {
 		ok = ok && createBuf(kMaxInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld InstanceBuf", &sInstanceBuf);
 		ok = ok && createBuf(kMaxOuterInstances * sizeof(GpuWorldInstance), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld OuterInstBuf", &sOuterInstBuf);
 		ok = ok && createBuf(kMaxTotalMaterials * sizeof(MaterialResolver::GpuMaterialDesc), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld MaterialBuf", &sMaterialBuf);
-		ok = ok && createBuf(kMaxBones * 12u * sizeof(float), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BoneBuf", &sBoneBuf);
+		ok = ok && createBuf(kMaxBones * 12u * sizeof(float), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BoneBuf0", &sBoneBufs[0]);
+		ok = ok && createBuf(kMaxBones * 12u * sizeof(float), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld BoneBuf1", &sBoneBufs[1]);
+		sBoneRing = 0u;
+		sBoneBuf = sBoneBufs[0];
+		sPrevBoneBuf = sBoneBufs[1];
 		ok = ok && createBuf(sizeof(GpuWorldFrame), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld FrameBuf", &sFrameBuf);
 		ok = ok && createBuf(8u * kMaxInstances * sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld IndirectBuf", &sIndirectBuf);
 		ok = ok && createBuf(kStatsBytes, NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_SRC | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld CountBuf", &sCountBuf);
@@ -1938,7 +2237,8 @@ namespace {
 		ok = ok && EnsureMidHizCapacity(262144u);
 		if (ok && sIndirectBuf)      ext->ClearBuffer(sIndirectBuf, 0, 8u * kMaxInstances * sizeof(DrawIndexedIndirectCmd), 0);
 		if (ok && sOuterIndirectBuf) ext->ClearBuffer(sOuterIndirectBuf, 0, 8u * kMaxInstances * sizeof(DrawIndexedIndirectCmd), 0);
-		if (ok && sBoneBuf)       ext->ClearBuffer(sBoneBuf, 0, kMaxBones * 12u * sizeof(float), 0);
+		if (ok && sBoneBufs[0])   ext->ClearBuffer(sBoneBufs[0], 0, kMaxBones * 12u * sizeof(float), 0);
+		if (ok && sBoneBufs[1])   ext->ClearBuffer(sBoneBufs[1], 0, kMaxBones * 12u * sizeof(float), 0);
 		if (ok && sShadowIndBuf)  ext->ClearBuffer(sShadowIndBuf, 0, kMaxShadowInstances * sizeof(DrawIndexedIndirectCmd), 0);
 		if (ok && sShadowBoneBuf) ext->ClearBuffer(sShadowBoneBuf, 0, kMaxShadowBones * 12u * sizeof(float), 0);
 		InitMatDefault(sOuterMatDescs, sOuterMatMap);
@@ -2469,6 +2769,34 @@ namespace {
 			}
 		}
 
+		// Phase 7: Pure-Vulkan GDW ObjectMotion pipeline + buffers (optional; falls back cleanly to D3D9 if unavailable)
+		sMotionReady = false;
+		if (ok) {
+			const bool mBufOk =
+				createBuf(kMaxMotionInstances * (UINT)sizeof(GpuMotionEntry), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld MotionInstBuf", &sMotionInstBuf) &&
+				createBuf(kMaxMotionInstances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuWorld MotionIndBuf", &sMotionIndBuf);
+			std::vector<char> mVsWords, mFsWords;
+			if (mBufOk && DxvkCompute::LoadSpirv("GpuWorldMotion.vert", mVsWords) && DxvkCompute::LoadSpirv("GpuWorldMotion.frag", mFsWords)) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC mp = {};
+				mp.pVertexSpirv       = mVsWords.data();
+				mp.VertexSpirvSize    = (UINT)mVsWords.size();
+				mp.pFragmentSpirv     = mFsWords.data();
+				mp.FragmentSpirvSize  = (UINT)mFsWords.size();
+				mp.StorageBufferCount = 6u;
+				mp.PushConstantSize   = sizeof(MotionPushData);
+				mp.ColorTargetCount   = 1u;
+				mp.Blend              = NVR_EXT_BLEND_NONE;
+				mp.pDebugName         = "GpuWorld ObjectMotion";
+				sMotionReady = SUCCEEDED(sBindless->CreateBindlessPipeline(&mp, &sMotionPipe)) && sMotionPipe;
+			}
+			if (!sMotionReady) {
+				DxvkCompute::Drop(sMotionPipe);
+				DxvkCompute::Drop(sMotionIndBuf);
+				DxvkCompute::Drop(sMotionInstBuf);
+				Logger::Log("[WARNING] GpuDrivenWorld: Phase 7 ObjectMotion pipeline failed to init; keeping D3D9 ObjectMotion");
+			}
+		}
+
 		if (!ok) {
 			Logger::Log("[ERROR] GpuDrivenWorld: failed to allocate Vulkan buffers or pipelines; staying off");
 			ReleaseResources();
@@ -2483,9 +2811,9 @@ namespace {
 		sIdxAlloc.Reset(kMaxIndices);
 		sRetiredMeshSpans.clear();
 		Stats.available = true;
-		Logger::Log("UNOFFICIAL GpuDrivenWorld: initialized (maxTextures=%u, indirectCount=%s, grass=%s, grassShadow=%s, leaves=%s)",
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: initialized (maxTextures=%u, indirectCount=%s, grass=%s, grassShadow=%s, leaves=%s, motion=%s)",
 			info.MaxTextures, info.HasDrawIndirectCount ? "yes" : "fallback",
-			sGrassReady ? "ready" : "off", sGrassShadowPipe ? "ready" : "off", sLeafReady ? "ready" : "off");
+			sGrassReady ? "ready" : "off", sGrassShadowPipe ? "ready" : "off", sLeafReady ? "ready" : "off", sMotionReady ? "ready" : "off");
 		return true;
 	}
 
@@ -4705,10 +5033,7 @@ namespace {
 		inst.matParams2[1] = (float)AllocInnerMaterial(matDesc);
 		if (DeferredRenderer::PlainOf)
 			*DeferredRenderer::PlainOf = !isSpecular && !DeferredRenderer::SheenCompiled();
-		if (!isSkinned && ObjectMotion::Live && NoteRigidMotionOf)
-			NoteRigidMotionOf(g);
-		if (isSkinned && ObjectMotion::Live && NoteSkinnedMotionOf)
-			NoteSkinnedMotionOf(g, sTmpSkinBones.data(), skin->Bones);
+		const bool useGdwMotion = ObjectMotion::Live && IsMotionFastPathReady();
 
 		if (!isSkinned) {
 			UInt32 plantFlags = 0u;
@@ -4734,13 +5059,23 @@ namespace {
 			inst.geom[1] = rigidMesh->indexCount;
 			inst.geom[2] = rigidMesh->vertexOffset;
 			inst.geom[3] = baseFlags | (rigidMesh->hasTangent ? kFlagHasTangent : 0u) | plantFlags;
+			const UInt32 instIdx = (UInt32)sInstances.size();
 			sInstances.push_back(inst);
+			if (ObjectMotion::Live) {
+				if (useGdwMotion) TrackMotionInGdwRigid(g, xf, inst, instIdx);
+				else if (NoteRigidMotionOf) NoteRigidMotionOf(g);
+			}
 		} else {
 			inst.row0[0] = 1.0f; inst.row1[1] = 1.0f; inst.row2[2] = 1.0f;
+			const UInt32 instBase = (UInt32)sInstances.size();
+			UInt16 partBoneBases[16] = {};
+			UInt16 partBoneCounts[16] = {};
 			for (UInt32 i = 0; i < skinPrep.partCount; i++) {
 				const NiSkinPartition::Partition* part = skinPrep.parts[i];
 				const CachedMesh* pm = skinPrep.meshes[i];
 				const UInt32 boneOffset = (UInt32)(sBones.size() / 12u);
+				partBoneBases[i]  = (UInt16)boneOffset;
+				partBoneCounts[i] = (UInt16)part->Bones;
 				const size_t base = sBones.size();
 				sBones.resize(base + (size_t)part->Bones * 12u);
 				for (UInt32 b = 0; b < part->Bones; b++) {
@@ -4753,6 +5088,10 @@ namespace {
 				inst.geom[2] = pm->vertexOffset;
 				inst.geom[3] = baseFlags | (pm->hasTangent ? kFlagHasTangent : 0u) | kFlagSkinned | ((boneOffset & 0x3FFFu) << 17u);
 				sInstances.push_back(inst);
+			}
+			if (ObjectMotion::Live) {
+				if (useGdwMotion) TrackMotionInGdwSkinned(g, skinPrep.partCount, instBase, partBoneBases, partBoneCounts);
+				else if (NoteSkinnedMotionOf) NoteSkinnedMotionOf(g, sTmpSkinBones.data(), skin->Bones);
 			}
 			sSkinnedClaimed++;
 			sSkinnedParts += skinPrep.partCount;
@@ -5217,6 +5556,19 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	ResetInnerMatTable();
 	sHasCoatedInsts = false;
 	sBones.clear();
+	sWorldDrawnThisFrame = false;
+	sMotionEntries.clear();
+	sMotionCmdsBack.clear();
+	sMotionCmdsTwo.clear();
+	sMotionDrawnCount = 0u;
+	if (sBoneBufs[0] && sBoneBufs[1]) {
+		const UInt32 curFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		sBoneRing = (sMotionPrevValid && sMotionPrevFrame == curFrame - 1u) ? (sMotionPrevBoneSlot ^ 1u) : 0u;
+		sBoneBuf = sBoneBufs[sBoneRing];
+		sPrevBoneBuf = sBoneBufs[sBoneRing ^ 1u];
+		if (ObjectMotion::Live && (curFrame - sMotionHist.lastPruneFrame) >= 120u)
+			sMotionHist.Prune(curFrame);
+	}
 	sClaimedPasses.Clear();
 	sClaimedAdGeom.Clear();
 	sClaimedL30Geom.Clear();
@@ -6553,6 +6905,11 @@ void RenderWorld(IDirect3DDevice9* dev) {
 			if (!hasOuter) return;
 		} else {
 			nearPayloadQueued = (d0.MultiSampleType == D3DMULTISAMPLE_NONE);
+			sWorldDrawnThisFrame = true;
+			sWorldVpX = activeX; sWorldVpY = activeY; sWorldVpW = activeW; sWorldVpH = activeH;
+			sWorldMsaa = (d0.MultiSampleType != D3DMULTISAMPLE_NONE);
+			sLastWorldMsaa = sWorldMsaa;
+			sWorldInstCount = instCount;
 		}
 
 		// Pass 2: resolve current depth -> build mid-frame Hi-Z -> recover disoccluded -> draw
@@ -6950,6 +7307,175 @@ void RenderWorld(IDirect3DDevice9* dev) {
 	const float renderMs = sQpcInvMs > 0.0 ? (float)((double)(rt0End.QuadPart - rt0Start.QuadPart) * sQpcInvMs) : 0.0f;
 	Stats.renderMs = renderMs;
 	sRenderMsSum  += renderMs;
+}
+
+void RenderObjectMotion(IDirect3DDevice9* dev) {
+	if (!sWorldDrawnThisFrame) return;
+	sWorldDrawnThisFrame = false;
+
+	const UInt32 frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+	auto commitPrev = [&]() {
+		sPrevBones.swap(sBones);
+		sMotionPrevCam[0]   = sCamOrigin[0];
+		sMotionPrevCam[1]   = sCamOrigin[1];
+		sMotionPrevCam[2]   = sCamOrigin[2];
+		sMotionPrevBoneSlot = sBoneRing;
+		sMotionPrevFrame    = frame;
+		sMotionPrevValid    = true;
+	};
+
+	if (!ObjectMotion::Live) {
+		if (sMotionPrevValid) {
+			sMotionPrevValid = false;
+			sMotionHist.Clear();
+			sPrevBones.clear();
+		}
+		Stats.motionDrawn = 0u;
+		return;
+	}
+	if (!sReady || !sBindless || !dev || !IsMotionFastPathReady() || sWorldMsaa) {
+		sMotionPrevValid = false;
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	const bool cameraCut = !TheShaderManager || TheShaderManager->GameState.isCameraCut;
+	const UInt32 motionCount = (UInt32)sMotionEntries.size();
+	if (cameraCut || !sMotionPrevValid || sMotionPrevFrame != frame - 1u || motionCount == 0u) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	ComPtr<IDirect3DSurface9> ds;
+	if (FAILED(dev->GetDepthStencilSurface(&ds.ptr)) || !ds.ptr) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+	D3DSURFACE_DESC dsDesc = {};
+	if (FAILED(ds.ptr->GetDesc(&dsDesc)) || dsDesc.MultiSampleType != D3DMULTISAMPLE_NONE || !dsDesc.Width || !dsDesc.Height) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+	if (!ObjectMotion::EnsureTarget(dev, dsDesc.Width, dsDesc.Height)) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	ID3D9NvrExt* ext = DxvkCompute::Extension();
+	if (!ext) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	static GpuTimer gdwMotionTimer("  GDW: object motion");
+	GpuProfileScope gdwMotionGpu(gdwMotionTimer, dev);
+	HookTimer::Scope _htOm(HookTimer::kObjectMotionRender);
+
+	// Re-upload near sLastWorldFrame if outer ring had to share sFrameBuf.
+	if (!sOuterFrameBuf && !UploadBufferChunked(ext, sFrameBuf, 0, &sLastWorldFrame, sizeof(sLastWorldFrame))) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	const UInt32 backCount = (UInt32)sMotionCmdsBack.size();
+	const UInt32 twoCount  = (UInt32)sMotionCmdsTwo.size();
+	const UInt32 totalCmds = backCount + twoCount;
+	if (totalCmds == 0u || totalCmds > kMaxMotionInstances) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	sMotionCmdsPack.clear();
+	sMotionCmdsPack.reserve(totalCmds);
+	sMotionCmdsPack.insert(sMotionCmdsPack.end(), sMotionCmdsBack.begin(), sMotionCmdsBack.end());
+	sMotionCmdsPack.insert(sMotionCmdsPack.end(), sMotionCmdsTwo.begin(), sMotionCmdsTwo.end());
+
+	if (!UploadBufferChunked(ext, sMotionInstBuf, 0, sMotionEntries.data(), motionCount * (UINT)sizeof(GpuMotionEntry)) ||
+		!UploadBufferChunked(ext, sMotionIndBuf, 0, sMotionCmdsPack.data(), totalCmds * (UINT)sizeof(DrawIndexedIndirectCmd))) {
+		commitPrev();
+		Stats.motionDrawn = 0u;
+		return;
+	}
+
+	dev->ColorFill(ObjectMotion::Surface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+
+	MotionPushData pc = {};
+	pc.camDeltaMaxSq[0] = (float)(sCamOrigin[0] - sMotionPrevCam[0]);
+	pc.camDeltaMaxSq[1] = (float)(sCamOrigin[1] - sMotionPrevCam[1]);
+	pc.camDeltaMaxSq[2] = (float)(sCamOrigin[2] - sMotionPrevCam[2]);
+	pc.camDeltaMaxSq[3] = 512.0f * 512.0f;
+	pc.meta[0] = motionCount;
+	pc.meta[1] = sWorldInstCount;
+	pc.meta[2] = kMaxVertices;
+	pc.meta[3] = 0u;
+
+	NVR_EXT_DEPTH_STENCIL dsState = {};
+	dsState.pResource        = ds.ptr;
+	dsState.DepthTest        = TRUE;
+	dsState.DepthWrite       = FALSE;
+	dsState.DepthCompare     = NVR_EXT_COMPARE_EQUAL;
+	dsState.StencilReadMask  = 0xFFu;
+	dsState.StencilWriteMask = 0xFFu;
+
+	NVR_EXT_BINDLESS_DRAW_DESC dd = {};
+	dd.pPipeline          = sMotionPipe;
+	dd.TargetCount        = 1u;
+	dd.Targets[0]         = { ObjectMotion::Surface, 0u, 0u, FALSE };
+	dd.pDepthStencil      = &dsState;
+	dd.ViewportX          = (INT)sWorldVpX;
+	dd.ViewportY          = (INT)sWorldVpY;
+	dd.ViewportWidth      = sWorldVpW;
+	dd.ViewportHeight     = sWorldVpH;
+	dd.Multisample        = FALSE;
+	dd.StorageBufferCount = 6u;
+	dd.pStorageBuffers[0] = sFrameBuf;
+	dd.pStorageBuffers[1] = sInstanceBuf;
+	dd.pStorageBuffers[2] = sVertexBuf;
+	dd.pStorageBuffers[3] = sBoneBuf;
+	dd.pStorageBuffers[4] = sMotionInstBuf;
+	dd.pStorageBuffers[5] = sPrevBoneBuf;
+	dd.pIndexBuffer       = sIndexBuf;
+	dd.pIndirectArgs      = sMotionIndBuf;
+	dd.IndirectStride     = sizeof(DrawIndexedIndirectCmd);
+	dd.pCountBuffer       = nullptr;
+	dd.pPushData          = &pc;
+	dd.PushDataSize       = sizeof(pc);
+
+	bool drawOk = true;
+	if (backCount > 0u) {
+		dd.CullMode       = NVR_EXT_CULL_BACK;
+		dd.IndirectOffset = 0u;
+		dd.MaxDrawCount   = backCount;
+		if (FAILED(sBindless->DrawBindlessIndirectCount(&dd))) drawOk = false;
+	}
+	if (twoCount > 0u && drawOk) {
+		dd.CullMode       = NVR_EXT_CULL_NONE;
+		dd.IndirectOffset = backCount * (UINT)sizeof(DrawIndexedIndirectCmd);
+		dd.MaxDrawCount   = twoCount;
+		if (FAILED(sBindless->DrawBindlessIndirectCount(&dd))) drawOk = false;
+	}
+
+	if (drawOk) {
+		ObjectMotion::GdwDrawnThisFrame = true;
+		ObjectMotion::GdwDrawnCount = motionCount;
+		sMotionDrawnCount = motionCount;
+		Stats.motionDrawn = motionCount;
+	} else {
+		static bool sWarnedMotionDraw = false;
+		if (!sWarnedMotionDraw) {
+			sWarnedMotionDraw = true;
+			Logger::Log("[WARNING] GpuDrivenWorld: Phase 7 ObjectMotion DrawBindlessIndirectCount failed");
+		}
+		Stats.motionDrawn = 0u;
+	}
+	commitPrev();
 }
 
 void RenderDeferredPayload(IDirect3DDevice9* dev) {
@@ -9400,6 +9926,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 }
 
 void OnFrameEnd() {
+	sWorldDrawnThisFrame = false;
 	RefreshSettings();
 	if (!sOuterTickedThisFrame)
 		OuterRingLod::PollIdle();
@@ -9482,6 +10009,16 @@ void ReleaseResources() {
 	sGrassUploadedThisFrame = false;
 	sInstances.clear(); sInstances.shrink_to_fit();
 	sBones.clear(); sBones.shrink_to_fit();
+	sPrevBones.clear(); sPrevBones.shrink_to_fit();
+	sMotionHist.Release();
+	sMotionEntries.clear(); sMotionEntries.shrink_to_fit();
+	sMotionCmdsBack.clear(); sMotionCmdsBack.shrink_to_fit();
+	sMotionCmdsTwo.clear(); sMotionCmdsTwo.shrink_to_fit();
+	sMotionCmdsPack.clear(); sMotionCmdsPack.shrink_to_fit();
+	sMotionPrevValid = false;
+	sMotionPrevFrame = 0xFFFFFFFFu;
+	sWorldDrawnThisFrame = false;
+	sMotionReady = false;
 	sTmpSkinBones.clear(); sTmpSkinBones.shrink_to_fit();
 	sTmpVerts.clear(); sTmpVerts.shrink_to_fit();
 	sTmpIndices.clear(); sTmpIndices.shrink_to_fit();
@@ -9582,7 +10119,14 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sInstanceBuf);
 	DxvkCompute::Drop(sOuterInstBuf);
 	DxvkCompute::Drop(sMaterialBuf);
-	DxvkCompute::Drop(sBoneBuf);
+	DxvkCompute::Drop(sBoneBufs[0]);
+	DxvkCompute::Drop(sBoneBufs[1]);
+	sBoneBuf = nullptr;
+	sPrevBoneBuf = nullptr;
+	sBoneRing = 0u;
+	DxvkCompute::Drop(sMotionPipe);
+	DxvkCompute::Drop(sMotionInstBuf);
+	DxvkCompute::Drop(sMotionIndBuf);
 	DxvkCompute::Drop(sFrameBuf);
 	DxvkCompute::Drop(sIndirectBuf);
 	DxvkCompute::Drop(sCountBuf);

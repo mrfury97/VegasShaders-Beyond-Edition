@@ -13,6 +13,8 @@ layout(set = 1, binding = 2, std430) readonly buffer VertexBuf    { GpuWorldVert
 #endif
 layout(set = 1, binding = 3, std430) readonly buffer BonesBuf     { vec4 boneRows[]; };
 
+invariant gl_Position;
+
 layout(location = 0) out vec3 v_worldPos;
 layout(location = 1) out vec3 v_smoothNormal;
 layout(location = 2) out vec4 v_tangent;

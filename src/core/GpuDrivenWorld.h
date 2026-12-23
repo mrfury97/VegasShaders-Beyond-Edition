@@ -107,6 +107,7 @@ namespace GpuDrivenWorld {
 		unsigned ring0ShadowCascades = 0;
 		unsigned ring0ShadowSkipped = 0;
 		float    ring0Ms = 0.0f;
+		unsigned motionDrawn = 0;
 		unsigned unclaimedCount = 0;
 		UnclaimedPassStat unclaimed[8] = {};
 	};
@@ -125,6 +126,7 @@ namespace GpuDrivenWorld {
 	void NotifyNearRefDrawn(UInt32 refFid);
 	void RegisterGrassIniSetting(GameSetting* setting);
 	void RenderWorld(IDirect3DDevice9* dev);
+	void RenderObjectMotion(IDirect3DDevice9* dev);
 	void RenderBlendedOverlays(IDirect3DDevice9* dev, void* accumulator, UInt32 arg);
 	bool HasDeferredPayload();
 	void RenderDeferredPayload(IDirect3DDevice9* dev);
