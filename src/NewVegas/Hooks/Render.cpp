@@ -52,6 +52,7 @@
 #include "../../core/PassSort.h"	// UNOFFICIAL 2026-11-14 PassSort (test only): pass 0xFC sorted by mesh before the main list (FD-BATCH-DESIGN.md iv)
 #include "../../core/MergeCopies.h"	// UNOFFICIAL 2026-11-14 MergeCopies (test only): pass 0xFC copies as one instanced draw (FD-MERGE-RESULTS.md)
 #include "../../core/GpuDrivenWorld.h"	// UNOFFICIAL 2026-12-03 GpuDrivenWorld: hybrid Vulkan bindless + vkCmdDrawIndexedIndirectCount static world renderer
+#include "../../core/GpuWorldEligibility.h"
 #include "../../core/AssetBank.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: 64-bit Vulkan asset & memory server client
 #include "../../core/OuterRingLod.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: static outer-ring LOD manager
 #include "../../core/TextureOffload.h"	// UNOFFICIAL 2026-12-06 1.10-assetbank: opt-in 4K static world texture proxy offload
@@ -6426,6 +6427,25 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && gSkipWaterPlanarThisFrame && gWaterDepthCull.valid) {
 		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
 		if (rpv && rpv->geometry && IsWaterDepthPassOutsideFrustum(rpv->geometry)) return;
+	}
+	if (ShaderSplit::CurrentContext == ShaderSplit::World) {
+		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
+		if (rpv && rpv->geometry && rpv->geometry->m_pcName) {
+			const uint8_t* hud = *reinterpret_cast<const uint8_t* const*>(0x011D96C0u);
+			const bool scoped = (hud != nullptr) && (hud[0x1FCu] != 0u);
+			const bool inVats = (*reinterpret_cast<const uint32_t*>(0x011F2250u + 0x08u) != 0u);
+			const bool allowCull = (InterfaceManager != nullptr) && (InterfaceManager->currentMode == 1) && !scoped && !inVats;
+			if (allowCull) {
+				const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+				const NiPoint3& gp = rpv->geometry->m_worldTransform.pos;
+				const float dx = gp.x - cam.x;
+				const float dy = gp.y - cam.y;
+				const float dz = gp.z - cam.z;
+				const float distSq = dx * dx + dy * dy + dz * dz;
+				if (GpuWorldEligibility::IsDistantFacialSubPartCullable(rpv->geometry->m_pcName, distSq, true))
+					return;
+			}
+		}
 	}
 	TerrainProbe::Note((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 #if NVR_TEST_TOOLS

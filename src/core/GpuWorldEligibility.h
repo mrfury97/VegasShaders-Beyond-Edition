@@ -117,31 +117,65 @@ namespace GpuWorldEligibility {
 		return -1;
 	}
 
+	inline bool IsCaseInsensitivePrefix(const char* s, const char* prefix) noexcept {
+		if (!s || !prefix) return false;
+		for (size_t i = 0; prefix[i] != '\0'; ++i) {
+			unsigned char a = static_cast<unsigned char>(s[i]);
+			if (a == 0u) return false;
+			if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+			unsigned char b = static_cast<unsigned char>(prefix[i]);
+			if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + ('a' - 'A'));
+			if (a != b) return false;
+		}
+		return true;
+	}
+
+	// Optional distant interior mouth & sub-pixel eye cull predicate for RenderPassStandardHook (World context only;
+	// caller disables during menus, dialogue, VATS, and scoped aiming).
+	inline bool IsDistantFacialSubPartCullable(const char* geomName, float distSq, bool allowCull) noexcept {
+		if (!allowCull || !geomName) return false;
+		if (!IsCaseInsensitivePrefix(geomName, "facegen")) return false;
+		const char* tail = geomName + 7;
+		if (IsCaseInsensitivePrefix(tail, "teeth") ||
+			IsCaseInsensitivePrefix(tail, "tongue") ||
+			IsCaseInsensitivePrefix(tail, "mouth")) {
+			return distSq > (450.0f * 450.0f);
+		}
+		if (IsCaseInsensitivePrefix(tail, "eye")) {
+			return distSq > (1500.0f * 1500.0f);
+		}
+		return false;
+	}
+
 	// Reject CPU-morphed geometry (FaceGen lip-sync/blinking/expressions, VOLATILE buffers, FaceGen* sub-meshes,
 	// BSFaceGenNiNode children, and animated-controller FaceGen meshes) so static sMeshCache never freezes animated
 	// vertices on D3D9-owned facial meshes.
 	// Phase 6: bone-skinned SkinShader body/arm/hand meshes (e.g. Arms:0, LeftHand01) carry BSShaderProperty::FaceGen
 	// (0x400) solely for fg0/fg1 skin-tone tint maps (static VBs, not under BSFaceGenNiNode, not FaceGen*, no morph
 	// controller, and GetOrUploadMesh still rejects D3DUSAGE_DYNAMIC VBs).
+	// NVActorPerf Phase 4 bridge: allow static-VB FaceGenAccessory (rigid glasses/earrings) and NVActorPerf-frozen
+	// distant FaceGenFace (automatic 0-frame fallback to D3D9 the instant NVActorPerf unfreezes the head).
 	inline bool IsCpuMorphedGeometry(
 		uint32_t shadeFl0,
 		uint16_t dirtyFlags,
 		const char* geomName,
 		bool allowFaceGenSkinTint = false,
 		bool underFaceGenNode = false,
-		bool hasController = false) noexcept {
-		if (underFaceGenNode) return true;
+		bool hasController = false,
+		bool allowFrozenFaceGen = false,
+		bool allowStaticFaceGenAccessory = false) noexcept {
 		if ((dirtyFlags & 0x7000u) == 0x2000u) return true;        // NiGeometryData::VOLATILE consistency
-		if (geomName) {
-			static constexpr char kPrefix[] = "facegen";
-			bool match = true;
-			for (size_t i = 0; i < 7u; i++) {
-				unsigned char c = static_cast<unsigned char>(geomName[i]);
-				if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
-				if (c != static_cast<unsigned char>(kPrefix[i])) { match = false; break; }
-			}
-			if (match) return true;
+		const bool isFaceGenPrefix = IsCaseInsensitivePrefix(geomName, "facegen");
+		if (allowStaticFaceGenAccessory && isFaceGenPrefix && !hasController &&
+			(shadeFl0 & 0x00000400u) == 0u && IsCaseInsensitivePrefix(geomName + 7, "accessory")) {
+			return false;
 		}
+		if (allowFrozenFaceGen && isFaceGenPrefix && !hasController &&
+			IsCaseInsensitivePrefix(geomName + 7, "face")) {
+			return false;
+		}
+		if (underFaceGenNode) return true;
+		if (isFaceGenPrefix) return true;
 		if ((shadeFl0 & 0x00000400u) != 0u) {                      // BSShaderProperty::FaceGen
 			if (!allowFaceGenSkinTint || hasController) return true;
 		}

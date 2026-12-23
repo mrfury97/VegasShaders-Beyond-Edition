@@ -2074,6 +2074,19 @@ static void TestPhaseCSkinEligibility() {
 	CHECK(IsCpuMorphedGeometry(0x00000000u, 0x0000u, "facegenface"), "facegenface case-insensitive rejected");
 	CHECK(!IsCpuMorphedGeometry(0x00000000u, 0x4000u, "Arms01"), "STATIC Arms01 allowed");
 	CHECK(!IsCpuMorphedGeometry(0x00000000u, 0x0000u, "Arms01"), "MUTABLE Arms01 allowed");
+	// NVActorPerf Phase 4 bridge tests: frozen FaceGenFace & static FaceGenAccessory & distant mouth/eye cull.
+	CHECK(!IsCpuMorphedGeometry(0x00000400u, 0x0000u, "FaceGenFace", true, true, false, true, false), "Phase 4: frozen FaceGenFace allowed");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x2000u, "FaceGenFace", true, true, false, true, false), "Phase 4: VOLATILE FaceGenFace still rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "FaceGenFace", true, true, true, true, false), "Phase 4: controller FaceGenFace still rejected");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x0000u, "FaceGenFace", true, true, false, false, false), "Phase 4: unfrozen FaceGenFace rejected");
+	CHECK(!IsCpuMorphedGeometry(0x00000000u, 0x4000u, "FaceGenAccessory", false, true, false, false, true), "Phase 4: static FaceGenAccessory allowed");
+	CHECK(IsCpuMorphedGeometry(0x00000400u, 0x4000u, "FaceGenAccessory", false, true, false, false, true), "Phase 4: FaceGen-flagged accessory rejected");
+	CHECK(IsDistantFacialSubPartCullable("FaceGenTeethLower", 500.0f * 500.0f, true), "Phase 4: distant teeth culled >450u");
+	CHECK(!IsDistantFacialSubPartCullable("FaceGenTeethLower", 300.0f * 300.0f, true), "Phase 4: close teeth kept <=450u");
+	CHECK(!IsDistantFacialSubPartCullable("FaceGenTeethLower", 900.0f * 900.0f, false), "Phase 4: teeth kept when cull disabled");
+	CHECK(IsDistantFacialSubPartCullable("FaceGenEyeLeft", 1600.0f * 1600.0f, true), "Phase 4: distant eyes culled >1500u");
+	CHECK(!IsDistantFacialSubPartCullable("FaceGenEyeLeft", 1200.0f * 1200.0f, true), "Phase 4: mid-range eyes kept <=1500u");
+	CHECK(!IsDistantFacialSubPartCullable("FaceGenFace", 2000.0f * 2000.0f, true), "Phase 4: FaceGenFace never culled by subpart rule");
 	std::printf("PASS: TestPhaseCSkinEligibility\n");
 }
 
