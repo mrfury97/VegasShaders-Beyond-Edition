@@ -991,7 +991,8 @@ bool ShadowManager::IsRefracting(TESObjectREFR* Ref) {
 
 // False for geometry without a shader property and for refraction, fire refraction and (dynamic) decal shaders: no shadow.
 bool ShadowManager::CheckShaderFlags(NiGeometry* Geometry) {
-	auto* bsProp = static_cast<BSShaderProperty*>(Geometry->GetProperty(NiProperty::kType_Shade));
+	auto* bsProp = static_cast<BSShaderProperty*>(Geometry->propertyState.m_spShadeProperty);
+	if (bsProp == nullptr) bsProp = static_cast<BSShaderProperty*>(Geometry->GetProperty(NiProperty::kType_Shade));
 	if (bsProp == nullptr) return false;
 	const bool excluded = bsProp->GetFlag(BSSP_REFRACTION) || bsProp->GetFlag(BSSP_FIRE_REFRACTION) ||
 		bsProp->GetFlag(BSSP_DECAL) || bsProp->GetFlag(BSSP_DYNAMIC_DECAL);

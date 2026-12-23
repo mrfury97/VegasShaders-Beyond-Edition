@@ -66,7 +66,8 @@ namespace ObjectMotion {
 		slot = { geo, &e };
 		return e;
 	}
-	inline std::vector<NiGeometry*> Moving;
+	struct MovingItem { NiGeometry* geo; Entry* entry; };
+	inline std::vector<MovingItem> Moving;
 	inline UInt32 NoteFrame = 0;		// the frame the notes are for (Moving is cleared when it changes)
 	inline UInt32 LastPrune = 0;
 	inline bool CamPrevKnown = false;
@@ -123,12 +124,27 @@ namespace ObjectMotion {
 	// usual distance; TAA and FSR treat what is under it as still anyway). Rotation: the change of a rotation entry times the reach
 	// (the bound's radius for a rigid object; 64 units for a bone, a limb's length).
 	constexpr float MinMove = 0.05f, BoneReach = 64.0f;
-	inline bool TransformDiffers(const NiTransform& a, const NiTransform& b, float reach) {
+	inline float CamDist(const NiGeometry* geo, const D3DXVECTOR3& cam) {
+		const NiBound* b = geo->m_kWorldBound;
+		const float px = b ? b->Center.x : geo->m_worldTransform.pos.x;
+		const float py = b ? b->Center.y : geo->m_worldTransform.pos.y;
+		const float pz = b ? b->Center.z : geo->m_worldTransform.pos.z;
+		const float dx = px - cam.x, dy = py - cam.y, dz = pz - cam.z;
+		return sqrtf(dx * dx + dy * dy + dz * dz);
+	}
+	// Phase 4: smooth distance-scaled threshold (exact MinMove up to 200 units, ~0.21 screen pixels beyond) +
+	// skip tiny sub-~1.5 px meshes (e.g. distant NPC eyeballs/teeth/tongue) past 256 units while keeping full close-up motion.
+	inline float EffMinMove(float dist) { return (std::max)(MinMove, dist * 0.00025f); }
+	inline bool SkipTinyDistant(const NiGeometry* geo, float dist) {
+		const NiBound* b = geo->m_kWorldBound;
+		return b && b->Radius > 0.0f && dist > 256.0f && b->Radius < dist * 0.002f;
+	}
+	inline bool TransformDiffers(const NiTransform& a, const NiTransform& b, float reach, float minMove = MinMove) {
 		const float dx = a.pos.x - b.pos.x, dy = a.pos.y - b.pos.y, dz = a.pos.z - b.pos.z;
-		if (dx * dx + dy * dy + dz * dz > MinMove * MinMove) return true;
+		if (dx * dx + dy * dy + dz * dz > minMove * minMove) return true;
 		float rot = fabsf(a.scale - b.scale);
 		for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) rot = (std::max)(rot, fabsf(a.rot.data[i][j] - b.rot.data[i][j]));
-		return rot * (std::max)(reach, 1.0f) > MinMove;
+		return rot * (std::max)(reach, 1.0f) > minMove;
 	}
 
 	// After a world-context RenderPassStandard (rigid geometry).
@@ -147,12 +163,16 @@ namespace ObjectMotion {
 		e.camCur = CameraNow();
 		e.seen = frame;
 		Noted++;
+		if (!e.hasPrev) return;
+		const float dist = CamDist(geo, e.camCur);
+		if (SkipTinyDistant(geo, dist)) return;
+		const float minMove = EffMinMove(dist);
 		const float reach = geo->m_kWorldBound ? geo->m_kWorldBound->Radius : 64.0f;
-		if (e.hasPrev && TransformDiffers(e.prev, e.cur, reach)) {
+		if (TransformDiffers(e.prev, e.cur, reach, minMove)) {
 			if (SkipCameraFollow) {
 				NiTransform carried = e.prev;	// last frame's, carried along by the camera's move
 				carried.pos.x += e.camCur.x - e.camPrev.x; carried.pos.y += e.camCur.y - e.camPrev.y; carried.pos.z += e.camCur.z - e.camPrev.z;
-				if (!TransformDiffers(carried, e.cur, reach)) { CameraFollowers++; return; }
+				if (!TransformDiffers(carried, e.cur, reach, minMove)) { CameraFollowers++; return; }
 				// UNOFFICIAL 2026-11-01 (user: the ring round the player is back, FSR 0.33, every effect off but TAA; DebugView 3 showed a band of
 				// zero motion on the ground at the dome's radius; the log: moved '' rigid, move = the camera's to the hundredth, radius 1061): the
 				// sky dome also turns a little every frame (the sky's own rotation), and at a 1061-unit reach that alone failed the test above,
@@ -171,20 +191,21 @@ namespace ObjectMotion {
 					if (px * px + py * py + pz * pz <= tol * tol) { CameraFollowers++; return; }
 				}
 			}
-			Moving.push_back(geo);
+			Moving.push_back({ geo, &e });
 		}
 	}
 
 	// Did any bone move in the WORLD (the matrices are camera relative: the rotations compare as they are, the translations with the camera added)?
-	inline bool BonesMoved(const Entry& e) {
+	inline bool BonesMoved(const Entry& e, float minMove = MinMove) {
 		if (e.bones.size() != e.prevBones.size()) return false;
 		const D3DXVECTOR3 d = e.camCur - e.camPrev;
+		const float rotThresh = minMove / BoneReach;
 		for (size_t b = 0; b + 12 <= e.bones.size(); b += 12) {
 			const float* n = &e.bones[b]; const float* p = &e.prevBones[b];
 			for (int r = 0; r < 3; r++) {
-				for (int k = 0; k < 3; k++) if (fabsf(n[r * 4 + k] - p[r * 4 + k]) * BoneReach > MinMove) return true;
+				for (int k = 0; k < 3; k++) if (fabsf(n[r * 4 + k] - p[r * 4 + k]) > rotThresh) return true;
 				const float dt = (n[r * 4 + 3] + (&d.x)[r]) - p[r * 4 + 3];
-				if (fabsf(dt) > MinMove) return true;
+				if (fabsf(dt) > minMove) return true;
 			}
 		}
 		return false;
@@ -218,7 +239,10 @@ namespace ObjectMotion {
 		e.cur = geo->m_worldTransform;
 		e.seen = frame;
 		Noted++;
-		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
+		if (!e.hasPrev) return;
+		const float dist = CamDist(geo, e.camCur);
+		if (SkipTinyDistant(geo, dist)) return;
+		if (BonesMoved(e, EffMinMove(dist))) Moving.push_back({ geo, &e });
 	}
 
 	// Same as NoteSkinned, using bone matrices built directly by GpuDrivenWorld instead of skin->BoneMatrixes.
@@ -241,7 +265,10 @@ namespace ObjectMotion {
 		e.cur = geo->m_worldTransform;
 		e.seen = frame;
 		Noted++;
-		if (e.hasPrev && BonesMoved(e)) Moving.push_back(geo);
+		if (!e.hasPrev) return;
+		const float dist = CamDist(geo, e.camCur);
+		if (SkipTinyDistant(geo, dist)) return;
+		if (BonesMoved(e, EffMinMove(dist))) Moving.push_back({ geo, &e });
 	}
 
 	inline IDirect3DTexture9* CachedDepthPtr = nullptr;
@@ -324,6 +351,28 @@ namespace ObjectMotion {
 			d->SetVertexShaderConstantF(base, &packed[0].x, maxWritten * 3);
 	}
 
+	// Phase 4: pack and camera-shift previous-frame partition bones directly without copying the whole skeleton into PrevBonesScratch.
+	inline void UploadBonesShifted(IDirect3DDevice9* d, UINT base, const float* bones, size_t boneCount, const unsigned short* map, unsigned count, const D3DXVECTOR3& shift) {
+		if (count > 18) count = 18;
+		if (count == 0) return;
+		D3DXVECTOR4 packed[54];
+		unsigned maxWritten = 0;
+		for (unsigned i = 0; i < count; i++) {
+			const unsigned b = map ? map[i] : i;
+			if (b >= boneCount) {
+				memset(&packed[i * 3], 0, sizeof(D3DXVECTOR4) * 3);
+				continue;
+			}
+			memcpy(&packed[i * 3], bones + b * 12, sizeof(float) * 12);
+			packed[i * 3 + 0].w += shift.x;
+			packed[i * 3 + 1].w += shift.y;
+			packed[i * 3 + 2].w += shift.z;
+			maxWritten = i + 1;
+		}
+		if (maxWritten > 0)
+			d->SetVertexShaderConstantF(base, &packed[0].x, maxWritten * 3);
+	}
+
 	// A world transform as a camera-relative row-vector matrix (RenderManager::CreateD3DMatrix with a given camera).
 	inline void MatrixOf(D3DXMATRIX& m, const NiTransform& t, const D3DXVECTOR3& camera) {
 		const NiMatrix33& r = t.rot; const float s = t.scale;
@@ -342,24 +391,21 @@ namespace ObjectMotion {
 	}
 
 	// One moved geometry into the motion target (shaders, view-projection and states already set). kind: 0 nothing drawn, 1 rigid, 2 skinned.
-	inline std::vector<float> PrevBonesScratch;
-	__declspec(noinline) inline void DrawOne(IDirect3DDevice9* d, NiGeometry* geo, int& kind) {
+	__declspec(noinline) inline void DrawOne(IDirect3DDevice9* d, NiGeometry* geo, const Entry& e, int& lastKind, int& kind) {
 		kind = 0;
-		auto found = Map.find(geo);
-		if (found == Map.end() || !found->second.hasPrev || !geo->geomData) return;
-		const Entry& e = found->second;
+		if (!e.hasPrev || !geo || !geo->geomData) return;
 		if (e.skinned) {
 			NiSkinInstance* skin = geo->skinInstance;
 			if (!skin || !skin->SkinPartition || !skin->SkinPartition->Partitions) return;
-			const float flag[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-			d->SetVertexShaderConstantF(8, flag, 1);
-			// Last frame's bones are relative to last frame's camera: moved to this frame's, so both palettes sit in one space and the
-			// difference is the move in the world (no camera term).
-			PrevBonesScratch.assign(e.prevBones.begin(), e.prevBones.end());
+			if (lastKind != 2) {
+				static constexpr float flag[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+				static constexpr float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				d->SetVertexShaderConstantF(8, flag, 1);
+				d->SetVertexShaderConstantF(122, none, 1);
+				lastKind = 2;
+			}
+			// Last frame's bones are relative to last frame's camera: moved to this frame's while packing each partition.
 			const D3DXVECTOR3 shift = e.camPrev - e.camCur;
-			for (size_t b = 0; b + 12 <= PrevBonesScratch.size(); b += 12) { PrevBonesScratch[b + 3] += shift.x; PrevBonesScratch[b + 7] += shift.y; PrevBonesScratch[b + 11] += shift.z; }
-			const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-			d->SetVertexShaderConstantF(122, none, 1);
 			DismemberPartition* dismember = skin->IsKindOf<BSDismemberSkinInstance>() ? ((BSDismemberSkinInstance*)skin)->partitions : nullptr;
 			const size_t boneCount = e.bones.size() / 12;
 			for (UInt32 p = 0; p < skin->SkinPartition->PartitionsCount; p++) {
@@ -367,7 +413,7 @@ namespace ObjectMotion {
 				NiSkinPartition::Partition* part = &skin->SkinPartition->Partitions[p];
 				if (!part->BuffData) continue;
 				UploadBones(d, 9, e.bones.data(), boneCount, part->pBones, part->Bones);
-				UploadBones(d, 64, PrevBonesScratch.data(), boneCount, part->pBones, part->Bones);
+				UploadBonesShifted(d, 64, e.prevBones.data(), boneCount, part->pBones, part->Bones, shift);
 				Drawer->DrawSkinnedGeometryBuffer(geo, part->BuffData, part);
 			}
 			kind = 2;
@@ -375,8 +421,11 @@ namespace ObjectMotion {
 		}
 		NiGeometryBufferData* buffers = geo->geomData->m_pkBuffData;
 		if (!buffers || !buffers->VertCount) return;
-		const float flag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-		d->SetVertexShaderConstantF(8, flag, 1);
+		if (lastKind != 1) {
+			static constexpr float flag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			d->SetVertexShaderConstantF(8, flag, 1);
+			lastKind = 1;
+		}
 		D3DXMATRIX now, before;
 		MatrixOf(now, e.cur, e.camCur);
 		MatrixOf(before, e.prev, e.camPrev);
@@ -389,9 +438,18 @@ namespace ObjectMotion {
 		kind = 1;
 	}
 
-	// (A geometry freed between its note and this pass would fault: caught, and the feature goes off rather than the game down.)
-	inline bool DrawGuarded(IDirect3DDevice9* d, NiGeometry* geo, int& kind) {
-		__try { DrawOne(d, geo, kind); return true; }
+	// Phase 4: one SEH frame around the entire Moving batch (instead of one per geometry); identical fault handling.
+	__declspec(noinline) inline bool DrawAllGuarded(IDirect3DDevice9* d, const MovingItem* items, size_t count, unsigned& drawnGeos, unsigned& drawnSkinned) {
+		__try {
+			int lastKind = 0;
+			for (size_t i = 0; i < count; i++) {
+				int kind = 0;
+				DrawOne(d, items[i].geo, *items[i].entry, lastKind, kind);
+				if (kind) drawnGeos++;
+				if (kind == 2) drawnSkinned++;
+			}
+			return true;
+		}
 		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 	}
 
@@ -484,11 +542,9 @@ namespace ObjectMotion {
 		d->SetVertexShaderConstantF(123, forward, 1);
 
 		unsigned drawnGeos = 0, drawnSkinned = 0;
-		for (NiGeometry* geo : Moving) {
-			int kind = 0;
-			if (!DrawGuarded(d, geo, kind)) { Logger::Log("[ERROR] ObjectMotion: a fault drawing a moved geometry: off for the session"); Failed = true; break; }
-			if (kind) drawnGeos++;
-			if (kind == 2) drawnSkinned++;
+		if (!DrawAllGuarded(d, Moving.data(), Moving.size(), drawnGeos, drawnSkinned)) {
+			Logger::Log("[ERROR] ObjectMotion: a fault drawing a moved geometry: off for the session");
+			Failed = true;
 		}
 
 		// Put it all back.

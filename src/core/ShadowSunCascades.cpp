@@ -316,8 +316,11 @@ void ShadowManager::WalkSunChildren(NiAVObject* Root, unsigned mask, bool isLand
 			continue;
 		}
 
-		for (int i = 0; i < node->m_children.end; i++) {
-			NiAVObject* child = node->m_children.data[i];
+		NiAVObject* const* children = node->m_children.data;
+		const int nChildren = node->m_children.end;
+		for (int i = 0; i < nChildren; i++) {
+			if (i + 2 < nChildren && children[i + 2]) _mm_prefetch((const char*)children[i + 2], _MM_HINT_T0);
+			NiAVObject* child = children[i];
 			if (!child || (child->m_flags & NiAVObject::NiFlags::APP_CULLED)) continue; // culling children
 			NiBound* childBound = child->GetWorldBound();
 			unsigned cm = bigEnoughBound(childBound, m);
@@ -362,7 +365,7 @@ void ShadowManager::WalkSunObject(NiAVObject* Object, unsigned mask, bool isLODL
 	auto add = [this](unsigned m, NiGeometry* g, UInt8 pass, UInt8 dyn) {
 		for (unsigned c; m; ) { m = ForEachSunCascade(m, c); SunCasters[c].push_back({ g, pass, dyn }); }
 	};
-	const int skinned = skinnedGeoPass->TestObject(geo);
+	const int skinned = geo->skinInstance ? skinnedGeoPass->TestObject(geo) : 0;
 	const UInt8 dyn = (WalkSunDynamic || skinned == 1) ? 1 : 0;
 	if (skinned) { if (skinned == 1) add(mask, geo, kSunSkinned, 1); return; }
 	if (speedTreePass->TestObject(geo)) { add(mask, geo, kSunTree, dyn); return; }

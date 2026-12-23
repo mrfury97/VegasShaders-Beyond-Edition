@@ -403,8 +403,11 @@ ShadowRenderPass::ShadowRenderPass() { SetUpShadowPass(*this); }
 int ShadowRenderPass::TestObject(NiGeometry* caster) {
 	if (!caster->geomData || !caster->geomData->m_pkBuffData) return 0; // discard objects without buffer data
 
-	BSShaderProperty* shade = (BSShaderProperty*)caster->GetProperty(NiProperty::PropertyType::kType_Shade);
-	if (!shade || !shade->IsLightingProperty()) return 0;
+	BSShaderProperty* shade = (BSShaderProperty*)caster->propertyState.m_spShadeProperty;
+	if (!shade) shade = (BSShaderProperty*)caster->GetProperty(NiProperty::PropertyType::kType_Shade);
+	if (!shade) return 0;
+	const UInt32 vt = *(const UInt32*)shade;
+	if (vt != 0x10AE0D0u && vt != 0x10B9910u && !shade->IsLightingProperty()) return 0;
 	return 1;
 }
 
@@ -436,12 +439,16 @@ AlphaShadowRenderPass::AlphaShadowRenderPass() { SetUpShadowPass(*this); }
 int AlphaShadowRenderPass::TestObject(NiGeometry* caster) {
 	if (!caster->geomData || !caster->geomData->m_pkBuffData) return 0; // discard objects without buffer data
 
-	BSShaderProperty* shade = (BSShaderProperty*)caster->GetProperty(NiProperty::PropertyType::kType_Shade);
-	NiAlphaProperty* alpha = (NiAlphaProperty*)caster->GetProperty(NiProperty::PropertyType::kType_Alpha);
-
-	if (!shade || !shade->IsLightingProperty()) return 0;
+	// Phase 4: check direct propertyState.m_spAlphaProperty FIRST (rejects ~95% of opaque casters in 2 cycles).
+	NiAlphaProperty* alpha = caster->propertyState.m_spAlphaProperty;
 	if (!alpha) return 0;
 	if (!(alpha->flags & NiAlphaProperty::AlphaFlags::ALPHA_BLEND_MASK) && !(alpha->flags & NiAlphaProperty::AlphaFlags::TEST_ENABLE_MASK)) return 0;
+
+	BSShaderProperty* shade = (BSShaderProperty*)caster->propertyState.m_spShadeProperty;
+	if (!shade) shade = (BSShaderProperty*)caster->GetProperty(NiProperty::PropertyType::kType_Shade);
+	if (!shade) return 0;
+	const UInt32 vt = *(const UInt32*)shade;
+	if (vt != 0x10AE0D0u && vt != 0x10B9910u && !shade->IsLightingProperty()) return 0;
 	return 1;
 }
 

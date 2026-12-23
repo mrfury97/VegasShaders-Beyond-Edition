@@ -2,6 +2,7 @@
 // Hybrid Vulkan GPU-driven static world renderer paired with DXVK fork patch 0038 (ID3D9NvrExtBindless).
 
 #include "GpuDrivenWorld.h"
+#include <xmmintrin.h>
 #include "HookTimer.h"
 #include "GpuWorldEligibility.h"
 #include "Ring0Classifier.h"
@@ -127,6 +128,12 @@ namespace {
 	constexpr UInt32 kFlagPlantWind       = 0x40000000u;
 	constexpr UInt32 kFlagModelSpaceNorm  = 0x80000000u;
 
+	__forceinline bool IsFiniteFast(float f) {
+		UInt32 u;
+		std::memcpy(&u, &f, sizeof(u));
+		return (u & 0x7F800000u) != 0x7F800000u;
+	}
+
 	inline UInt32 PackOctSnorm2x16(float nx, float ny, float nz) {
 		const float len = sqrtf(nx * nx + ny * ny + nz * nz);
 		if (!(len > 1.0e-6f)) { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
@@ -140,8 +147,8 @@ namespace {
 			ox = sx;
 			oy = sy;
 		}
-		const int16_t qx = (int16_t)std::clamp((int)lrintf(std::clamp(ox, -1.0f, 1.0f) * 32767.0f), -32767, 32767);
-		const int16_t qy = (int16_t)std::clamp((int)lrintf(std::clamp(oy, -1.0f, 1.0f) * 32767.0f), -32767, 32767);
+		const int16_t qx = (int16_t)std::clamp(_mm_cvtss_si32(_mm_set_ss(std::clamp(ox, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
+		const int16_t qy = (int16_t)std::clamp(_mm_cvtss_si32(_mm_set_ss(std::clamp(oy, -1.0f, 1.0f) * 32767.0f)), -32767, 32767);
 		return (UInt32)(uint16_t)qx | ((UInt32)(uint16_t)qy << 16u);
 	}
 
@@ -151,9 +158,9 @@ namespace {
 			const float len = sqrtf(tx * tx + ty * ty + tz * tz);
 			if (!(len > 1.0e-6f)) { tx = 1.0f; ty = 0.0f; tz = 0.0f; }
 			else { tx /= len; ty /= len; tz /= len; }
-			q[0] = (int8_t)std::clamp((int)lrintf(std::clamp(tx, -1.0f, 1.0f) * 127.0f), -127, 127);
-			q[1] = (int8_t)std::clamp((int)lrintf(std::clamp(ty, -1.0f, 1.0f) * 127.0f), -127, 127);
-			q[2] = (int8_t)std::clamp((int)lrintf(std::clamp(tz, -1.0f, 1.0f) * 127.0f), -127, 127);
+			q[0] = (int8_t)std::clamp(_mm_cvtss_si32(_mm_set_ss(std::clamp(tx, -1.0f, 1.0f) * 127.0f)), -127, 127);
+			q[1] = (int8_t)std::clamp(_mm_cvtss_si32(_mm_set_ss(std::clamp(ty, -1.0f, 1.0f) * 127.0f)), -127, 127);
+			q[2] = (int8_t)std::clamp(_mm_cvtss_si32(_mm_set_ss(std::clamp(tz, -1.0f, 1.0f) * 127.0f)), -127, 127);
 			q[3] = 127;
 		}
 		return (UInt32)(uint8_t)q[0]
@@ -1281,9 +1288,46 @@ namespace {
 		const CachedMesh* meshes[16] = {};
 		UInt32            partBoneBase[16] = {};
 	};
-	FlatGenPtrMap<NiSkinInstance, CachedShadowSkin, 512u>          sFrameShadowSkinCache;
+	FlatGenPtrMap<NiSkinInstance, CachedShadowSkin, 2048u>         sFrameShadowSkinCache;
 	FlatGenPtrMap<NiGeometryBufferData, const CachedMesh*, 16384u> sFrameShadowRigidCache;
 	FlatGenPtrMap<NiSourceTexture, UInt8, 1024u>                   sFramePlantClassCache;
+	// Phase 4: per-frame cache of prepared skinned bone matrices shared between sun shadows and main world pass.
+	struct CachedBuiltSkin {
+		double cam[3] = {};
+		UInt32 boneOffset = 0u;
+		UInt32 bones = 0u;
+		UInt32 partCount = 0u;
+		UInt32 totalBones = 0u;
+		const NiSkinPartition::Partition* parts[16] = {};
+		float  bmin[16][3] = {};
+		float  bmax[16][3] = {};
+		bool   hasBounds = false;
+	};
+	FlatGenPtrMap<NiSkinInstance, CachedBuiltSkin, 2048u>          sFrameBuiltSkinCache;
+	std::vector<float>                                             sFrameBuiltSkinBones;
+	UInt32                                                         sFrameBuiltSkinFrame = ~0u;
+	// Phase 4: universal 8192-slot direct-mapped front cache in front of sMeshCache for rigid + skinned partition lookups.
+	struct MeshFrontSlot {
+		const NiGeometryBufferData* data;
+		const void* vb0;
+		const void* ib;
+		const CachedMesh* mesh;
+		UInt32 vertCount;
+		UInt32 triCount;
+		UInt32 baseVertexIndex;
+		UInt32 maxBones;
+		UInt32 gen;
+		UInt8  isSkinned;
+		UInt8  bpv;
+	};
+	MeshFrontSlot                                                  sMeshFrontCache[8192] = {};
+	UInt32                                                         sMeshFrontGen = 1u;
+	inline void InvalidateMeshFrontCache() {
+		if (++sMeshFrontGen == 0u) {
+			std::memset(sMeshFrontCache, 0, sizeof(sMeshFrontCache));
+			sMeshFrontGen = 1u;
+		}
+	}
 	std::vector<std::pair<const NiSkinInstance*, CachedShadowSkin>> sPendingShadowSkins;
 	UInt32                       sShadowClaimed      = 0;
 	UInt32                       sShadowSkinned      = 0;
@@ -1472,6 +1516,7 @@ namespace {
 		}
 		if (retiredGrass > 0u) {
 			sMeshPoolEpoch++;
+			InvalidateMeshFrontCache();
 			Stats.cachedMeshes = (unsigned)sMeshCache.size();
 		}
 	}
@@ -1512,12 +1557,14 @@ namespace {
 		struct Cand { MeshKey key; UInt32 lastUsed; UInt32 vOff; UInt32 vCnt; UInt32 iOff; UInt32 iCnt; };
 		std::vector<Cand> cands;
 		cands.reserve(sMeshCache.size());
+		bool erasedFailed = false;
 		for (auto it = sMeshCache.begin(); it != sMeshCache.end(); ) {
 			const CachedMesh& m = it->second;
 			const UInt32 ageRef = useMainAge ? m.lastMainFrame : m.lastUsedFrame;
 			if (m.indexCount == 0u || m.vertCount == 0u) {
 				if ((UInt32)(sInnerFrameSeq - ageRef) >= minAgeFrames) {
 					it = sMeshCache.erase(it);
+					erasedFailed = true;
 					continue;
 				}
 				++it;
@@ -1546,10 +1593,15 @@ namespace {
 			evicted++;
 		}
 		Stats.cachedMeshes = (unsigned)sMeshCache.size();
+		if (evicted > 0u || erasedFailed) {
+			InvalidateMeshFrontCache();
+		}
 		if (evicted > 0u) {
 			sMeshPoolEpoch++;
 			sFrameShadowSkinCache.Clear();
 			sFrameShadowRigidCache.Clear();
+			sFrameBuiltSkinCache.Clear();
+			sFrameBuiltSkinBones.clear();
 			static uint32_t sEvictLogs = 0;
 			if (sEvictLogs < 16u) {
 				sEvictLogs++;
@@ -1564,9 +1616,12 @@ namespace {
 		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetGeometryPoolOnly (verts=%u/%u idx=%u/%u tex=%u meshes=%u tufts=%u)",
 			sVertAlloc.used, kMaxVertices, sIdxAlloc.used, kMaxIndices, sTextureSlots, (unsigned)sMeshCache.size(), sGrassTuftCursor);
 		sMeshCache.clear();
+		InvalidateMeshFrontCache();
 		sPendingPayload = {};
 		sFrameShadowSkinCache.Clear();
 		sFrameShadowRigidCache.Clear();
+		sFrameBuiltSkinCache.Clear();
+		sFrameBuiltSkinBones.clear();
 		sFramePlantClassCache.Clear();
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
@@ -1605,9 +1660,12 @@ namespace {
 			sVertAlloc.used, kMaxVertices, sIdxAlloc.used, kMaxIndices, sTextureSlots, (unsigned)sMeshCache.size(), sGrassTuftCursor,
 			(unsigned)sAlphaMipByKey.size(), clearAlphaMips ? " [clearing]" : "");
 		sMeshCache.clear();
+		InvalidateMeshFrontCache();
 		sPendingPayload = {};
 		sFrameShadowSkinCache.Clear();
 		sFrameShadowRigidCache.Clear();
+		sFrameBuiltSkinCache.Clear();
+		sFrameBuiltSkinBones.clear();
 		sFramePlantClassCache.Clear();
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
@@ -2593,12 +2651,31 @@ namespace {
 			return nullptr;
 
 		const UInt32 bpv = isSkinned ? std::clamp<UInt32>(bonesPerVert ? bonesPerVert : 4u, 1u, 4u) : 0u;
-		const MeshKey key = { data, data->VBChip[0]->VB, data->IB, data->VertCount, data->TriCount, data->BaseVertexIndex, (UInt8)(isSkinned ? 1u : 0u), ComputeMeshExtraHash(data, isSkinned, maxBones, bpv) };
+		const IDirect3DVertexBuffer9* vb0 = data->VBChip[0]->VB;
+		const UInt8 isSkinnedByte = (UInt8)(isSkinned ? 1u : 0u);
+		const bool singleStream = (data->StreamCount <= 1u);
+		MeshFrontSlot* fslot = nullptr;
+		if (singleStream) {
+			fslot = &sMeshFrontCache[HashPtr32(data) & 8191u];
+			if (fslot->gen == sMeshFrontGen && fslot->data == data && fslot->vb0 == vb0 && fslot->ib == data->IB &&
+				fslot->vertCount == data->VertCount && fslot->triCount == data->TriCount &&
+				fslot->baseVertexIndex == data->BaseVertexIndex && fslot->isSkinned == isSkinnedByte &&
+				(!isSkinned || (fslot->maxBones == maxBones && fslot->bpv == (UInt8)bpv)) &&
+				fslot->mesh) {
+				fslot->mesh->lastUsedFrame = sInnerFrameSeq;
+				if (isMainPass) fslot->mesh->lastMainFrame = sInnerFrameSeq;
+				return fslot->mesh;
+			}
+		}
+		const MeshKey key = { data, vb0, data->IB, data->VertCount, data->TriCount, data->BaseVertexIndex, isSkinnedByte, ComputeMeshExtraHash(data, isSkinned, maxBones, bpv) };
 		auto it = sMeshCache.find(key);
 		if (it != sMeshCache.end()) {
 			if (it->second.indexCount) {
 				it->second.lastUsedFrame = sInnerFrameSeq;
 				if (isMainPass) it->second.lastMainFrame = sInnerFrameSeq;
+				if (fslot) {
+					*fslot = { data, vb0, data->IB, &it->second, data->VertCount, data->TriCount, data->BaseVertexIndex, isSkinned ? maxBones : 0u, sMeshFrontGen, isSkinnedByte, (UInt8)bpv };
+				}
 				return &it->second;
 			}
 			return nullptr;
@@ -3514,6 +3591,142 @@ namespace {
 		bool unrenderable = false;
 	};
 
+	// Phase 4: single-SEH bone builder (1 __try per mesh instead of 1 per bone) + fast IEEE-754 finite checks.
+	__declspec(noinline) bool PrepareSkinnedBonesLoop(
+		const NiSkinInstance* skin,
+		const NiSkinData* sd,
+		const NiSkinPartition::Partition* const* parts,
+		UInt32 partCount,
+		const double camOrigin[3],
+		bool computeBounds,
+		float* outBones,
+		UInt8* boneBuilt,
+		float outBmin[][3],
+		float outBmax[][3]) {
+		__try {
+			const UInt32 totalSkinBones = skin->Bones;
+			NiAVObject* const* boneObjs = skin->BoneObjects;
+			const auto* boneData = sd->BoneData;
+			for (UInt32 i = 0; i < partCount; i++) {
+				const NiSkinPartition::Partition* part = parts[i];
+				const UInt32 pBonesCount = part->Bones;
+				const UInt16* pBones = part->pBones;
+				float bmin0 = FLT_MAX, bmin1 = FLT_MAX, bmin2 = FLT_MAX;
+				float bmax0 = -FLT_MAX, bmax1 = -FLT_MAX, bmax2 = -FLT_MAX;
+				for (UInt32 b = 0; b < pBonesCount; b++) {
+					const UInt16 gb = pBones[b];
+					if (gb >= totalSkinBones) return false;
+					if (boneBuilt[gb]) {
+						if (!computeBounds) continue;
+						const NiTransform& a = boneObjs[gb]->m_worldTransform;
+						const NiBound& bnd = boneData[gb].Bound;
+						const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
+						const float cy = (float)((double)a.pos.y + (double)a.scale * (a.rot.data[1][0] * bnd.Center.x + a.rot.data[1][1] * bnd.Center.y + a.rot.data[1][2] * bnd.Center.z) - camOrigin[1]);
+						const float cz = (float)((double)a.pos.z + (double)a.scale * (a.rot.data[2][0] * bnd.Center.x + a.rot.data[2][1] * bnd.Center.y + a.rot.data[2][2] * bnd.Center.z) - camOrigin[2]);
+						const float rad = fabsf(a.scale) * (bnd.Radius > 0.0f ? bnd.Radius : 8.0f) + 2.0f;
+						if (cx - rad < bmin0) bmin0 = cx - rad; if (cx + rad > bmax0) bmax0 = cx + rad;
+						if (cy - rad < bmin1) bmin1 = cy - rad; if (cy + rad > bmax1) bmax1 = cy + rad;
+						if (cz - rad < bmin2) bmin2 = cz - rad; if (cz + rad > bmax2) bmax2 = cz + rad;
+						continue;
+					}
+					const NiAVObject* bone = boneObjs[gb];
+					if ((uintptr_t)bone < 0x10000u) return false;
+					const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(bone);
+					if (vt < 0x00FDF000u || vt >= 0x01183000u) return false;
+
+					const NiTransform& a = bone->m_worldTransform;
+					if (!IsFiniteFast(a.pos.x) || !IsFiniteFast(a.pos.y) || !IsFiniteFast(a.pos.z) || !IsFiniteFast(a.scale))
+						return false;
+
+					boneBuilt[gb] = 1u;
+					const NiTransform& sb = boneData[gb].SkinToBone;
+					const float scB = a.scale * sb.scale;
+					float* m = outBones + (size_t)gb * 12u;
+					for (int r = 0; r < 3; r++) {
+						const float ar0 = a.rot.data[r][0], ar1 = a.rot.data[r][1], ar2 = a.rot.data[r][2];
+						m[r * 4 + 0] = scB * (ar0 * sb.rot.data[0][0] + ar1 * sb.rot.data[1][0] + ar2 * sb.rot.data[2][0]);
+						m[r * 4 + 1] = scB * (ar0 * sb.rot.data[0][1] + ar1 * sb.rot.data[1][1] + ar2 * sb.rot.data[2][1]);
+						m[r * 4 + 2] = scB * (ar0 * sb.rot.data[0][2] + ar1 * sb.rot.data[1][2] + ar2 * sb.rot.data[2][2]);
+						const double ap = r == 0 ? a.pos.x : (r == 1 ? a.pos.y : a.pos.z);
+						const double off = ar0 * sb.pos.x + ar1 * sb.pos.y + ar2 * sb.pos.z;
+						m[r * 4 + 3] = (float)(ap + (double)a.scale * off - camOrigin[r]);
+					}
+					UInt32 bits[12];
+					std::memcpy(bits, m, sizeof(bits));
+					UInt32 bad = 0u;
+					for (int k = 0; k < 12; k++) bad |= ((bits[k] & 0x7F800000u) == 0x7F800000u);
+					if (bad) return false;
+
+					if (computeBounds) {
+						const NiBound& bnd = boneData[gb].Bound;
+						const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
+						const float cy = (float)((double)a.pos.y + (double)a.scale * (a.rot.data[1][0] * bnd.Center.x + a.rot.data[1][1] * bnd.Center.y + a.rot.data[1][2] * bnd.Center.z) - camOrigin[1]);
+						const float cz = (float)((double)a.pos.z + (double)a.scale * (a.rot.data[2][0] * bnd.Center.x + a.rot.data[2][1] * bnd.Center.y + a.rot.data[2][2] * bnd.Center.z) - camOrigin[2]);
+						const float rad = fabsf(a.scale) * (bnd.Radius > 0.0f ? bnd.Radius : 8.0f) + 2.0f;
+						if (cx - rad < bmin0) bmin0 = cx - rad; if (cx + rad > bmax0) bmax0 = cx + rad;
+						if (cy - rad < bmin1) bmin1 = cy - rad; if (cy + rad > bmax1) bmax1 = cy + rad;
+						if (cz - rad < bmin2) bmin2 = cz - rad; if (cz + rad > bmax2) bmax2 = cz + rad;
+					}
+				}
+				if (computeBounds) {
+					if (!IsFiniteFast(bmin0) || !IsFiniteFast(bmin1) || !IsFiniteFast(bmin2) ||
+						!IsFiniteFast(bmax0) || !IsFiniteFast(bmax1) || !IsFiniteFast(bmax2) ||
+						!(bmin0 < bmax0 && bmin1 < bmax1 && bmin2 < bmax2)) return false;
+					outBmin[i][0] = bmin0; outBmin[i][1] = bmin1; outBmin[i][2] = bmin2;
+					outBmax[i][0] = bmax0; outBmax[i][1] = bmax1; outBmax[i][2] = bmax2;
+				}
+			}
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
+	__declspec(noinline) bool ComputeSkinnedBoundsLoop(
+		const NiSkinInstance* skin,
+		const NiSkinData* sd,
+		const NiSkinPartition::Partition* const* parts,
+		UInt32 partCount,
+		const double camOrigin[3],
+		float outBmin[][3],
+		float outBmax[][3]) {
+		__try {
+			const UInt32 totalSkinBones = skin->Bones;
+			NiAVObject* const* boneObjs = skin->BoneObjects;
+			const auto* boneData = sd->BoneData;
+			for (UInt32 i = 0; i < partCount; i++) {
+				const NiSkinPartition::Partition* part = parts[i];
+				const UInt32 pBonesCount = part->Bones;
+				const UInt16* pBones = part->pBones;
+				float bmin0 = FLT_MAX, bmin1 = FLT_MAX, bmin2 = FLT_MAX;
+				float bmax0 = -FLT_MAX, bmax1 = -FLT_MAX, bmax2 = -FLT_MAX;
+				for (UInt32 b = 0; b < pBonesCount; b++) {
+					const UInt16 gb = pBones[b];
+					if (gb >= totalSkinBones) return false;
+					const NiAVObject* bone = boneObjs[gb];
+					if ((uintptr_t)bone < 0x10000u) return false;
+					const NiTransform& a = bone->m_worldTransform;
+					const NiBound& bnd = boneData[gb].Bound;
+					const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
+					const float cy = (float)((double)a.pos.y + (double)a.scale * (a.rot.data[1][0] * bnd.Center.x + a.rot.data[1][1] * bnd.Center.y + a.rot.data[1][2] * bnd.Center.z) - camOrigin[1]);
+					const float cz = (float)((double)a.pos.z + (double)a.scale * (a.rot.data[2][0] * bnd.Center.x + a.rot.data[2][1] * bnd.Center.y + a.rot.data[2][2] * bnd.Center.z) - camOrigin[2]);
+					const float rad = fabsf(a.scale) * (bnd.Radius > 0.0f ? bnd.Radius : 8.0f) + 2.0f;
+					if (cx - rad < bmin0) bmin0 = cx - rad; if (cx + rad > bmax0) bmax0 = cx + rad;
+					if (cy - rad < bmin1) bmin1 = cy - rad; if (cy + rad > bmax1) bmax1 = cy + rad;
+					if (cz - rad < bmin2) bmin2 = cz - rad; if (cz + rad > bmax2) bmax2 = cz + rad;
+				}
+				if (!IsFiniteFast(bmin0) || !IsFiniteFast(bmin1) || !IsFiniteFast(bmin2) ||
+					!IsFiniteFast(bmax0) || !IsFiniteFast(bmax1) || !IsFiniteFast(bmax2) ||
+					!(bmin0 < bmax0 && bmin1 < bmax1 && bmin2 < bmax2)) return false;
+				outBmin[i][0] = bmin0; outBmin[i][1] = bmin1; outBmin[i][2] = bmin2;
+				outBmax[i][0] = bmax0; outBmax[i][1] = bmax1; outBmax[i][2] = bmax2;
+			}
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
 	bool PrepareSkinnedPartitions(const NiSkinInstance* skin, const double camOrigin[3], bool computeBounds, SkinnedPrep& out) {
 		out = {};
 		const NiSkinData* sd = skin->SkinData;
@@ -3522,6 +3735,39 @@ namespace {
 			!parts || !parts->Partitions || !parts->PartitionsCount || parts->PartitionsCount > 16u) {
 			return false;
 		}
+		const UInt32 fn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		if (fn != sFrameBuiltSkinFrame) {
+			sFrameBuiltSkinFrame = fn;
+			sFrameBuiltSkinCache.Clear();
+			sFrameBuiltSkinBones.clear();
+		}
+		if (const CachedBuiltSkin* cbs = sFrameBuiltSkinCache.Find(skin)) {
+			if (cbs->bones == skin->Bones &&
+				cbs->cam[0] == camOrigin[0] && cbs->cam[1] == camOrigin[1] && cbs->cam[2] == camOrigin[2] &&
+				(size_t)cbs->boneOffset + (size_t)cbs->bones * 12u <= sFrameBuiltSkinBones.size()) {
+				out.partCount  = cbs->partCount;
+				out.totalBones = cbs->totalBones;
+				for (UInt32 i = 0; i < cbs->partCount; i++) out.parts[i] = cbs->parts[i];
+				if (computeBounds) {
+					if (cbs->hasBounds) {
+						std::memcpy(out.bmin, cbs->bmin, sizeof(out.bmin));
+						std::memcpy(out.bmax, cbs->bmax, sizeof(out.bmax));
+					} else {
+						if (!ComputeSkinnedBoundsLoop(skin, sd, out.parts, out.partCount, camOrigin, out.bmin, out.bmax))
+							return false;
+						CachedBuiltSkin* mut = const_cast<CachedBuiltSkin*>(cbs);
+						std::memcpy(mut->bmin, out.bmin, sizeof(mut->bmin));
+						std::memcpy(mut->bmax, out.bmax, sizeof(mut->bmax));
+						mut->hasBounds = true;
+					}
+				}
+				const size_t nFloats = (size_t)cbs->bones * 12u;
+				sTmpSkinBones.resize(nFloats);
+				std::memcpy(sTmpSkinBones.data(), &sFrameBuiltSkinBones[cbs->boneOffset], nFloats * sizeof(float));
+				return true;
+			}
+		}
+
 		const BSDismemberSkinInstance* dism = skin->IsKindOf<BSDismemberSkinInstance>() ? (const BSDismemberSkinInstance*)skin : nullptr;
 		if (dism && !dism->IsRenderable) {
 			out.unrenderable = true;
@@ -3538,60 +3784,29 @@ namespace {
 		}
 		if (out.partCount == 0u) return false;
 
-		sTmpSkinBones.assign((size_t)skin->Bones * 12u, 0.0f);
+		const size_t nFloats = (size_t)skin->Bones * 12u;
+		sTmpSkinBones.assign(nFloats, 0.0f);
 		UInt8 boneBuilt[512] = {};
-		for (UInt32 i = 0; i < out.partCount; i++) {
-			const NiSkinPartition::Partition* part = out.parts[i];
-			float bmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-			float bmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-			for (UInt32 b = 0; b < part->Bones; b++) {
-				const UInt16 gb = part->pBones[b];
-				if (gb >= skin->Bones) return false;
-				const NiAVObject* bone = skin->BoneObjects[gb];
-				if (!SkinBones::Live(bone)) return false;
+		if (!PrepareSkinnedBonesLoop(skin, sd, out.parts, out.partCount, camOrigin, computeBounds, sTmpSkinBones.data(), boneBuilt, out.bmin, out.bmax))
+			return false;
 
-				const NiTransform& a = bone->m_worldTransform;
-				if (!std::isfinite(a.pos.x) || !std::isfinite(a.pos.y) || !std::isfinite(a.pos.z) || !std::isfinite(a.scale))
-					return false;
-
-				if (!boneBuilt[gb]) {
-					boneBuilt[gb] = 1u;
-					const NiTransform& sb = sd->BoneData[gb].SkinToBone;
-					const float scB = a.scale * sb.scale;
-					float* m = &sTmpSkinBones[(size_t)gb * 12u];
-					for (int r = 0; r < 3; r++) {
-						for (int c = 0; c < 3; c++) {
-							m[r * 4 + c] = scB * (a.rot.data[r][0] * sb.rot.data[0][c] +
-								a.rot.data[r][1] * sb.rot.data[1][c] +
-								a.rot.data[r][2] * sb.rot.data[2][c]);
-						}
-						const double ap = r == 0 ? a.pos.x : (r == 1 ? a.pos.y : a.pos.z);
-						const double off = a.rot.data[r][0] * sb.pos.x + a.rot.data[r][1] * sb.pos.y + a.rot.data[r][2] * sb.pos.z;
-						m[r * 4 + 3] = (float)(ap + (double)a.scale * off - camOrigin[r]);
-					}
-					for (int k = 0; k < 12; k++) {
-						if (!std::isfinite(m[k])) return false;
-					}
-				}
-
-				if (computeBounds) {
-					const NiBound& bnd = sd->BoneData[gb].Bound;
-					const float cx = (float)((double)a.pos.x + (double)a.scale * (a.rot.data[0][0] * bnd.Center.x + a.rot.data[0][1] * bnd.Center.y + a.rot.data[0][2] * bnd.Center.z) - camOrigin[0]);
-					const float cy = (float)((double)a.pos.y + (double)a.scale * (a.rot.data[1][0] * bnd.Center.x + a.rot.data[1][1] * bnd.Center.y + a.rot.data[1][2] * bnd.Center.z) - camOrigin[1]);
-					const float cz = (float)((double)a.pos.z + (double)a.scale * (a.rot.data[2][0] * bnd.Center.x + a.rot.data[2][1] * bnd.Center.y + a.rot.data[2][2] * bnd.Center.z) - camOrigin[2]);
-					const float rad = fabsf(a.scale) * (bnd.Radius > 0.0f ? bnd.Radius : 8.0f) + 2.0f;
-					bmin[0] = (std::min)(bmin[0], cx - rad); bmax[0] = (std::max)(bmax[0], cx + rad);
-					bmin[1] = (std::min)(bmin[1], cy - rad); bmax[1] = (std::max)(bmax[1], cy + rad);
-					bmin[2] = (std::min)(bmin[2], cz - rad); bmax[2] = (std::max)(bmax[2], cz + rad);
-				}
-			}
+		if (sFrameBuiltSkinBones.size() + nFloats <= 65536u * 12u) {
+			CachedBuiltSkin cbs = {};
+			cbs.cam[0]     = camOrigin[0];
+			cbs.cam[1]     = camOrigin[1];
+			cbs.cam[2]     = camOrigin[2];
+			cbs.boneOffset = (UInt32)sFrameBuiltSkinBones.size();
+			cbs.bones      = skin->Bones;
+			cbs.partCount  = out.partCount;
+			cbs.totalBones = out.totalBones;
+			for (UInt32 i = 0; i < out.partCount; i++) cbs.parts[i] = out.parts[i];
 			if (computeBounds) {
-				if (!std::isfinite(bmin[0]) || !std::isfinite(bmin[1]) || !std::isfinite(bmin[2]) ||
-					!std::isfinite(bmax[0]) || !std::isfinite(bmax[1]) || !std::isfinite(bmax[2]) ||
-					!(bmin[0] < bmax[0] && bmin[1] < bmax[1] && bmin[2] < bmax[2])) return false;
-				out.bmin[i][0] = bmin[0]; out.bmin[i][1] = bmin[1]; out.bmin[i][2] = bmin[2];
-				out.bmax[i][0] = bmax[0]; out.bmax[i][1] = bmax[1]; out.bmax[i][2] = bmax[2];
+				std::memcpy(cbs.bmin, out.bmin, sizeof(cbs.bmin));
+				std::memcpy(cbs.bmax, out.bmax, sizeof(cbs.bmax));
+				cbs.hasBounds = true;
 			}
+			sFrameBuiltSkinBones.insert(sFrameBuiltSkinBones.end(), sTmpSkinBones.begin(), sTmpSkinBones.end());
+			sFrameBuiltSkinCache.InsertOrAssign(skin, cbs);
 		}
 		return true;
 	}
@@ -7109,6 +7324,9 @@ void BeginShadowFrame() {
 	sFrameRawTexCache.Clear();
 	sFrameShadowSkinCache.Clear();
 	sFrameShadowRigidCache.Clear();
+	sFrameBuiltSkinCache.Clear();
+	sFrameBuiltSkinBones.clear();
+	sFrameBuiltSkinFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
 	sFramePlantClassCache.Clear();
 	sPendingShadowSkins.clear();
 
@@ -9159,6 +9377,9 @@ void ReleaseResources() {
 	sShadowKeepScratch.clear(); sShadowKeepScratch.shrink_to_fit();
 	sFrameShadowSkinCache.Release();
 	sFrameShadowRigidCache.Release();
+	sFrameBuiltSkinCache.Release();
+	sFrameBuiltSkinBones.clear(); sFrameBuiltSkinBones.shrink_to_fit();
+	sFrameBuiltSkinFrame = ~0u;
 	sFramePlantClassCache.Release();
 	sPendingShadowSkins.clear();
 	sClaimedPasses.Clear();
@@ -9205,6 +9426,7 @@ void ReleaseResources() {
 	sGeoClaimCache.clear();
 	sGeoClaimCacheDynKey = 0ull;
 	sMeshCache.clear();
+	InvalidateMeshFrontCache();
 	sMeshPoolEpoch++;
 	sVertAlloc.Reset(kMaxVertices);
 	sIdxAlloc.Reset(kMaxIndices);
