@@ -4651,6 +4651,30 @@ namespace GrassFirst {
 			if (MainListProf::InBatches) MainListProf::SkippedSum++;
 			return;
 		}
+		// Must cull BEFORE BSBatchRenderer::RenderPassImmediately (0x00B994F0) calls BeginPass + SetShadersHook
+		// and ShadowLightShader::DisableNonVolatileConstantsForPass; skipping inside RenderPassStandardHook (0x00B98E80)
+		// leaves non-volatile constants never-uploaded and then disabled for the entire rest of the 0x248/0x95 batch.
+		if (ShaderSplit::CurrentContext == ShaderSplit::World) {
+			const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)pass;
+			if (rpv && rpv->geometry && rpv->geometry->m_pcName && TheRenderManager) {
+				const uint8_t* hud = *reinterpret_cast<const uint8_t* const*>(0x011D96C0u);
+				const bool scoped = (hud != nullptr) && (hud[0x1FCu] != 0u);
+				const bool inVats = (*reinterpret_cast<const uint32_t*>(0x011F2250u + 0x08u) != 0u);
+				const bool allowCull = (InterfaceManager != nullptr) && (InterfaceManager->currentMode == 1) && !scoped && !inVats;
+				if (allowCull) {
+					const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+					const NiPoint3& gp = rpv->geometry->m_worldTransform.pos;
+					const float dx = gp.x - cam.x;
+					const float dy = gp.y - cam.y;
+					const float dz = gp.z - cam.z;
+					const float distSq = dx * dx + dy * dy + dz * dz;
+					if (GpuWorldEligibility::IsDistantFacialSubPartCullable(rpv->geometry->m_pcName, distSq, true)) {
+						if (MainListProf::InBatches) MainListProf::SkippedSum++;
+						return;
+					}
+				}
+			}
+		}
 		if (MainListProf::InBatches) MainListProf::DrawnSum++;
 		// UNOFFICIAL 2026-10-28 (native D3D9): the runtime puts its own device-table entries back; the main list's draw hooks are put in
 		// again at every pass (in the order they were first put in: LinearScene, then CapturedNormals).
@@ -6427,25 +6451,6 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && gSkipWaterPlanarThisFrame && gWaterDepthCull.valid) {
 		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
 		if (rpv && rpv->geometry && IsWaterDepthPassOutsideFrustum(rpv->geometry)) return;
-	}
-	if (ShaderSplit::CurrentContext == ShaderSplit::World) {
-		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
-		if (rpv && rpv->geometry && rpv->geometry->m_pcName) {
-			const uint8_t* hud = *reinterpret_cast<const uint8_t* const*>(0x011D96C0u);
-			const bool scoped = (hud != nullptr) && (hud[0x1FCu] != 0u);
-			const bool inVats = (*reinterpret_cast<const uint32_t*>(0x011F2250u + 0x08u) != 0u);
-			const bool allowCull = (InterfaceManager != nullptr) && (InterfaceManager->currentMode == 1) && !scoped && !inVats;
-			if (allowCull) {
-				const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
-				const NiPoint3& gp = rpv->geometry->m_worldTransform.pos;
-				const float dx = gp.x - cam.x;
-				const float dy = gp.y - cam.y;
-				const float dz = gp.z - cam.z;
-				const float distSq = dx * dx + dy * dy + dz * dz;
-				if (GpuWorldEligibility::IsDistantFacialSubPartCullable(rpv->geometry->m_pcName, distSq, true))
-					return;
-			}
-		}
 	}
 	TerrainProbe::Note((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 #if NVR_TEST_TOOLS
