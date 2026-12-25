@@ -27,6 +27,9 @@ DEFAULT_SCENES = ["v-saloon", "v-water1", "v-strip-night", "v-puddle1", "v-refle
 MO2_LIVE_TOML = r"E:\Mod Organizer 2 (Archive)-6194-2-1-5 (1)\overwrite\NVSE\Plugins\VegasShaders.toml"
 MO2_FALLBACK_TOML = r"E:\Mod Organizer 2 (Archive)-6194-2-1-5 (1)\mods\VegasShaders-1.1.0\NVSE\Plugins\VegasShaders.toml"
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+import stage_bench_tree  # noqa: E402
 SCRATCH_DIR = r"F:\VS-scratch"
 MAX_VA_GB = 3.40
 
@@ -163,8 +166,23 @@ def main() -> int:
     ap.add_argument("--sample-secs", type=int, default=600)
     ap.add_argument("--max-va-gb", type=float, default=MAX_VA_GB)
     ap.add_argument("--no-require-gpudriven", dest="require_gpudriven", action="store_false", default=True)
+    ap.add_argument("--sync", action="store_true", help="Sync --tree from repo + --dll before soaking")
+    ap.add_argument("--dll", default=stage_bench_tree.DEFAULT_DLL)
+    ap.add_argument("--skip-stage-check", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+
+    tree_dir = a.tree if os.path.isabs(a.tree) else os.path.join(BENCH_WORK, a.tree)
+    if a.sync and not a.dry_run:
+        m = stage_bench_tree.stage_tree(tree_dir, stage_bench_tree.DEFAULT_REPO, a.dll)
+        print(f"[sync] STAGED {tree_dir} ({m['branch']}+{m['commit']}, dll={m['dll_sha256'][:16]})")
+    elif not a.skip_stage_check and not a.dry_run:
+        probs = stage_bench_tree.check_tree(tree_dir, stage_bench_tree.DEFAULT_REPO)
+        if probs:
+            print(f"REFUSED: bench tree '{a.tree}' is stale (re-run with --sync):", file=sys.stderr)
+            for p in probs:
+                print(f"  - {p}", file=sys.stderr)
+            return 2
 
     scenes = [s.strip() for s in a.scenes.split(",") if s.strip()] if a.scenes else list(DEFAULT_SCENES)
     run_toml = pick_run_toml(a.run_toml)

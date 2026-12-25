@@ -1,8 +1,13 @@
-"""Shader and health gate for a Vegas Shaders build (2026-11-28, upgraded 2026-12-05).
+"""Shader, log, and render-pipeline health gate for a Vegas Shaders build.
 
 Compares two VegasShaders_*.log files (the previous build's and the new build's, same scene and settings) and fails when the new one has
 a compile failure, a shader made again without a feature, a record that did not load, a [D3-FALLBACK] line, an INSTALL warning, an [ERROR],
 a bindless/pipeline failure, or an OLD reflection shader hash that the old log did not have.
+Also verifies render-pipeline invariants:
+  - DXVK runtime / Vegas Shaders DXVK extension presence
+  - GpuDrivenWorld initialization (including motion=ready under --strict --require-gpudriven)
+  - GpuDrivenWorld / ReflCube claim-collapse detection (claimed=0 with high fallback)
+  - NVActorPerf.dll Phase 4 FaceGen-freeze bridge activation whenever NVActorPerf.dll is loaded
 Optionally inspects the shader cache (<binary>.failed.hlsl) and DXVK's FalloutNV_d3d9.log.
 
 usage: py -3.10 -I tools/log_gate.py <old.log> <new.log>
@@ -41,9 +46,10 @@ RX = re.compile("|".join(PATTERNS), re.I)
 IGNORE = re.compile(r"DEFERRED RENDERER [0-9]+ frames|[^0-9]0 did not load|[^0-9]0 failed", re.I)
 
 D3D9_ERR_RX = re.compile(r"(?:^|\s)err:\s|\bVK_ERROR_|Validation Error", re.I)
+CLAIM_FB_RX = re.compile(r"\bclaimed=(\d+)\s+fallback=(\d+)\b")
 
 
-def normalize(line):
+def normalize(line: str) -> str:
     line = re.sub(r"^\[[^\]]*\]\s*", "", line.strip())
     line = re.sub(r"\(\s*\d+(\.\d+)? ms[^)]*\)", "", line)
     line = re.sub(r"\bf\d+\b", "f#", line)
@@ -54,7 +60,7 @@ def normalize(line):
     return re.sub(r"\s+", " ", line).strip()
 
 
-def problems(path):
+def problems(path: str) -> dict:
     out = {}
     prev = ""
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -68,7 +74,7 @@ def problems(path):
     return out
 
 
-def failed_records(cache):
+def failed_records(cache: str) -> set:
     found = set()
     for root, _, files in os.walk(cache):
         for fn in files:
@@ -77,39 +83,74 @@ def failed_records(cache):
     return found
 
 
-def summarize_health(new_log):
-    dxvk_line = None
+def summarize_health(new_log: str) -> dict:
+    dxvk_loader_line = None
+    d3d9_runtime_line = None
+    dxvk_ext_line = None
     refl_line = None
     gpu_init_line = None
     refl_cube_line = None
+    refl_cube_claims = None
+    gdw_claims = None
+    actorperf_loaded = False
+    actorperf_bridge_active = False
     install_warnings = []
     error_lines = []
+
     with open(new_log, encoding="utf-8", errors="replace") as f:
         for raw in f:
             s = raw.strip()
             if "DxvkLoader:" in s and "loaded" in s:
-                dxvk_line = normalize(s)
+                dxvk_loader_line = normalize(s)
+            if "D3D9 runtime:" in s and d3d9_runtime_line is None:
+                d3d9_runtime_line = normalize(s)
+            if "Vegas Shaders DXVK extension" in s and "compute paths available" in s and dxvk_ext_line is None:
+                dxvk_ext_line = normalize(s)
             if "Reflections shader files" in s:
                 refl_line = normalize(s)
             if "GpuDrivenWorld: initialized" in s:
                 gpu_init_line = normalize(s)
             if "GpuDrivenWorld: ReflCube pass active" in s:
                 refl_cube_line = normalize(s)
+                m = CLAIM_FB_RX.search(s)
+                if m:
+                    refl_cube_claims = (int(m.group(1)), int(m.group(2)))
+            elif ("GpuDrivenWorld" in s or "GPU DRIVEN WORLD" in s) and "ReflCube" not in s:
+                m = CLAIM_FB_RX.search(s)
+                if m:
+                    gdw_claims = (int(m.group(1)), int(m.group(2)))
+            if "SESSION xNVSE plugins:" in s and "NVActorPerf.dll" in s:
+                actorperf_loaded = True
+            if "NVActorPerf.dll Phase 4 FaceGen-freeze bridge active" in s:
+                actorperf_bridge_active = True
             if "INSTALL warning" in s:
                 install_warnings.append(normalize(s))
             if "[ERROR]" in s:
                 error_lines.append(normalize(s))
+
+    dxvk_summary = dxvk_loader_line
+    if not dxvk_summary:
+        parts = [p for p in (d3d9_runtime_line, dxvk_ext_line) if p]
+        if parts:
+            dxvk_summary = " | ".join(parts)
+
     return {
-        "dxvk": dxvk_line,
+        "dxvk": dxvk_summary,
+        "dxvk_loader": dxvk_loader_line,
+        "d3d9_runtime": d3d9_runtime_line,
         "refl_files": refl_line,
         "gpu_init": gpu_init_line,
         "refl_cube": refl_cube_line,
+        "refl_cube_claims": refl_cube_claims,
+        "gdw_claims": gdw_claims,
+        "actorperf_loaded": actorperf_loaded,
+        "actorperf_bridge_active": actorperf_bridge_active,
         "install_warnings": install_warnings,
         "errors": error_lines,
     }
 
 
-def scan_d3d9_log(path):
+def scan_d3d9_log(path: str) -> list:
     hits = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
@@ -124,13 +165,13 @@ def parse_args(argv):
     ap.add_argument("new_log")
     ap.add_argument("--old-cache", dest="old_cache", default=None)
     ap.add_argument("--new-cache", dest="new_cache", default=None)
-    ap.add_argument("--strict", action="store_true", help="Fail on any INSTALL warning, [ERROR], or OLD reflection shader hash in new_log")
+    ap.add_argument("--strict", action="store_true", help="Fail on any INSTALL warning, [ERROR], OLD reflection shader hash, or pipeline invariant failure")
     ap.add_argument("--require-gpudriven", action="store_true", help="Fail if GpuDrivenWorld: initialized is missing from new_log")
     ap.add_argument("--d3d9-log", dest="d3d9_log", default=None, help="Optional FalloutNV_d3d9.log path to check for DXVK/Vulkan errors")
     return ap.parse_args(argv)
 
 
-def main(argv):
+def main(argv) -> int:
     try:
         args = parse_args(argv)
     except SystemExit as e:
@@ -161,7 +202,7 @@ def main(argv):
 
     health = summarize_health(args.new_log)
     print("HEALTH SUMMARY:")
-    print("  DxvkLoader:", health["dxvk"] or "(not logged)")
+    print("  DXVK runtime:", health["dxvk"] or "(not logged)")
     if health["refl_files"]:
         refl_status = "all this build's" if "all this build's" in health["refl_files"] else health["refl_files"]
     else:
@@ -170,6 +211,9 @@ def main(argv):
     print("  GpuDrivenWorld:", health["gpu_init"] or "(not initialized)")
     if health["refl_cube"]:
         print("  GpuDrivenWorld ReflCube:", health["refl_cube"])
+    if health["actorperf_loaded"]:
+        ap_status = "active" if health["actorperf_bridge_active"] else "MISSING (NVActorPerf.dll loaded)"
+        print("  NVActorPerf bridge:", ap_status)
     print(f"  INSTALL warnings: {len(health['install_warnings'])} | [ERROR] lines: {len(health['errors'])}")
 
     if args.strict:
@@ -187,9 +231,27 @@ def main(argv):
             print("STRICT FAIL: Reflections shader files not all this build's")
             bad = True
 
-    if args.require_gpudriven and not health["gpu_init"]:
-        print("FAIL: --require-gpudriven set, but GpuDrivenWorld: initialized not found in new log")
-        bad = True
+    if args.require_gpudriven:
+        if not health["gpu_init"]:
+            print("FAIL: --require-gpudriven set, but GpuDrivenWorld: initialized not found in new log")
+            bad = True
+        else:
+            if args.strict and "motion=ready" not in health["gpu_init"]:
+                print("STRICT FAIL: GpuDrivenWorld initialized without motion=ready")
+                bad = True
+            if health["actorperf_loaded"] and not health["actorperf_bridge_active"]:
+                print("FAIL: NVActorPerf.dll is loaded, but GDW Phase 4 FaceGen-freeze bridge did not activate")
+                bad = True
+            if args.strict and health["refl_cube_claims"] is not None:
+                rc_claimed, rc_fb = health["refl_cube_claims"]
+                if rc_claimed == 0 and rc_fb >= 20:
+                    print(f"STRICT FAIL: ReflCube GDW claim collapse (claimed=0, fallback={rc_fb})")
+                    bad = True
+            if args.strict and health["gdw_claims"] is not None:
+                g_claimed, g_fb = health["gdw_claims"]
+                if g_claimed == 0 and g_fb >= 50:
+                    print(f"STRICT FAIL: GpuDrivenWorld claim collapse (claimed=0, fallback={g_fb})")
+                    bad = True
 
     if args.d3d9_log:
         if not os.path.isfile(args.d3d9_log):
