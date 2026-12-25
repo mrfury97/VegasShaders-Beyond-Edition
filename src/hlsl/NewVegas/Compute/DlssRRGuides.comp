@@ -80,14 +80,12 @@ layout(push_constant) uniform Push {
 
 #define POINT_S NVR_SAMPLER(pc.pointIndex)
 
-// Karis' fit (Shaders/Includes/PBR.hlsl EnvBRDFApprox): f0 * A + B of the split-sum environment BRDF.
+#include "SplitSumGGX.glsl"
+
+// Register-only 6-dot analytical fit to the 16x16 split-sum GGX table with 0.01 demodulation floor.
 vec3 EnvBRDFApprox(vec3 f0, float roughness, float NdotV) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
+    const vec2 ab = SplitSumGGX(roughness, NdotV);
+    return max(f0 * ab.x + ab.y, vec3(0.01));
 }
 
 void main() {
@@ -168,7 +166,15 @@ void main() {
     vec3 normal = cb.options.y > 0.5 ? n : n.x * cb.right.xyz + n.y * cb.up.xyz + n.z * cb.forward.xyz;
 
 #ifdef NVR_RR_MIRROR_MOTION
-    if (!sky && cb.cameraDelta.w > 0.5) {
+    if (sky && cb.cameraDelta.w > 0.5) {
+        // Sky / clouds at infinite distance have pure rotational motion (zero translation parallax).
+        const vec3 ray = cb.forward.xyz + ((2.0 * uv.x - 1.0) * cb.view.x) * cb.right.xyz + ((1.0 - 2.0 * uv.y) * cb.view.y) * cb.up.xyz;
+        const float viewZ = dot(ray, cb.prevForward.xyz);
+        if (viewZ > 0.0) {
+            const vec2 ndc = vec2(dot(ray, cb.prevRight.xyz) * cb.prevProjection.x, dot(ray, cb.prevUp.xyz) * cb.prevProjection.y) / viewZ;
+            imageStore(o_motion, pixel, vec4(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) - uv, 0.0, 0.0));
+        }
+    } else if (!sky && cb.cameraDelta.w > 0.5) {
         const float a = texelFetch(sampler2D(t_ptSpec, POINT_S), pixel, 0).a;
         if (a < -0.9) {   // a marked mirror whose hit is known this frame (-0.5: not known)
             const vec3 n0 = texelFetch(sampler2D(t_normals, POINT_S), pixel, 0).xyz * 2.0 - 1.0;

@@ -209,7 +209,7 @@ namespace {
 	}
 
 	const uint32_t kNvidiaVendor = 0x10DE;
-	const uint32_t kCmdRing = 4;
+	const uint32_t kCmdRing = 6;		// UNOFFICIAL 2026-12-23 (Refrain 2): 6 slots so pre-preparing nextSlot never stalls on in-flight frames
 	const uint32_t kMarkerSize = 24;	// px, the pass-through test's marker boxes
 
 	// UNOFFICIAL 2026-10-30 protocol 2: the images' names (log lines) for the whole table; imageCount says how many exist.
@@ -734,6 +734,9 @@ namespace {
 		VkCommandBuffer	cmd[kCmdRing] = {};
 		uint64_t		cmdFrame[kCmdRing] = {};
 		bool			cmdIsLatewarp[kCmdRing] = {};
+		bool			slotPrepared[kCmdRing] = {};	// UNOFFICIAL 2026-12-23 (Refrain 2): next command buffer pre-reset & begun off critical path
+		LARGE_INTEGER	qpcFreq = {};
+		bool			exactInTransferDst = false;		// UNOFFICIAL 2026-12-23 (Refrain 2): exact[] left in TRANSFER_DST_OPTIMAL for merged pre-DLSS barrier
 		VkQueryPool		queries = VK_NULL_HANDLE;
 		VkBuffer		marker = VK_NULL_HANDLE;
 		VkDeviceMemory	markerMemory = VK_NULL_HANDLE;
@@ -1408,9 +1411,12 @@ namespace {
 		return true;
 	}
 
-	// This frame's render rectangle of the three inputs into the exact images: true. False: nothing to copy (render size = the inputs'),
+	// This frame's render rectangle of the inputs into the exact images: true. False: nothing to copy (render size = the inputs'),
 	// --inputs subrect, or the images could not be made (logged; the shared images' rectangle from then on, as before).
-	bool RecordExactInputs(Helper& h, VkCommandBuffer cmd, uint32_t rw, uint32_t rh) {
+	// UNOFFICIAL 2026-12-23 (Refrain 2): leaves exact[] in TRANSFER_DST_OPTIMAL (no post-copy ALL_COMMANDS barrier) so RecordDlss /
+	// RecordPassThrough merges the transition into its single pre-barrier; also skips copying biasMask on frames that do not use it.
+	bool RecordExactInputs(Helper& h, VkCommandBuffer cmd, uint32_t rw, uint32_t rh, bool copyMask) {
+		h.exactInTransferDst = false;
 		const SharedImage& colour = h.images[NVR_DLSS_IMAGE_COLOR];
 		rw = std::max(1u, std::min(rw, colour.width));
 		rh = std::max(1u, std::min(rh, colour.height));
@@ -1420,26 +1426,19 @@ namespace {
 			Log("--inputs exact: off for this start; DLSS reads the render rectangle of the shared images (--inputs subrect)");
 			return false;
 		}
-		const uint32_t count = ExactCount(h);
+		const uint32_t count = (copyMask && h.hasBiasMask) ? 4u : 3u;
 		VkImageMemoryBarrier pre[8] = {};
-		VkImageMemoryBarrier post[8] = {};
 		for (uint32_t k = 0; k < count; k++) {
 			const SharedImage& s = Shared(h, kExactInputs[k]);
 			const SharedImage& e = h.exact[k];
-			pre[2 * k] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			pre[2 * k] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_READ_BIT,
 				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
 				s.image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
 			pre[2 * k + 1] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
 				e.image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-			post[2 * k] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
-				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-				e.image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-			post[2 * k + 1] = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_READ_BIT, 0,
-				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-				s.image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
 		}
-		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2 * count, pre);
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2 * count, pre);
 		for (uint32_t k = 0; k < count; k++) {
 			const SharedImage& s = Shared(h, kExactInputs[k]);
 			const SharedImage& e = h.exact[k];
@@ -1447,9 +1446,9 @@ namespace {
 			region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 			region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 			region.extent = { rw, rh, 1 };
-			vkCmdCopyImage(cmd, s.image, VK_IMAGE_LAYOUT_GENERAL, e.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+			vkCmdCopyImage(cmd, s.image, VK_IMAGE_LAYOUT_GENERAL, e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		}
-		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2 * count, post);
+		h.exactInTransferDst = true;
 		return true;
 	}
 
@@ -1521,10 +1520,27 @@ namespace {
 		const SharedImage& in = InputImage(h, NVR_DLSS_IMAGE_COLOR, exact);
 		const SharedImage& out = h.images[NVR_DLSS_IMAGE_OUTPUT];
 		const uint32_t rw = std::max(1u, std::min(f.renderWidth, in.width)), rh = std::max(1u, std::min(f.renderHeight, in.height));
-		Barrier(cmd, in.image, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-		Barrier(cmd, out.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		const bool fromTransferDst = exact && h.exactInTransferDst;
+		VkImageMemoryBarrier pre[2] = {};
+		pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[0].srcAccessMask = fromTransferDst ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+		pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		pre[0].oldLayout = fromTransferDst ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+		pre[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		pre[0].srcQueueFamilyIndex = pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[0].image = in.image;
+		pre[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		pre[1].srcAccessMask = 0;
+		pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		pre[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		pre[1].srcQueueFamilyIndex = pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		pre[1].image = out.image;
+		pre[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		vkCmdPipelineBarrier(cmd, fromTransferDst ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
+		h.exactInTransferDst = false;
 		VkImageBlit blit = {};
 		blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 		blit.srcOffsets[1] = { (int32_t)rw, (int32_t)rh, 1 };
@@ -1613,11 +1629,33 @@ namespace {
 		// UNOFFICIAL 2026-11-01 protocol 3: the bias current colour mask, on the frames NVR wrote it (WeaponMask above 0)
 		const bool mask = h.hasBiasMask && (f.flags & NVR_DLSS_FRAME_BIAS_MASK) != 0;
 		const uint32_t srCount = mask ? 4u : 3u;
-		for (uint32_t k = 0; k < srCount; k++)
-			Barrier(cmd, InputImage(h, kSrInputs[k], exact).image, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, read,
-				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-			VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		const bool fromTransferDst = exact && h.exactInTransferDst;
+		// UNOFFICIAL 2026-12-23 (Refrain 2): single batched pre-DLSS barrier with tight srcStage (TRANSFER after exact-copy, or TOP_OF_PIPE
+		// after the timeline semaphore wait for shared inputs — no full-queue ALL_COMMANDS drain).
+		{
+			VkImageMemoryBarrier pre[5] = {};
+			for (uint32_t k = 0; k < srCount; k++) {
+				pre[k].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				pre[k].srcAccessMask = fromTransferDst ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+				pre[k].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre[k].oldLayout = fromTransferDst ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+				pre[k].newLayout = read;
+				pre[k].srcQueueFamilyIndex = pre[k].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				pre[k].image = InputImage(h, kSrInputs[k], exact).image;
+				pre[k].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			}
+			pre[srCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			pre[srCount].srcAccessMask = 0;
+			pre[srCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			pre[srCount].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			pre[srCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[srCount].srcQueueFamilyIndex = pre[srCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			pre[srCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			pre[srCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			vkCmdPipelineBarrier(cmd, fromTransferDst ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, srCount + 1, pre);
+			h.exactInTransferDst = false;
+		}
 
 		const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		NVSDK_NGX_Resource_VK res[NVR_DLSS_IMAGE_COUNT] = {};
@@ -1656,11 +1694,35 @@ namespace {
 		NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, h.dlss, h.ngxParams, &eval);
 		if (g_shared) g_shared->ngxResult = (int32_t)r;
 
-		for (uint32_t k = 0; k < srCount; k++)
-			Barrier(cmd, InputImage(h, kSrInputs[k], exact).image, VK_ACCESS_SHADER_READ_BIT, 0, read, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): single batched post-DLSS barrier. When exact==true and DLSS succeeded, exact[] are
+		// helper-private and discarded via UNDEFINED next frame, so only OUTPUT needs a post-barrier (zero transitions on exact[]).
+		{
+			VkImageMemoryBarrier post[5] = {};
+			uint32_t postCount = 0;
+			if (!exact || NVSDK_NGX_FAILED(r)) {
+				for (uint32_t k = 0; k < srCount; k++) {
+					post[postCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+					post[postCount].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+					post[postCount].dstAccessMask = 0;
+					post[postCount].oldLayout = read;
+					post[postCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+					post[postCount].srcQueueFamilyIndex = post[postCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					post[postCount].image = InputImage(h, kSrInputs[k], exact).image;
+					post[postCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+					postCount++;
+				}
+			}
+			post[postCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			post[postCount].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			post[postCount].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			post[postCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[postCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[postCount].srcQueueFamilyIndex = post[postCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[postCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			post[postCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			postCount++;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, postCount, post);
+		}
 		if (NVSDK_NGX_FAILED(r)) {
 			Status("NGX: DLSS evaluate failed: %s", NgxResultString(r).c_str());
 			return false;
@@ -1682,13 +1744,33 @@ namespace {
 			return false;
 		}
 		const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		for (uint32_t i = 0; i < h.imageCount; i++) {
-			if (i == NVR_DLSS_IMAGE_OUTPUT) continue;
-			Barrier(cmd, h.images[i].image, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, read,
-				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): batch all 8 pre-RR image barriers into one vkCmdPipelineBarrier (8 -> 1).
+		{
+			VkImageMemoryBarrier pre[NVR_DLSS_IMAGE_COUNT] = {};
+			uint32_t preCount = 0;
+			for (uint32_t i = 0; i < h.imageCount; i++) {
+				if (i == NVR_DLSS_IMAGE_OUTPUT) continue;
+				pre[preCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				pre[preCount].srcAccessMask = 0;
+				pre[preCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre[preCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				pre[preCount].newLayout = read;
+				pre[preCount].srcQueueFamilyIndex = pre[preCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				pre[preCount].image = h.images[i].image;
+				pre[preCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				preCount++;
+			}
+			pre[preCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			pre[preCount].srcAccessMask = 0;
+			pre[preCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			pre[preCount].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			pre[preCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[preCount].srcQueueFamilyIndex = pre[preCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			pre[preCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			pre[preCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			preCount++;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, preCount, pre);
 		}
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-			VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 		const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		NVSDK_NGX_Resource_VK res[NVR_DLSS_IMAGE_COUNT] = {};
@@ -1746,13 +1828,33 @@ namespace {
 		NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_EvaluateFeature_C(cmd, h.dlssd, p, nullptr);
 		if (g_shared) g_shared->rrResult = (int32_t)r;
 
-		for (uint32_t i = 0; i < h.imageCount; i++) {
-			if (i == NVR_DLSS_IMAGE_OUTPUT) continue;
-			Barrier(cmd, h.images[i].image, VK_ACCESS_SHADER_READ_BIT, 0, read, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): batch all 8 post-RR image barriers into one vkCmdPipelineBarrier (8 -> 1).
+		{
+			VkImageMemoryBarrier post[NVR_DLSS_IMAGE_COUNT] = {};
+			uint32_t postCount = 0;
+			for (uint32_t i = 0; i < h.imageCount; i++) {
+				if (i == NVR_DLSS_IMAGE_OUTPUT) continue;
+				post[postCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				post[postCount].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				post[postCount].dstAccessMask = 0;
+				post[postCount].oldLayout = read;
+				post[postCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+				post[postCount].srcQueueFamilyIndex = post[postCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				post[postCount].image = h.images[i].image;
+				post[postCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				postCount++;
+			}
+			post[postCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			post[postCount].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			post[postCount].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			post[postCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[postCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			post[postCount].srcQueueFamilyIndex = post[postCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			post[postCount].image = h.images[NVR_DLSS_IMAGE_OUTPUT].image;
+			post[postCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			postCount++;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, postCount, post);
 		}
-		Barrier(cmd, h.images[NVR_DLSS_IMAGE_OUTPUT].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 		if (NVSDK_NGX_FAILED(r)) {
 			Status("NGX: Ray Reconstruction evaluate failed: %s; DLSS SR goes on", NgxResultString(r).c_str());
 			return false;
@@ -1833,14 +1935,41 @@ namespace {
 		setSubrect("Latewarp.Output");
 		if (useMask) setSubrect("Latewarp.NoWarpMask");
 
-		Barrier(cmd, h.latewarpColor.image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		if (useMask) {
-			Barrier(cmd, h.latewarpMask.image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		// UNOFFICIAL 2026-12-23 (Refrain 2): batch pre-Latewarp barriers into one vkCmdPipelineBarrier (3 -> 1).
+		{
+			VkImageMemoryBarrier pre[3] = {};
+			uint32_t preCount = 0;
+			pre[preCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			pre[preCount].srcAccessMask = 0;
+			pre[preCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			pre[preCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[preCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[preCount].srcQueueFamilyIndex = pre[preCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			pre[preCount].image = h.latewarpColor.image;
+			pre[preCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			preCount++;
+			if (useMask) {
+				pre[preCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				pre[preCount].srcAccessMask = 0;
+				pre[preCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre[preCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				pre[preCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+				pre[preCount].srcQueueFamilyIndex = pre[preCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				pre[preCount].image = h.latewarpMask.image;
+				pre[preCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				preCount++;
+			}
+			pre[preCount].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			pre[preCount].srcAccessMask = 0;
+			pre[preCount].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			pre[preCount].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[preCount].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			pre[preCount].srcQueueFamilyIndex = pre[preCount].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			pre[preCount].image = h.latewarpOutput.image;
+			pre[preCount].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			preCount++;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, preCount, pre);
 		}
-		Barrier(cmd, h.latewarpOutput.image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 		NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_EvaluateFeature_C(cmd, h.latewarp, p, nullptr);
 		if (g_shared) g_shared->latewarpResult = (int32_t)r;
@@ -1994,6 +2123,19 @@ namespace {
 		return true;
 	}
 
+	// UNOFFICIAL 2026-12-23 (Refrain 2): pre-wait, read timestamps, reset, and begin the next command buffer slot OFF the frame wakeup critical path.
+	bool PrepareSlot(Helper& h, uint32_t slot, HANDLE parent) {
+		if (h.slotPrepared[slot]) return true;
+		if (!WaitSlot(h, slot, parent)) return false;
+		VkCommandBuffer cmd = h.cmd[slot];
+		vkResetCommandBuffer(cmd, 0);
+		VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		VK_CHECK(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
+		h.slotPrepared[slot] = true;
+		return true;
+	}
+
 	// One frame: GPU wait for inputsReady >= N, the work, signal outputReady = N. Always submits (even when the work could not be
 	// recorded) so the game's GPU wait for N is released.
 	bool ProcessFrame(Helper& h, uint64_t frame, HANDLE parent) {
@@ -2025,12 +2167,9 @@ namespace {
 			}
 		}
 		const uint32_t slot = (uint32_t)(frame % kCmdRing);
-		if (!WaitSlot(h, slot, parent)) return false;
+		if (!PrepareSlot(h, slot, parent)) return false;
+		h.slotPrepared[slot] = false;
 		VkCommandBuffer cmd = h.cmd[slot];
-		vkResetCommandBuffer(cmd, 0);
-		VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		VK_CHECK(vkBeginCommandBuffer(cmd, &begin), "vkBeginCommandBuffer");
 		if (h.queries) {
 			vkCmdResetQueryPool(cmd, h.queries, slot * 2, 2);
 			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, h.queries, slot * 2);
@@ -2056,7 +2195,8 @@ namespace {
 		} else {
 			// UNOFFICIAL 2026-10-30 --inputs exact: the render rectangle into images of its own size, read by DLSS SR and the pass-through
 			// (RR frames come at render size = input size only: nothing to copy then)
-			exact = RecordExactInputs(h, cmd, use.renderWidth, use.renderHeight);
+			const bool copyMask = (use.flags & NVR_DLSS_FRAME_BIAS_MASK) != 0;
+			exact = RecordExactInputs(h, cmd, use.renderWidth, use.renderHeight, copyMask);
 			// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction: an RR frame (only possible with the eight images) goes to DLSS-D while RR is
 			// available, else to DLSS SR on the same colour (the picture stays whole; NVR stops sending RR frames once it sees
 			// rrAvailable 0). In the pass-through test it is the stretch plus the guide thumbnails. Either way the frame is submitted.
@@ -2105,8 +2245,8 @@ namespace {
 		if (h.queries) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, h.queries, slot * 2 + 1);
 		VK_CHECK(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
-		LARGE_INTEGER now, frequency;
-		QueryPerformanceFrequency(&frequency);
+		LARGE_INTEGER now;
+		const LARGE_INTEGER frequency = h.qpcFreq;
 		LARGE_INTEGER readyFrom = {};	// UNOFFICIAL 2026-10-30: from when this frame could go (the response below)
 		readyFrom.QuadPart = f.frame == frame ? f.writtenQpc : 0;
 
@@ -2190,6 +2330,9 @@ namespace {
 		g_shared->framesSubmitted++;
 		MemoryBarrier();
 		g_shared->submittedFrame = (int64_t)frame;
+		// UNOFFICIAL 2026-12-23 (Refrain 2): prepare next frame's command buffer slot now (idle time while GPU executes this frame)
+		// so the next frameEvent wakeup skips vkWaitSemaphores / vkGetQueryPoolResults / vkResetCommandBuffer / vkBeginCommandBuffer.
+		PrepareSlot(h, (uint32_t)((frame + 1) % kCmdRing), parent);
 		const char* const work = latewarpFrame ? (latewarpRan ? "Reflex 2 Frame Warp" : "Frame Warp copy fallback") :
 			rrRan ? (h.mode == NVR_DLSS_MODE_DLSS ? "DLSS Ray Reconstruction" : "pass-through RR") : dlssRan ? "DLSS" : "pass-through";
 		if (!h.loggedFirst) {
@@ -2247,6 +2390,11 @@ namespace {
 				shared->version, shared->size, NVR_DLSS_PROTOCOL_VERSION, (unsigned)sizeof(NvrDlssShared));
 			return 2;
 		}
+		// UNOFFICIAL 2026-12-23 (Refrain 2): boost helper CPU scheduling priority (matching NvrRtHelper) so Windows wakes the DLSS
+		// submission thread in microseconds instead of stalling behind FNV/DXVK/RT worker threads.
+		const BOOL cpuPrioOk = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+		const BOOL thrPrioOk = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+		Log("CPU priority: HIGH_PRIORITY_CLASS (%s), THREAD_PRIORITY_HIGHEST (%s)", cpuPrioOk ? "set" : "not set", thrPrioOk ? "set" : "not set");
 		// UNOFFICIAL 2026-10-30 (DLAA stall report): the WDDM GPU scheduling priority class of this process (gdi32's
 		// D3DKMTSetProcessSchedulingPriorityClass; D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH = 4). The CPU priority class does not reach the GPU.
 		if (g_highPriority) {
@@ -2280,6 +2428,7 @@ namespace {
 		if (!shared->setupDone) { Status("NVR did not finish the setup in 10 seconds"); SetState(NVR_DLSS_STATE_FAILED); return 2; }
 
 		Helper h;
+		QueryPerformanceFrequency(&h.qpcFreq);
 		h.mode = shared->mode;
 		const char* modeName = h.mode == NVR_DLSS_MODE_DLSS ? "DLSS" : (h.mode == NVR_DLSS_MODE_LATEWARP_ONLY ? "FrameWarp-only" : "pass-through test");
 		Log("mode: %s, display %ux%u, inputs %ux%u", modeName, shared->displayWidth,
@@ -2375,6 +2524,7 @@ namespace {
 		if (h.latewarpWanted && shared->latewarpAvailable) StartRawMouseSink(h);
 		Status("ready: %s on %s (%ux%u -> %ux%u)%s", modeName, h.vk.properties.deviceName,
 			shared->inputWidth, shared->inputHeight, shared->displayWidth, shared->displayHeight, extraNote);
+		PrepareSlot(h, 1u % kCmdRing, parent);
 		SetState(NVR_DLSS_STATE_READY);
 
 		uint64_t next = 1;

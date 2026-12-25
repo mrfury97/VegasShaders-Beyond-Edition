@@ -309,7 +309,7 @@ namespace {
 			GpuTimer("  FSR3.1 shading change pyramid"), GpuTimer("  FSR3.1 shading change"), GpuTimer("  FSR3.1 prepare reactivity"),
 			GpuTimer("  FSR3.1 luma instability"), GpuTimer("  FSR3.1 accumulate"), GpuTimer("  FSR3.1 accumulate (sharpen)"), GpuTimer("  FSR3.1 RCAS") };
 		GpuProfileScope gpu(timers[index], TheRenderManager->device);
-		DxvkCompute::PreLoad(bindings, count);	// the alflicker rule: managed textures on the GPU (the inputs are render targets; harmless)
+		// All FSR 3.1 inputs & intermediates are D3DPOOL_DEFAULT render targets / compute buffers; skip redundant PreLoad COM calls.
 		if (FAILED(DxvkCompute::Extension()->Dispatch(&dispatch))) {
 			Logger::Log("[ERROR] UNOFFICIAL Vegas Shaders DXVK: FSR 3.1 pass %s failed to dispatch; FSR 3.1 is off for this session (FSR 2 runs instead)", Pipelines[index].name);
 			failed = true;

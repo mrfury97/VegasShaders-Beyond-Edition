@@ -745,7 +745,7 @@ namespace {
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
 		QueryPerformanceCounter(&stepT[3]);	// the shared-memory block
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (CreateProcess: Win32 error %lu)", GetLastError());
 			return TurnOff(why);
 		}
@@ -1107,7 +1107,7 @@ namespace {
 		dispatch.GroupsX = (In.RenderWidth + 7) / 8;
 		dispatch.GroupsY = (In.RenderHeight + 7) / 8;
 		dispatch.GroupsZ = 1;
-		DxvkCompute::PreLoad(b, _countof(b));
+		// Render targets are D3DPOOL_DEFAULT; skip redundant D3D9 PreLoad COM calls.
 		const RECT render = { 0, 0, (LONG)In.RenderWidth, (LONG)In.RenderHeight };
 		if (FAILED(DxvkCompute::Extension()->Dispatch(&dispatch)) || FAILED(share->CopyToShared(maskImage, 0, 0, maskTex.Texture, &render))) {
 			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS: the bias current colour mask could not be made or copied to the helper; DLSS runs without it until "
@@ -1194,10 +1194,10 @@ namespace {
 		InterlockedExchange64((volatile LONG64*)&shared->latestFrame, (LONG64)n);
 		SetEvent(frameEvent);
 		InterlockedExchange64(&lastRecorded, (LONG64)n);
+		UINT64 back = 0;
 		{
 			// UNOFFICIAL 2026-10-30: the copies' end, before the flush "inputs ready" makes (ExchangeWatch), with this frame's number and
 			// the frames in flight then (the exchange-stall line)
-			UINT64 back = 0;
 			outputReady->GetCompletedValue(&back);
 			watch.MidGpu(n, n > back ? n - back - 1 : 0, Rr ? "Ray Reconstruction" : (passThrough ? "pass-through test" : DlssModeName(In.RenderWidth, In.DisplayWidth)));
 		}
@@ -1216,7 +1216,9 @@ namespace {
 		}
 		fsrNeedsReset = true;
 		QueryPerformanceCounter(&t1);
-		QueryPerformanceFrequency(&frequency);
+		static LARGE_INTEGER sFreq = {};
+		if (!sFreq.QuadPart) QueryPerformanceFrequency(&sFreq);
+		frequency = sFreq;
 		recordUs += (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)frequency.QuadPart;
 		recordCount++;
 
@@ -1225,8 +1227,7 @@ namespace {
 		sprintf_s(mode, "%s %s, %s, preset %s", passThrough ? "the pass-through test as" : "DLSS", DlssModeName(In.RenderWidth, In.DisplayWidth),
 			Rr ? "Ray Reconstruction" : (hdr ? "HDR" : "LDR"), DlssPresetName(f.preset));
 		{
-			UINT64 back = 0;
-			outputReady->GetCompletedValue(&back);
+			// Reuse 'back' from above instead of a second vkGetSemaphoreCounterValue driver call per frame.
 			if (frameStamp - exchangeStamp > 1) watch.Gap();	// frames without an exchange went by (the effects did not run)
 			exchangeStamp = frameStamp;
 			watch.Frame(mode, shared, n > back ? n - back : 0);
@@ -1425,7 +1426,7 @@ namespace {
 		dispatch.GroupsX = (dispW + 7) / 8;
 		dispatch.GroupsY = (dispH + 7) / 8;
 		dispatch.GroupsZ = 1;
-		DxvkCompute::PreLoad(b, _countof(b));
+		// Render targets are D3DPOOL_DEFAULT; skip redundant D3D9 PreLoad COM calls.
 		const RECT full = { 0, 0, (LONG)dispW, (LONG)dispH };
 		if (FAILED(DxvkCompute::Extension()->Dispatch(&dispatch)) || FAILED(share->CopyToShared(lwMaskImage, 0, 0, lwMaskTex.Texture, &full))) {
 			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Reflex 2 Frame Warp: 1st-person mask dispatch/copy failed; continuing unmasked.");
@@ -1512,7 +1513,7 @@ namespace {
 		cmdLine += helperHighPriority ? L" --gpu-priority high" : L" --gpu-priority normal";
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (Win32 error %lu)", GetLastError());
 			return TurnOffLatewarp(why);
 		}

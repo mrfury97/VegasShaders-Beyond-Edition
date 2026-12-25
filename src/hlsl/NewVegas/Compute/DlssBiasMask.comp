@@ -30,8 +30,13 @@ layout(push_constant) uniform Push {
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x >= int(pc.width) || pixel.y >= int(pc.height)) return;
-    float reactive = texelFetch(sampler2D(t_fsrDepth, POINT_S), pixel, 0).y;
+    vec2 fsrDepth = texelFetch(sampler2D(t_fsrDepth, POINT_S), pixel, 0).xy;
+    float reactive = fsrDepth.y;
     float vmRaw = pc.weapon >= 0.0 ? texelFetch(sampler2D(t_viewmodel, POINT_S), pixel, 0).x : (pc.reversedDepth != 0u ? 0.0 : 1.0);
     bool weapon = pc.weapon >= 0.0 && (pc.reversedDepth != 0u ? (vmRaw > 0.0) : (vmRaw < 0.99999));
-    imageStore(o_mask, pixel, vec4(clamp(weapon ? pc.weapon : reactive, 0.0, 1.0), 0.0, 0.0, 0.0));
+    // Exclude low/mid TSR/FSR reactive values (wet films <= 0.25, grass 0.40) from DLSS BiasCurrentColorMask
+    // so DLSS doesn't over-reject temporal history on puddles/foliage in rain; keep viewmodel fallback and strong VFX.
+    bool vmFallback = (fsrDepth.x <= 0.00105);
+    float bias = weapon ? pc.weapon : (vmFallback ? reactive : smoothstep(0.45, 0.85, reactive));
+    imageStore(o_mask, pixel, vec4(clamp(bias, 0.0, 1.0), 0.0, 0.0, 0.0));
 }
