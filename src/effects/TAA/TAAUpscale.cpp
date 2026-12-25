@@ -468,6 +468,16 @@ void TAAEffect::NoteWorldDraw(bool firstPerson) {
 	else up.DrawsOther++;
 }
 
+void TAAEffect::NoteGpuWorldDraw() {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	IDirect3DDevice9* device = TheRenderManager ? TheRenderManager->device : nullptr;
+	if (!taa || !taa->Up.Active || !device) return;
+	D3DVIEWPORT9 vp = {};
+	RenderRect::ResolveSceneViewport(device, false, false, vp);
+	if (vp.X == 0 && vp.Y == 0 && vp.Width == taa->Up.RenderWidth && vp.Height == taa->Up.RenderHeight)
+		taa->Up.DrawsSmall++;
+}
+
 bool TAAEffect::RenderScaleTempSkipped() const {
 	return FSRSettings.RenderScale < 0.999f && !Up.Failed && !GuardNativeOnly &&
 		(Up.SkippedTempThisFrame || (InterfaceManager && InterfaceManager->IsPipBoyOpen()) ||
@@ -757,11 +767,36 @@ bool TAAEffect::UpscaleCheckDrawn(IDirect3DDevice9* Device) {
 	D3DVIEWPORT9 drawn = {};
 	Device->GetViewport(&drawn);
 	const bool endedFull = drawn.X == 0 && drawn.Y == 0 && drawn.Width == Up.Width && drawn.Height == Up.Height;
-	if ((drawsSmall == 0 && drawsFull > 0) || (drawsSmall == 0 && drawsFull == 0 && drawsOther == 0 && endedFull)) {
+	const bool emptyFullEnd = drawsSmall == 0 && drawsFull == 0 && drawsOther == 0 && endedFull;
+	const bool onlyFullDraws = drawsSmall == 0 && drawsFull > 0;
+	if (emptyFullEnd || onlyFullDraws) {
+		// Transient cell-transition / empty world frames (or a single frame where all draws came from a full-viewport pass)
+		// must NOT permanently disable RenderScale for the rest of the session once RenderScale has already worked.
+		if (emptyFullEnd && Up.Frames > 0) {
+			static bool transientEmptyLogged = false;
+			if (!transientEmptyLogged) {
+				transientEmptyLogged = true;
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RenderScale: transient empty world frame ended at full viewport (%ux%u after %u upscaled frames); skipping upscale for this frame only.",
+					(unsigned)drawn.Width, (unsigned)drawn.Height, Up.Frames);
+			}
+			Up.Whole = true;
+			return false;
+		}
+		if (++Up.FullResStreak < 10) {
+			static bool transientFullLogged = false;
+			if (!transientFullLogged) {
+				transientFullLogged = true;
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RenderScale: transient full-resolution world frame (small=%u full=%u other=%u ended=%ux%u, streak %u/10); skipping upscale for this frame only.",
+					drawsSmall, drawsFull, drawsOther, (unsigned)drawn.Width, (unsigned)drawn.Height, Up.FullResStreak);
+			}
+			Up.Whole = true;
+			return false;
+		}
 		fail("the world was drawn at full resolution anyway (the game did not use the camera's viewport port)");
 		Up.Whole = true;	// nothing to put back: the picture is whole
 		return false;
 	}
+	if (drawsSmall > 0) Up.FullResStreak = 0;
 	if ((drawsFull > 0 || drawsOther > 0) && !Up.MixedLogged) {
 		Up.MixedLogged = true;
 		Logger::Log("UNOFFICIAL RenderScale: of this world scene's passes %u used the render viewport (0,0 %ux%u), %u the whole screen and %u another "

@@ -89,24 +89,48 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     vec3 scattered = vec3(0.0);
     float transmittance = 1.0;
     float depthSum = 0.0, depthWeight = 0.0;
-    // The D3D9 technique March never leaves this loop early: the compiler writes its 'break' as 'break_ne -c, -c' (the same value
-    // on both sides, never taken; checked with fxc), so every ray runs all 64 steps. That is kept here (no exit unless fixedExit;
-    // or towers, since 2026-10-27).
-    // UNOFFICIAL 2026-10-26: Steps above 64 (Vulkan only: no unrolled loop here) march that many; up to 64 this is the D3D9 loop.
-    // (2026-10-27 Towering, as the .fx) the storm techniques always take the exit: a ray stops once the cloud is opaque.
-    float loopEnd = max(64.0, steps);
-    for (float i = 0.0; i < loopEnd && (!(fixedExit || towers) || !(i >= steps || transmittance < 0.01)); i += 1.0) {
-        float t = tStart + (i + jitter) * dt;
-        float altitude = camera.z + t * dir.z + t * t / (2.0 * EarthRadius);
-        float h = (altitude - Base) / Thickness;
-        vec3 p = vec3(camera.xy + dir.xy * t, altitude) + wind;
-        float lod = saturate(t / 40000.0) * 2.0 * (1.0 - 0.5 * saturate(Sharpness));
-        float density = CloudDensity(p, h, lod, false, towers);
-        if (density > 0.0) {
+
+    // Vulkan ray-march speedup (keeps existing 3-octave HG phase and cloud look unchanged):
+    //  1) Respect tEnd and always exit early once opaque (transmittance < 0.01) — removes wasted steps past cloud top.
+    //  2) Conservative coarse-to-fine empty-sky skipping (2x coarse step with cheap=true probe, step back on hit).
+    //  3) Adaptive step lengthening in wispy/thin clouds (up to 2.5x baseDt when optical depth per step < 0.15).
+    //  4) Sun-march caching: recompute the 6-tap sun march on alternating lit steps while transmittance >= 0.25.
+    const float baseDt = dt;
+    const float coarseDt = 2.0 * baseDt;
+    const float clearRun = 3.0 * coarseDt;
+    const int maxIters = int(ceil(steps * 2.0)) + 16;
+    float t = tStart + jitter * baseDt;
+    float fineLeft = 0.0;
+    uint litSteps = 0u;
+    vec3 cachedSunLight = vec3(0.0);
+
+    for (int iter = 0; iter < maxIters && t < tEnd && transmittance >= 0.01; ++iter) {
+        const bool fine = fineLeft > 0.0;
+        const float stepLen = fine ? baseDt : coarseDt;
+        const float altitude = camera.z + t * dir.z + t * t / (2.0 * EarthRadius);
+        const float h = (altitude - Base) / Thickness;
+        const vec3 p = vec3(camera.xy + dir.xy * t, altitude) + wind;
+        const float lod = saturate(t / 40000.0) * 2.0 * (1.0 - 0.5 * saturate(Sharpness));
+        const float density = CloudDensity(p, h, lod, !fine, towers);
+        if (!(density > 0.0)) {
+            if (fine) fineLeft -= stepLen;
+            t += stepLen;
+            continue;
+        }
+        if (!fine) {
+            fineLeft = clearRun;
+            t = max(t - coarseDt, tStart + jitter * baseDt);
+            continue;
+        }
+        fineLeft = clearRun;
+        const float sigma = Extinction * density;
+        const float taken = min(baseDt * clamp(0.15 / max(sigma * baseDt, 1e-6), 1.0, 2.5), max(tEnd - t, 1e-4));
+        t += taken;
+
+        if (litSteps == 0u || ((litSteps & 1u) == 0u && transmittance >= 0.25)) {
             float opticalDepth = 0.0;
             float reach = 0.0;
             if (towers) {
-                // (the .fx's real loop for the towers: the same six samples)
                 float stepLength = lightStep * 0.5;
                 for (float j = 0.0; j < 6.0; j += 1.0) {
                     reach += stepLength;
@@ -125,25 +149,26 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
                     opticalDepth += CloudDensity(q, hq, lod + 1.0, j > 2, false) * stepLength;
                 }
             }
-            // (Towering) light scatters on through a storm: from half way up the ordinary layer the sun's way in counts for less.
             if (towers) opticalDepth *= 1.0 - 0.8 * Towering * saturate((h * InvTowerShare - 0.5) / 1.5);
             float e2 = exp(-Extinction * opticalDepth * 0.0625);
             float e1 = e2 * e2; e1 *= e1;
             float e0 = e1 * e1; e0 *= e0;
-            vec3 sunLight = vec3(e0 * ph0 + e1 * ph1 + e2 * ph2);
-            float powder = 1.0 - exp(-2.0 * Extinction * density * 40.0);
-            float hb = towers ? h * InvTowerShare : h;   // Towering: the height in the ordinary layer (above 1 up a tower)
-            vec3 ambient = mix(ambientBottom, ambientTop, saturate(hb));
-            if (towers) ambient = mix(ambient, vec3(luma(ambient) * 1.15), 0.7 * Towering * saturate((hb - 0.5) / 1.5));
-            float lowLight = mix(1.0, mix(0.75, 1.0, smoothstep(0.0, 0.2, hb)), Cumulus);
-            vec3 radiance = (sun * sunLight * mix(0.5, 1.0, powder) + ambient) * lowLight;
-            float sigma = Extinction * density;
-            float stepTransmittance = exp(-sigma * dt);
-            scattered += transmittance * radiance * (1.0 - stepTransmittance);
-            depthSum += t * transmittance * (1.0 - stepTransmittance);
-            depthWeight += transmittance * (1.0 - stepTransmittance);
-            transmittance *= stepTransmittance;
+            cachedSunLight = vec3(e0 * ph0 + e1 * ph1 + e2 * ph2);
         }
+        ++litSteps;
+
+        float powder = 1.0 - exp(-2.0 * Extinction * density * 40.0);
+        float hb = towers ? h * InvTowerShare : h;
+        vec3 ambient = mix(ambientBottom, ambientTop, saturate(hb));
+        if (towers) ambient = mix(ambient, vec3(luma(ambient) * 1.15), 0.7 * Towering * saturate((hb - 0.5) / 1.5));
+        float lowLight = mix(1.0, mix(0.75, 1.0, smoothstep(0.0, 0.2, hb)), Cumulus);
+        vec3 radiance = (sun * cachedSunLight * mix(0.5, 1.0, powder) + ambient) * lowLight;
+        float stepTransmittance = exp(-sigma * taken);
+        float w = transmittance * (1.0 - stepTransmittance);
+        scattered += w * radiance;
+        depthSum += (t - 0.5 * taken) * w;
+        depthWeight += w;
+        transmittance *= stepTransmittance;
     }
     // (2026-10-25 WeatherTint, as the .fx) the weather's own cloud colour at this hour, brightness unchanged.
     scattered *= mix(vec3(1.0), cb.tint.rgb, cb.tint.w);

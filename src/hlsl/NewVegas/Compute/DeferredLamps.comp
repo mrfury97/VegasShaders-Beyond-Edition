@@ -125,47 +125,56 @@ float SampleCavityRing(ivec2 px, int rad, vec3 P0, vec3 Nw, float camDist, float
     vec3 dNdx = vec3(0.0), dNdy = vec3(0.0);
     float wx = 0.0, wy = 0.0;
 
+    // Test depth + smooth normal before fetching t_material (skips wasted RGBA16F fetches across edges).
     const ivec2 pR = clamp(px + ivec2(rad, 0), vpMin, vpMax);
-    const vec4 mR = texelFetch(t_material, pR, 0);
     const vec4 nR = texelFetch(t_normals, pR, 0);
-    if (abs(nR.b - camDist) <= tol && mR.r > 0.5 && abs(mR.g) <= 1.001) {
+    if (abs(nR.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nR.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdx += (ShadowDecodeNormal(mR.ga) - Nwn) - P0;
-            wx += 1.0;
+            const vec4 mR = texelFetch(t_material, pR, 0);
+            if (mR.r > 0.5 && abs(mR.g) <= 1.001) {
+                dNdx += (ShadowDecodeNormal(mR.ga) - Nwn) - P0;
+                wx += 1.0;
+            }
         }
     }
 
     const ivec2 pL = clamp(px - ivec2(rad, 0), vpMin, vpMax);
-    const vec4 mL = texelFetch(t_material, pL, 0);
     const vec4 nL = texelFetch(t_normals, pL, 0);
-    if (abs(nL.b - camDist) <= tol && mL.r > 0.5 && abs(mL.g) <= 1.001) {
+    if (abs(nL.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nL.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdx -= (ShadowDecodeNormal(mL.ga) - Nwn) - P0;
-            wx += 1.0;
+            const vec4 mL = texelFetch(t_material, pL, 0);
+            if (mL.r > 0.5 && abs(mL.g) <= 1.001) {
+                dNdx -= (ShadowDecodeNormal(mL.ga) - Nwn) - P0;
+                wx += 1.0;
+            }
         }
     }
 
     const ivec2 pU = clamp(px - ivec2(0, rad), vpMin, vpMax);
-    const vec4 mU = texelFetch(t_material, pU, 0);
     const vec4 nU = texelFetch(t_normals, pU, 0);
-    if (abs(nU.b - camDist) <= tol && mU.r > 0.5 && abs(mU.g) <= 1.001) {
+    if (abs(nU.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nU.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdy += (ShadowDecodeNormal(mU.ga) - Nwn) - P0;
-            wy += 1.0;
+            const vec4 mU = texelFetch(t_material, pU, 0);
+            if (mU.r > 0.5 && abs(mU.g) <= 1.001) {
+                dNdy += (ShadowDecodeNormal(mU.ga) - Nwn) - P0;
+                wy += 1.0;
+            }
         }
     }
 
     const ivec2 pD = clamp(px + ivec2(0, rad), vpMin, vpMax);
-    const vec4 mD = texelFetch(t_material, pD, 0);
     const vec4 nD = texelFetch(t_normals, pD, 0);
-    if (abs(nD.b - camDist) <= tol && mD.r > 0.5 && abs(mD.g) <= 1.001) {
+    if (abs(nD.b - camDist) <= tol) {
         const vec3 Nwn = ShadowDecodeNormal(nD.rg);
         if (dot(Nwn, Nw) > 0.72) {
-            dNdy -= (ShadowDecodeNormal(mD.ga) - Nwn) - P0;
-            wy += 1.0;
+            const vec4 mD = texelFetch(t_material, pD, 0);
+            if (mD.r > 0.5 && abs(mD.g) <= 1.001) {
+                dNdy -= (ShadowDecodeNormal(mD.ga) - Nwn) - P0;
+                wy += 1.0;
+            }
         }
     }
 

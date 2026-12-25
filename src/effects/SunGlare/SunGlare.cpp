@@ -76,7 +76,10 @@ bool SunGlareEffect::RunCover(IDirect3DDevice9* Device) {
 	D3DXHANDLE technique = TechniqueHandle(techCover, "SunGlareCover");
 	if (!technique || !coverSurface) return false;
 	const DWORD frame = (DWORD)TheFrameRateManager->FrameNumber;
-	if (frame - coverFrame > 1) Device->ColorFill(coverSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+	if (!coverCleared || frame - coverFrame > 1) {
+		Device->ColorFill(coverSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
+		coverCleared = true;
+	}
 	coverFrame = frame;
 
 	IDirect3DSurface9* target = nullptr;
@@ -185,14 +188,19 @@ bool SunGlareEffect::ExtRunCover(IDirect3DDevice9* Device) {
 	if (!rendered || !depth) return false;
 	SunGlareUniforms uniforms;
 	if (!FillUniforms(uniforms)) return false;
+	const DWORD frame = (DWORD)TheFrameRateManager->FrameNumber;
+	const bool resetCover = !coverCleared || (frame - coverFrame > 1);
+	coverCleared = true;
+	coverFrame = frame;
 	ID3D9NvrExtBuffer* cb = ExtUniforms(extUniforms, &uniforms, sizeof(uniforms));
-	ID3D9NvrExtPipeline* pipeline = SunGlarePipeline(extCover, "SunGlareCover", NVR_EXT_BLEND_ALPHA, 3);
+	// On Frame 1 or after a gap, overwrite coverSurface with NVR_EXT_BLEND_NONE instead of D3D9 ColorFill +
+	// NVR_EXT_BLEND_ALPHA so uninitialized fp16 VRAM (NaN/Inf) can never poison coverSurface and black out the screen.
+	ID3D9NvrExtPipeline* pipeline = resetCover
+		? SunGlarePipeline(extCoverReset, "SunGlareCover", NVR_EXT_BLEND_NONE, 3)
+		: SunGlarePipeline(extCover, "SunGlareCover", NVR_EXT_BLEND_ALPHA, 3);
 	ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
 	ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
 	if (!cb || !pipeline || !linear || !point) return false;
-	const DWORD frame = (DWORD)TheFrameRateManager->FrameNumber;
-	if (frame - coverFrame > 1) Device->ColorFill(coverSurface, NULL, D3DCOLOR_ARGB(0, 0, 0, 0));
-	coverFrame = frame;
 	VolumetricCloudsEffect* vc = TheShaderManager->Effects.VolumetricClouds;
 	IDirect3DBaseTexture9* cloudHist = (vc && vc->Enabled && vc->ShouldRender() && vc->Textures.HistoryRead) ? vc->Textures.HistoryRead : nullptr;
 	NVR_EXT_RESOURCE_BINDING resources[6] = {};
@@ -202,12 +210,15 @@ bool SunGlareEffect::ExtRunCover(IDirect3DDevice9* Device) {
 	resources[3].Slot = 0; resources[3].Type = NVR_EXT_BIND_UNIFORM_BUFFER; resources[3].pResource = cb;
 	resources[4].Slot = 0; resources[4].Type = NVR_EXT_BIND_SAMPLER; resources[4].pResource = linear;
 	resources[5].Slot = 1; resources[5].Type = NVR_EXT_BIND_SAMPLER; resources[5].pResource = point;
-	SunGlarePush push = { 0, 0, cloudHist ? 1u : 0u, 0u };
+	SunGlarePush push = { 0, 0, cloudHist ? 1u : 0u, resetCover ? 1u : 0u };
 	return ExtDrawTo(pipeline, &coverSurface, 1, resources, _countof(resources), &push, sizeof(push), nullptr, ExtUv::ScreenQuad);
 }
 
 bool SunGlareEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
-	if (techniqueIndex != 0 || ClearRenderTarget || !DxvkCompute::Available()) return false;
+	// SunGlare.frag writes every pixel inside the active RenderRect, so ClearRenderTarget must not reject Vulkan ExtRender
+	// (rejecting forced a D3D9 fallback with ClearRenderTarget=true under RenderScale < 1.0, producing a top-left corner box).
+	(void)ClearRenderTarget;
+	if (techniqueIndex != 0 || !DxvkCompute::Available()) return false;
 	IDirect3DBaseTexture9* rendered = TheTextureManager->RenderedTexture;
 	if (!rendered || !coverTexture) return false;
 	SunGlareUniforms uniforms;

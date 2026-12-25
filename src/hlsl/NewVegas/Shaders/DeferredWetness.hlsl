@@ -126,11 +126,13 @@ float DWObject(float a, float r) {
 //     does for the records' ambient. No sun highlight and no lamp streaks there (believed minor in rain; the Wetness Effects screen pass draws
 //     their screen-space reflection from this film).
 // The sky, the water plane, the first-person view model and anything past DW_FB.y are left alone. The wetness is GetWetness with the
-// records' defines, from the frame's depth and its smooth normals (TESR_NormalsBuffer, view space), without a height.
-sampler2D TESR_DepthBuffer : register(s3) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
+// records' defines, from the frame's depth (TESR_DeferredDepthLinear, s6, already declared above -- do NOT declare TESR_DepthBuffer here:
+// ShaderRecord::createCT sets HasDepthBuffer on TESR_DepthBuffer and SetCT() then runs RESZ ResolveDepthBuffer(DepthTexture) during
+// PreStep_RtCore after RenderFirstPersonHook cleared the hardware Z-buffer, wiping TESR_DepthBufferWorld to 0 and zeroing all
+// RenderScale < 1.0 translation motion vectors) and its smooth normals (TESR_NormalsBuffer, view space), without a height.
 sampler2D TESR_NormalsBuffer : register(s4) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
 sampler2D TESR_DepthBufferViewModel : register(s8) = sampler_state { ADDRESSU = CLAMP; ADDRESSV = CLAMP; MAGFILTER = POINT; MINFILTER = POINT; MIPFILTER = NONE; };
-float4 TESR_CameraData     : register(c12);	// y the far plane (TESR_DepthBuffer holds view z / far)
+float4 TESR_CameraData     : register(c12);	// y the far plane
 float4 TESR_WaterSettings  : register(c13);	// x the water's height (world z)
 float4 TESR_DepthConstants : register(c14);	// z 0: the view model's depth buffer is empty at 1, else at 0 (reversed)
 float4 DW_FB               : register(c15);	// x 1 = the pass below drew its film this frame, y the distance (game units) the fallback ends at,
@@ -148,7 +150,7 @@ FB_OUT main(PS_IN IN) {
     const float a = tex2Dlod(DW_Albedo, uv4).a;
     const float r = tex2Dlod(DW_Material, uv4).r;
     const bool byPass = DW_FB.x > 0.5f && (DWNearLand(a, r) > 0.5f || DWObject(a, r) > 0.5f);
-    const float viewZ = tex2Dlod(TESR_DepthBuffer, uv4).x * TESR_CameraData.y;
+    const float viewZ = tex2Dlod(TESR_DeferredDepthLinear, uv4).x;
     const float vm = tex2Dlod(TESR_DepthBufferViewModel, uv4).x;
     const bool viewModel = TESR_DepthConstants.z == 0.0f ? vm < 0.9f : vm > 0.01f;
     const bool unwritten = a < 0.5f;
@@ -167,7 +169,7 @@ FB_OUT main(PS_IN IN) {
     const float dist = length(DDRay(IN.vpos, DD[0], DD[1], DD[2], DD[3], DD[5]) * viewZ);
     const bool stale = a > 0.5f && !(cn.a > 0.99f && abs(cn.b - dist) <= dist * 0.004f + 2.0f);
     const bool clearFilm = stale || noLayer || opaqueHair;
-    const bool away = viewModel || viewZ >= TESR_CameraData.y * 0.999f || viewZ > DW_FB.y;
+    const bool away = viewModel || viewZ <= 0.0f || viewZ >= TESR_CameraData.y * 0.999f || viewZ > DW_FB.y;
     const bool skip = away || (!clearFilm && (byPass || (a > 1.0001f && a < 4.5f)));
     clip(skip ? -1.0f : 1.0f);
     o.frame = float4(tex2Dlod(DW_Frame, uv4).rgb, 1.0f);

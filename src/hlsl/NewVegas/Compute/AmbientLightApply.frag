@@ -95,8 +95,9 @@ float ComputeGiBumpRelief(vec2 uv, vec2 ruv, vec2 px, vec2 minFullUV, vec2 maxFu
     vec3 N = rawBumped * inversesqrt(bLen2);
     vec3 P0 = N - Nw;
     float tol = max(depth * 0.02, 2.0);
-    vec3 camRight = normalize(vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]));
-    vec3 camUp = normalize(vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]));
+    // cb.viewTransform columns 0 & 1 are already orthonormal camera right/up vectors.
+    vec3 camRight = vec3(cb.viewTransform[0][0], cb.viewTransform[1][0], cb.viewTransform[2][0]);
+    vec3 camUp = vec3(cb.viewTransform[0][1], cb.viewTransform[1][1], cb.viewTransform[2][1]);
 
     vec3 dNdx = vec3(0.0), dNdy = vec3(0.0);
     float wx = 0.0, wy = 0.0;
@@ -176,6 +177,7 @@ vec4 Apply(vec2 uv, bool sky) {
     bool viewModel = IsViewModel(t_viewModel, ruv);
     if (!viewModel && cb.alFlags.x > 0.5) color = vec4(SunShadowApply(color.rgb, ruv, uv), color.a);
     float depth = texture(sampler2D(t_depth, POINT_S), ruv).x * farZ;   // readDepth
+    float zSlope = max(abs(dFdx(depth)), abs(dFdy(depth)));
     vec2 skyFactor = vec2(1.0);
     if (sky && !viewModel) skyFactor = SkyFactorAt(ruv, scale, depth);
     if (!viewModel && (depth < NearFade || depth > DrawDistance)) {
@@ -186,7 +188,7 @@ vec4 Apply(vec2 uv, bool sky) {
     vec2 position = ruv / cb.alLayout.zw - 0.5;
     vec2 base = floor(position);
     vec2 fraction = position - base;
-    float tolerance = max(depth * 0.03, 2.0);
+    float tolerance = max(depth * 0.03, 2.0) + min(zSlope * 2.5, depth * 0.12);
     vec4 sum = vec4(0.0);
     float weights = 1.0e-5;
     // UNOFFICIAL 2026-11-01 EdgeReject (AmbientLight.fx.hlsl Apply, line for line; alFlags.w)
@@ -254,8 +256,9 @@ vec4 Apply(vec2 uv, bool sky) {
         dRight = readDepthLod(t_depth, clamp(ruv + vec2(px.x, 0.0), minFullUV, maxFullUV));
         dUp = readDepthLod(t_depth, clamp(ruv - vec2(0.0, px.y), minFullUV, maxFullUV));
         dDown = readDepthLod(t_depth, clamp(ruv + vec2(0.0, px.y), minFullUV, maxFullUV));
-        float bendX = 2.0 * min(abs(dLeft - depth), abs(dRight - depth));
-        float bendY = 2.0 * min(abs(dUp - depth), abs(dDown - depth));
+        // True 2-sided thin-feature curvature: zero on flat grazing planes (floors/tops) and 1-sided solid edges, intact on grass/wires
+        float bendX = min(abs(dLeft + dRight - 2.0 * depth), 2.0 * min(abs(dLeft - depth), abs(dRight - depth)));
+        float bendY = min(abs(dUp + dDown - 2.0 * depth), 2.0 * min(abs(dUp - depth), abs(dDown - depth)));
         busy = saturate((bendX + bendY) / depth * 20.0 - 0.1);
     }
 #ifdef NVR_GI_APPLY
@@ -269,8 +272,15 @@ vec4 Apply(vec2 uv, bool sky) {
     }
     if (AL_DEBUG_VIEW > 10.5) return vec4(vec3(busy), 1.0);
     ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, 0.25), busy);
+    // Fetch t_albedo once and reuse across SurfaceAlbedo and NVR_GI_APPLY (saves 1 full-res RGBA16F fetch/px).
     const bool needAlbedo = (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
-    vec3 albedo = needAlbedo ? SurfaceAlbedo(t_albedo, ruv, lin) : vec3(0.0);
+#ifdef NVR_GI_APPLY
+    const bool needAlbTex = (needAlbedo || !viewModel) && (cb.alFlags.z > 0.5);
+#else
+    const bool needAlbTex = needAlbedo && (cb.alFlags.z > 0.5);
+#endif
+    const vec4 albTex4 = needAlbTex ? pointLod(t_albedo, ruv) : vec4(0.0);
+    vec3 albedo = needAlbedo ? (albTex4.a > 0.5 ? clamp(albTex4.rgb, vec3(0.0), vec3(0.85)) : SurfaceColourCap(lin, FallbackCap())) : vec3(0.0);
     vec3 gridBounce = vec3(0.0);
     bool giReliefComputed = false;
     float giReliefCached = 1.0;
@@ -295,7 +305,8 @@ vec4 Apply(vec2 uv, bool sky) {
             }
         }
         gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, normal) * (cb.gridData.x * ao);
-        if (cb.alBump.x > 0.5 && !viewModel) {
+        // Skip 15-fetch ComputeGiBumpRelief when gridBounce is zero (e.g. night/shadows).
+        if (cb.alBump.x > 0.5 && !viewModel && dot(gridBounce, vec3(1.0)) > 1.0e-5) {
             giReliefCached = ComputeGiBumpRelief(uv, ruv, px, minFullUV, maxFullUV, depth,
                 hasCrossDepths, dLeft, dRight, dUp, dDown,
                 hasCenterN, centerSmooth, centerRawBumped, centerBLen2, giCavCached);
@@ -338,10 +349,9 @@ vec4 Apply(vec2 uv, bool sky) {
     }
 #ifdef NVR_GI_APPLY
     if (!viewModel) {
-        vec4 a = cb.alFlags.z > 0.5 ? pointLod(t_albedo, ruv) : vec4(0.0);
         vec3 bounceAlbedo;
-        if (a.a > 0.5) {
-            bounceAlbedo = clamp(a.rgb, vec3(0.0), vec3(0.85));
+        if (albTex4.a > 0.5) {
+            bounceAlbedo = clamp(albTex4.rgb, vec3(0.0), vec3(0.85));
         } else {
             vec3 c0 = linearize(pointLod(t_source, ruv).rgb);
             vec3 localSum = c0;

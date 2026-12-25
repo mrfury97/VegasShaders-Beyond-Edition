@@ -86,6 +86,7 @@ public:
 	static bool			WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTOR2& jitterUV);
 	static bool			SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight);
 	static void			NoteWorldDraw(bool firstPerson = false);	// RenderPassStandard/SkinnedHook, world (and v2: first-person) passes: counts which viewport they drew with (a check)
+	static void			NoteGpuWorldDraw();	// Render.cpp: counts GpuDrivenWorld::RenderWorld passes drawn into the RenderScale viewport
 	static void			NoteDoFDepthDraw();
 	static D3DXVECTOR4	RenderScaleConstant;		// TESR_RenderScale: xy = render size / screen size while the low-resolution world draws, else 1
 	// UNOFFICIAL 2026-10-28: in an FSR / DLSS LowResEffects frame whose world was jittered, the jitter as a screen-uv offset (a pixel of the
@@ -333,6 +334,7 @@ private:
 		bool		Whole = false;			// UpscaleRun found the world drawn at full resolution anyway (nothing to put back)
 		UInt32		DrawsSmall = 0, DrawsFull = 0, DrawsOther = 0;	// this world scene's passes by viewport (NoteWorldDraw)
 		UInt32		DrawsElsewhere = 0;		// UNOFFICIAL 2026-11-16: ... with the whole viewport of another render target (the game's water refraction copy): left as drawn
+		UInt32		FullResStreak = 0;		// consecutive full-res/empty frames before latching Failed
 		bool		MixedLogged = false;
 		UInt32		Frames = 0, SkippedFrames = 0, LoggedSkips = 0;
 		float		LoggedScale = 0.0f;

@@ -62,7 +62,15 @@ void main() {
     vec2 cover = sgCover(sun);
     if (pc.cloudValid != 0u) {
         float cloudTrans = textureLod(sampler2D(t_cloudHistory, NVR_SAMPLER(pc.linearSampler)), clamp(sun, 0.0, 1.0), 0.0).a;
+        if (isnan(cloudTrans) || isinf(cloudTrans)) cloudTrans = 1.0;
         cover.y *= smoothstep(0.02, 0.25, cloudTrans);
     }
-    o_color = vec4(cover.x * cover.y * onScreen, cover.x, cover.y, cb.glareSun.w);
+    float vis = cover.x * cover.y * onScreen;
+    if (isnan(vis) || isinf(vis)) vis = 0.0;
+    float cx = (isnan(cover.x) || isinf(cover.x)) ? 0.0 : saturate(cover.x);
+    float cy = (isnan(cover.y) || isinf(cover.y)) ? 0.0 : saturate(cover.y);
+    float alpha = (isnan(cb.glareSun.w) || isinf(cb.glareSun.w)) ? 1.0 : saturate(cb.glareSun.w);
+    // pc.pad == 1u on reset frame (NVR_EXT_BLEND_NONE): pre-multiply by alpha to match easing from 0 without reading uninitialized VRAM
+    float scale = (pc.pad != 0u) ? alpha : 1.0;
+    o_color = vec4(saturate(vis) * scale, cx * scale, cy * scale, alpha);
 }

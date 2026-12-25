@@ -41,8 +41,10 @@ private:
 	IDirect3DSurface9*	coverSurface = nullptr;
 	CachedHandle		techCover;
 	DWORD				coverFrame = 0;		// the frame the texel was last written (older than the last frame: cleared first)
+	bool				coverCleared = false;	// ensure Frame 1 (1 - 0 == 1) always clears coverSurface before alpha-blending
 	ExtPass				extPass{};
 	ExtPass				extCover{};
+	ExtPass				extCoverReset{};
 	ExtUniformBuffer	extUniforms{};
 	bool	FillUniforms(struct SunGlareUniforms& u);
 	bool	ExtRunCover(IDirect3DDevice9* Device);

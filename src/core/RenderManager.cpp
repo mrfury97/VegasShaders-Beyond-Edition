@@ -505,42 +505,202 @@ char LastScreenshotBase[MAX_PATH];
 char LastScreenshotName[80];
 bool ScreenshotTakenThisFrame = false;
 
+// UNOFFICIAL screenshot saver of our own (D3DXSaveSurfaceToFile returns 0x88760B59 D3DXERR_INVALIDDATA under DXVK).
+// Reads the picture back itself (GetRenderTargetData into a system-memory copy) and writes a PNG with WIC (BMP fallback),
+// trying Screenshots\, Pictures\Vegas Shaders, and %LOCALAPPDATA%\VegasShaders\Screenshots.
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+#include <shlobj.h>
+#pragma comment(lib, "shell32.lib")
+namespace ScreenshotSave {
+	static bool ReadBack(IDirect3DSurface9* rt, std::vector<UInt32>& bgra, UINT& w, UINT& h, char* why, size_t whySize) {
+		D3DSURFACE_DESC d = {};
+		HRESULT hr = rt->GetDesc(&d);
+		if (FAILED(hr)) { sprintf_s(why, whySize, "GetDesc 0x%08lX", (unsigned long)hr); return false; }
+		if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { sprintf_s(why, whySize, "format %d is not 8-bit RGB", (int)d.Format); return false; }
+		IDirect3DDevice9* dev = nullptr;
+		hr = rt->GetDevice(&dev);
+		if (FAILED(hr) || !dev) { sprintf_s(why, whySize, "GetDevice 0x%08lX", (unsigned long)hr); return false; }
+		IDirect3DSurface9* src = rt;
+		IDirect3DSurface9* resolved = nullptr;
+		IDirect3DSurface9* sys = nullptr;
+		bool ok = false;
+		if (d.MultiSampleType != D3DMULTISAMPLE_NONE) {
+			hr = dev->CreateRenderTarget(d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr);
+			if (SUCCEEDED(hr)) hr = dev->StretchRect(rt, nullptr, resolved, nullptr, D3DTEXF_NONE);
+			if (FAILED(hr)) { sprintf_s(why, whySize, "resolving the multisampled picture 0x%08lX", (unsigned long)hr); goto done; }
+			src = resolved;
+		}
+		hr = dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr);
+		if (FAILED(hr)) { sprintf_s(why, whySize, "CreateOffscreenPlainSurface 0x%08lX", (unsigned long)hr); goto done; }
+		hr = dev->GetRenderTargetData(src, sys);
+		if (FAILED(hr)) { sprintf_s(why, whySize, "GetRenderTargetData 0x%08lX", (unsigned long)hr); goto done; }
+		{
+			D3DLOCKED_RECT lr = {};
+			hr = sys->LockRect(&lr, nullptr, D3DLOCK_READONLY);
+			if (FAILED(hr) || !lr.pBits) { sprintf_s(why, whySize, "LockRect 0x%08lX", (unsigned long)hr); goto done; }
+			w = d.Width; h = d.Height;
+			bgra.resize((size_t)w * h);
+			for (UINT y = 0; y < h; ++y) {
+				const UInt32* row = (const UInt32*)((const BYTE*)lr.pBits + (size_t)y * lr.Pitch);
+				for (UINT x = 0; x < w; ++x) bgra[(size_t)y * w + x] = row[x] | 0xFF000000u;
+			}
+			sys->UnlockRect();
+			ok = true;
+		}
+	done:
+		if (sys) sys->Release();
+		if (resolved) resolved->Release();
+		dev->Release();
+		return ok;
+	}
+
+	static HRESULT WritePng(const std::string& path, UINT w, UINT h, const std::vector<UInt32>& bgra, const char*& step) {
+		const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		IWICImagingFactory* factory = nullptr; IWICStream* stream = nullptr; IWICBitmapEncoder* encoder = nullptr; IWICBitmapFrameEncode* frame = nullptr;
+		wchar_t wide[MAX_PATH] = L"";
+		MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, wide, MAX_PATH);
+		HRESULT hr;
+		WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+		if (FAILED(hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) step = "creating the WIC factory";
+		else if (FAILED(hr = factory->CreateStream(&stream))) step = "CreateStream";
+		else if (FAILED(hr = stream->InitializeFromFilename(wide, GENERIC_WRITE))) step = "opening the file";
+		else if (FAILED(hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) step = "creating the PNG encoder";
+		else if (FAILED(hr = encoder->Initialize(stream, WICBitmapEncoderNoCache))) step = "encoder Initialize";
+		else if (FAILED(hr = encoder->CreateNewFrame(&frame, nullptr))) step = "CreateNewFrame";
+		else if (FAILED(hr = frame->Initialize(nullptr))) step = "frame Initialize";
+		else if (FAILED(hr = frame->SetSize(w, h))) step = "SetSize";
+		else if (FAILED(hr = frame->SetPixelFormat(&format)) || !IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA)) { step = "SetPixelFormat"; if (SUCCEEDED(hr)) hr = E_FAIL; }
+		else if (FAILED(hr = frame->WritePixels(h, w * 4, w * h * 4, (BYTE*)bgra.data()))) step = "WritePixels";
+		else if (FAILED(hr = frame->Commit())) step = "frame Commit";
+		else if (FAILED(hr = encoder->Commit())) step = "encoder Commit";
+		if (frame) frame->Release();
+		if (encoder) encoder->Release();
+		if (stream) stream->Release();
+		if (factory) factory->Release();
+		if (SUCCEEDED(init)) CoUninitialize();
+		return hr;
+	}
+
+	static bool WriteBmp(const std::string& path, UINT w, UINT h, const std::vector<UInt32>& bgra) {
+		FILE* f = nullptr;
+		if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
+		const DWORD pixels = w * h * 4;
+		BITMAPFILEHEADER fh = {};
+		BITMAPINFOHEADER ih = {};
+		fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = fh.bfOffBits + pixels;
+		ih.biSize = sizeof(ih); ih.biWidth = (LONG)w; ih.biHeight = -(LONG)h; ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB; ih.biSizeImage = pixels;
+		const bool ok = fwrite(&fh, sizeof(fh), 1, f) == 1 && fwrite(&ih, sizeof(ih), 1, f) == 1 && fwrite(bgra.data(), 1, pixels, f) == pixels;
+		return fclose(f) == 0 && ok;
+	}
+
+	static unsigned long FileSize(const std::string& path) {
+		WIN32_FILE_ATTRIBUTE_DATA info = {};
+		return GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &info) ? info.nFileSizeLow : 0ul;
+	}
+
+	static void ShowHudMessage(const char* msg) {
+		if (InterfaceManager) InterfaceManager->ShowMessage(msg);
+	}
+}
+
 void RenderManager::CheckAndTakeScreenShot(IDirect3DSurface9* RenderTarget, bool HDR) {
-	if (!Global->OnKeyDown(TheSettingManager->SettingsMain.Main.ScreenshotKey)) return;
+	const UInt16 key = TheSettingManager->SettingsMain.Main.ScreenshotKey;
+	static bool announced = false;
+	if (!announced) {
+		announced = true;
+		Logger::Log("SCREENSHOT key check running: [Main.Main.Misc] ScreenshotKey = %u (87 = F11, 255 = unbound), HDRScreenshot = %d", (unsigned)key, HDR ? 1 : 0);
+	}
+	if (!Global->OnKeyDown(key)) return;
+	Logger::Log("SCREENSHOT key %u pressed", (unsigned)key);
 
 	DWORD cwdLen = GetCurrentDirectoryA(0, NULL);
-	if (cwdLen == 0) return;
+	if (cwdLen == 0) { Logger::Log("[WARNING] SCREENSHOT not taken: the game's current folder could not be read (error %lu)", GetLastError()); return; }
 	std::string dir(cwdLen, '\0');
 	DWORD written = GetCurrentDirectoryA(cwdLen, &dir[0]);
-	if (written == 0 || written >= cwdLen) return;
+	if (written == 0 || written >= cwdLen) { Logger::Log("[WARNING] SCREENSHOT not taken: the game's current folder could not be read (error %lu)", GetLastError()); return; }
 	dir.resize(written);
 
 	dir += "\\Screenshots";
-	if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) CreateDirectoryA(dir.c_str(), NULL);
+	if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		if (CreateDirectoryA(dir.c_str(), NULL))
+			Logger::Log("SCREENSHOT folder created: %s", dir.c_str());
+		else
+			Logger::Log("[WARNING] SCREENSHOT folder could not be created: %s (error %lu)", dir.c_str(), GetLastError());
+	}
 
 	const time_t now = time(NULL);
 	struct tm localNow = {};
-	if (localtime_s(&localNow, &now) != 0) return;
+	if (localtime_s(&localNow, &now) != 0) { Logger::Log("[WARNING] SCREENSHOT not taken: the clock could not be read"); return; }
 	char stamp[80] = {};
-	if (!strftime(stamp, sizeof(stamp), "\\%Y%m%d %H.%M.%S", &localNow)) return;
+	if (!strftime(stamp, sizeof(stamp), "\\%Y%m%d %H.%M.%S", &localNow)) { Logger::Log("[WARNING] SCREENSHOT not taken: the file name could not be made"); return; }
 
 	const std::string basePath = dir + stamp;
 	const std::string filePath = basePath + (HDR ? ".hdr" : ".png");
-	if (filePath.size() >= MAX_PATH) {
-		Logger::Log("[WARNING] Screenshot skipped: path exceeds MAX_PATH (%zu chars): %s", filePath.size(), filePath.c_str());
-		return;
+	const bool gamePathTooLong = filePath.size() >= MAX_PATH;
+	if (!gamePathTooLong) {
+		strcpy_s(LastScreenshotBase, basePath.c_str());
+		strcpy_s(LastScreenshotName, stamp + 1);
+	}
+	const char* name = stamp + 1;
+	if (!RenderTarget) { Logger::Log("[WARNING] SCREENSHOT not taken: no picture to save"); ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log"); return; }
+
+	if (!HDR) {
+		std::vector<UInt32> pixels;
+		UINT w = 0, h = 0;
+		char why[160] = "";
+		if (ScreenshotSave::ReadBack(RenderTarget, pixels, w, h, why, sizeof(why))) {
+			struct Place { std::string dir; const char* shownAs; };
+			std::vector<Place> places = { { dir, "the game's Screenshots folder" } };
+			char shell[MAX_PATH] = "";
+			if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_MYPICTURES, nullptr, SHGFP_TYPE_CURRENT, shell)) && shell[0])
+				places.push_back({ std::string(shell) + "\\Vegas Shaders", "Pictures\\Vegas Shaders" });
+			if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, shell)) && shell[0])
+				places.push_back({ std::string(shell) + "\\VegasShaders\\Screenshots", "AppData\\Local\\VegasShaders\\Screenshots" });
+			for (size_t p = 0; p < places.size(); ++p) {
+				const Place& place = places[p];
+				if (p > 0) {
+					if (GetFileAttributesA(place.dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+						SHCreateDirectoryExA(nullptr, place.dir.c_str(), nullptr);
+				}
+				const std::string base = place.dir + stamp;
+				const std::string png = base + ".png";
+				if (png.size() >= MAX_PATH) continue;
+				const char* step = "";
+				const HRESULT pngHr = ScreenshotSave::WritePng(png, w, h, pixels, step);
+				const unsigned long pngSize = ScreenshotSave::FileSize(png);
+				char message[160];
+				if (SUCCEEDED(pngHr) && pngSize > 0) {
+					Logger::Log("SCREENSHOT saved: %s (%lu bytes, own PNG writer, in %s)", png.c_str(), pngSize, place.shownAs);
+					if (p == 0) ScreenshotSave::ShowHudMessage("Screenshot taken!");
+					else { sprintf_s(message, "Screenshot saved to %s", place.shownAs); ScreenshotSave::ShowHudMessage(message); }
+					return;
+				}
+				DeleteFileA(png.c_str());
+				const std::string bmp = base + ".bmp";
+				if (ScreenshotSave::WriteBmp(bmp, w, h, pixels)) {
+					Logger::Log("SCREENSHOT saved: %s (%lu bytes, BMP fallback, in %s)", bmp.c_str(), ScreenshotSave::FileSize(bmp), place.shownAs);
+					sprintf_s(message, "Screenshot saved as .bmp to %s", place.shownAs);
+					ScreenshotSave::ShowHudMessage(message);
+					return;
+				}
+				DeleteFileA(bmp.c_str());
+			}
+		} else {
+			Logger::Log("[WARNING] SCREENSHOT own read-back failed: %s; trying the old D3DX writer", why);
+		}
 	}
 
-	strcpy_s(LastScreenshotBase, basePath.c_str());  // for the reflection probe (Hooks/Render.cpp)
-	strcpy_s(LastScreenshotName, stamp + 1);
-	// UNOFFICIAL 2026-10-13 (a tester: one screenshot saved a pile of pictures): the old reflection probe (P54, Hooks/Render.cpp)
-	// is no longer started by a screenshot. And one extension (it saved "<time>.jpg.png").
-	if (HDR)
-		D3DXSaveSurfaceToFileA(filePath.c_str(), D3DXIFF_HDR, RenderTarget, NULL, NULL);
-	else
-		D3DXSaveSurfaceToFileA(filePath.c_str(), D3DXIFF_PNG, RenderTarget, NULL, NULL);
-
-	InterfaceManager->ShowMessage("Screenshot taken!");
+	if (gamePathTooLong) { ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log"); return; }
+	const HRESULT hr = D3DXSaveSurfaceToFileA(filePath.c_str(), HDR ? D3DXIFF_HDR : D3DXIFF_PNG, RenderTarget, NULL, NULL);
+	const unsigned long size = ScreenshotSave::FileSize(filePath);
+	if (SUCCEEDED(hr) && size > 0) {
+		Logger::Log("SCREENSHOT saved: Screenshots\\%s%s (%lu bytes, D3DX writer)", name, HDR ? ".hdr" : ".png", size);
+		ScreenshotSave::ShowHudMessage("Screenshot taken!");
+	} else {
+		Logger::Log("[WARNING] SCREENSHOT save failed: D3DX writer result 0x%08lX, file size %lu", (unsigned long)hr, size);
+		ScreenshotSave::ShowHudMessage("Screenshot failed: see the Vegas Shaders log");
+	}
 }
 
 

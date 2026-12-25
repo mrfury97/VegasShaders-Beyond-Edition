@@ -87,7 +87,12 @@ namespace DeferredWetness {
 		ShaderTemplate fallbackTmpl = {};
 		fallbackTmpl.Name = "DeferredWetness";
 		FallbackPass = (ShaderRecordPixel*)ShaderRecord::LoadShader("DeferredWetness.pso", NULL, fallbackTmpl, "Deferred\\WetnessFallback\\", fallback);
-		if (FallbackPass) FallbackPass->ClearSamplers = false;
+		if (FallbackPass) {
+			FallbackPass->ClearSamplers = false;
+			// Fallback runs in PreStep_RtCore after RenderFirstPersonHook cleared the hardware Z-buffer;
+			// never let SetCT() trigger an in-scene RESZ ResolveDepthBuffer(DepthTexture) and overwrite TESR_DepthBufferWorld.
+			FallbackPass->HasDepthBuffer = false;
+		}
 		Logger::Log(FallbackPass ? "UNOFFICIAL DeferredWetness: the fallback loaded (the film for the pixels the pass does not draw; the game's own shaders made wet on the lit colour)" :
 			"[WARNING] UNOFFICIAL DeferredWetness: the fallback (DW_FALLBACK) did not load: the pixels no record drew stay dry, and the Reflections effect keeps its own guess there");
 	}

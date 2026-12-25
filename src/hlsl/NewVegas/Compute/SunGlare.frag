@@ -31,6 +31,7 @@ void main() {
     // while texture samples need uv * cb.renderScale.xy.
     vec2 ruv = uv * cb.renderScale.xy;
     vec4 stored = textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.linearSampler)), ruv, 0.0);
+    stored.rgb = safeHdr3(stored.rgb);
     const float strength = cb.glareData.x;
     const float aspect = 1.0 / cb.reciprocalResolution.z;
     vec2 sun = sgSunScreen();
@@ -46,7 +47,7 @@ void main() {
     }
 
     vec4 cover = textureLod(sampler2D(t_cover, NVR_SAMPLER(pc.pointSampler)), vec2(0.5, 0.5), 0.0);
-    float visible = cover.x;
+    float visible = (isnan(cover.x) || isinf(cover.x)) ? 0.0 : saturate(cover.x);
 
     float spikes = 0.0;
     vec2 axis = cb.glareTurn.xy;
@@ -65,6 +66,8 @@ void main() {
     vec3 spectrum = 1.0 + cb.glareStreak.w * cos(6.2831853 * (r / max(cb.glareSpikes.y, 1.0e-4) * 1.5 + vec3(0.0, 0.33, 0.67))) * saturate(r / cb.glareData.y);
     vec3 sunCol = getSunColor(saturate(cb.sunDirection.z), 1.0, cb.sunAmount.x, cb.sunColor.rgb, cb.sunsetColor.rgb);
     vec3 glare = sunCol * (halo + (spikes + streak) * spectrum) * (strength * visible);
+    if (any(isnan(glare)) || any(isinf(glare))) glare = vec3(0.0);
+    glare = clamp(glare, vec3(0.0), vec3(64.0));
 
     if (cb.glareData.w > 1.5) {
         o_color = vec4(delinearize(glare), 1.0);

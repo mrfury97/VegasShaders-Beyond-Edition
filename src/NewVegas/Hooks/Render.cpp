@@ -4422,6 +4422,7 @@ namespace GrassFirst {
 				LARGE_INTEGER t0 = prof ? MainListProf::Now() : LARGE_INTEGER{};
 				ShaderSplit::MarkStage("GPU WORLD");
 				GpuDrivenWorld::RenderWorld(TheRenderManager->device);
+				if (ShaderSplit::CurrentContext == ShaderSplit::World) TAAEffect::NoteGpuWorldDraw();
 				if (prof) MainListProf::GpuRndSum += MainListProf::DiffMs(t0, MainListProf::Now());
 			}
 			{
