@@ -708,11 +708,18 @@ namespace NewGrass {
 			if (!ramp->Cutout) { ok = false; StatNotCard++; }
 		}
 		if (!ok) { StatLetThrough++; Armed = false; return Next(device, type, base, minIndex, numVertices, start, count); }
-		unsigned tufts = 0;
-		if (TallGrassShader* shader = TallGrassShader::GetShader()) tufts = shader->ucInstanceCount;
-		const unsigned fromVertices = model->VertsPerModel ? numVertices / model->VertsPerModel : 0;
-		if (tufts == 0 || tufts > kTufts) tufts = (std::min)(fromVertices, kTufts);
-		else if (fromVertices && fromVertices != tufts && Frames < 3) Logger::Log("UNOFFICIAL NewGrass: instance count %u (shader) vs %u (vertices %u / %u per tuft): the shader's is used", tufts, fromVertices, numVertices, model->VertsPerModel);
+		const NiPoint4* liveInst = nullptr;
+		UInt32 liveTufts = 0u;
+		unsigned tufts = 0u;
+		if (TryReadTallGrassGroup(geometry, liveInst, liveTufts)) {
+			tufts = (std::min)((unsigned)liveTufts, kTufts);
+		} else {
+			if (TallGrassShader* shader = TallGrassShader::GetShader()) tufts = shader->ucInstanceCount;
+			const unsigned fromVertices = model->VertsPerModel ? numVertices / model->VertsPerModel : 0;
+			if (fromVertices && tufts > fromVertices) tufts = fromVertices;
+			if (tufts == 0 || tufts > kTufts) tufts = (std::min)(fromVertices, kTufts);
+			else if (fromVertices && fromVertices != tufts && Frames < 3) Logger::Log("UNOFFICIAL NewGrass: instance count %u (shader) vs %u (vertices %u / %u per tuft): the shader's is used", tufts, fromVertices, numVertices, model->VertsPerModel);
+		}
 		if (tufts == 0) { StatLetThrough++; Armed = false; return Next(device, type, base, minIndex, numVertices, start, count); }
 		Replaced = true;
 		Draw(device, *model, *ramp, tufts);

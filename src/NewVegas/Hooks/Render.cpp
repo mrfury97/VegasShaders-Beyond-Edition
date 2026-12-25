@@ -3794,12 +3794,20 @@ namespace GrassFirst {
 	static void NoteRtGrass(void* pass, UInt32 passId) {
 		if (passId > kSplitLastId || ShaderSplit::CurrentContext != ShaderSplit::World || !RtCore::GrassWanted()) return;
 		NiGeometry* geometry = pass ? *(NiGeometry**)pass : nullptr;
-		TallGrassShader* shader = TallGrassShader::GetShader();
-		if (!geometry || !geometry->geomData || !shader || !shader->pInstanceData || !shader->ucInstanceCount) return;
+		if (!geometry || !geometry->geomData) return;
+		const NiPoint4* instData = nullptr;
+		UInt32 instCount = 0u;
+		if (!TryReadTallGrassGroup(geometry, instData, instCount)) {
+			TallGrassShader* shader = TallGrassShader::GetShader();
+			if (!shader || !shader->pInstanceData || !shader->ucInstanceCount) return;
+			instData = shader->pInstanceData;
+			instCount = (UInt32)shader->ucInstanceCount;
+		}
+		if (!instData || instCount == 0u) return;
 		float scale[4] = {};
 		if (FAILED(TheRenderManager->device->GetVertexShaderConstantF(2, scale, 1))) return;
 		NiDX9RenderState* state = TheRenderManager->renderState;
-		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)shader->pInstanceData, (std::min)((UINT)shader->ucInstanceCount, (UINT)NewGrass::kTufts),
+		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)instData, (std::min)((UINT)instCount, (UINT)NewGrass::kTufts),
 			NewGrass::GetModel(geometry).VertsPerModel, scale, state->GetRenderState(D3DRS_ALPHAREF));
 	}
 

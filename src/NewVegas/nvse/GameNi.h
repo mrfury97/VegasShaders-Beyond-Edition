@@ -942,6 +942,38 @@ public:
 	static GeometryDecalShader* __stdcall CreateShader() { return StdCall<GeometryDecalShader*>(0xBCC0A0); }
 };
 
+struct TallGrassGroup {	// FNV 1.4.0.525 TallGrassShaderProperty::pGrassStructure (+0x7C)
+	NiGeometry*	pGrassGeometry;		// +0x00
+	void*		pMBNode;			// +0x04 BSMultiBoundNode*
+	void*		pCachedGeometry;	// +0x08 TallGrassShaderProperty::CachedGeometry*
+	void*		pShaderProperty;	// +0x0C TallGrassShaderProperty*
+	UInt16		usInstanceCount;	// +0x10 VB/group capacity (e.g. 24..228)
+	UInt16		usChunkCount;		// +0x12 live active tuft count (0..usInstanceCount)
+	NiPoint4*	pInstanceData;		// +0x14 live per-tuft table owned by this group
+	UInt32*		puiChunk;			// +0x18 per-tuft chunk IDs
+};
+
+// Reads the live per-patch tuft table and active count directly from TallGrassShaderProperty::pGrassStructure (+0x7C).
+// TallGrassShader::ucInstanceCount is the fixed 228-slot scratch buffer capacity and leaves stale tufts from earlier draws
+// in slots [usInstanceCount..227]; TallGrassGroup always holds the exact live [0..usChunkCount-1] tufts for this geometry.
+inline bool TryReadTallGrassGroup(const NiGeometry* geometry, const NiPoint4*& outData, UInt32& outCount, UInt32* outCapacity = nullptr) {
+	outData = nullptr;
+	outCount = 0u;
+	if (outCapacity) *outCapacity = 0u;
+	if (!geometry) return false;
+	const NiShadeProperty* shade = (const NiShadeProperty*)const_cast<NiGeometry*>(geometry)->GetProperty(NiProperty::kType_Shade);
+	if (!shade || shade->m_eShaderType != NiShadeProperty::kProp_TallGrass) return false;
+	const TallGrassGroup* grp = *(const TallGrassGroup* const*)((const UInt8*)shade + 0x7C);
+	if (!grp || (uintptr_t)grp < 0x10000u) return false;
+	if (grp->pGrassGeometry != geometry || grp->pShaderProperty != shade) return false;
+	if (!grp->pInstanceData || (uintptr_t)grp->pInstanceData < 0x10000u) return false;
+	if (grp->usInstanceCount == 0u || grp->usInstanceCount > 228u || grp->usChunkCount > grp->usInstanceCount) return false;
+	outData = grp->pInstanceData;
+	outCount = (UInt32)grp->usChunkCount;
+	if (outCapacity) *outCapacity = (UInt32)grp->usInstanceCount;
+	return true;
+}
+
 class TallGrassShader : public BSShader {	// 0x1E0 bytes
 public:
 	NVR_VSLOT(73); NVR_VSLOT(74); NVR_VSLOT(75); NVR_VSLOT(76); NVR_VSLOT(77); NVR_VSLOT(78); NVR_VSLOT(79);

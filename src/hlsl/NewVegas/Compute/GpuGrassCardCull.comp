@@ -78,12 +78,25 @@ void main() {
             }
         }
 
+        // Phase 1 + 2: Front-to-back distance ring & LOD bucket (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
+        // Compute ring before Hi-Z so the occlusion AABB accounts for LOD1/LOD2 horizontal widening (up to 1.55x/1.90x).
+        uint ring = 0u;
+        if (instDist >= f.thinLodParams.w)      ring = 3u;
+        else if (instDist >= f.thinLodParams.z) ring = 2u;
+        else if (instDist >= f.thinRingParams.x) ring = 1u;
+
         // Phase 3: Current-frame opaque-world reversed-Z Hi-Z occlusion test (built after terrain + opaque
         // world and before any grass draws: zero 1-frame lag, zero grass-on-grass self-occlusion).
         if (f.hizOrigin.w > 0.5 && f.limits.z != 0u && instDist >= 300.0 && r < instDist * 0.45) {
-            const float rx = max(batch.scaleMask.w * maxS * thinWiden + 10.0, 20.0);
-            const float rz = max(batch.scaleMask.w * maxS + 16.0, 28.0);
-            const vec3 pmin = relPos + vec3(-rx, -rx, -6.0);
+            const float lodWiden = (ring == 3u) ? 1.90 : ((ring == 2u) ? 1.55 : 1.0);
+            const bool isStatic = (batch.geom.w & 16u) != 0u;
+            const float windPad = isStatic
+                ? 10.0
+                : clamp(abs(f.windData.z) * (length(f.windData.xy) + abs(f.windLanes.z) + abs(f.windLanes.w)) + 14.0, 14.0, 48.0);
+            const float rx = max(batch.scaleMask.w * maxS * thinWiden * fullness * lodWiden + windPad, 24.0);
+            const float rz = max(batch.scaleMask.w * maxS + 20.0, 32.0);
+            const float zNeg = ((batch.geom.w & 3u) >= 2u) ? max(rx * 0.45, 16.0) : 10.0;
+            const vec3 pmin = relPos + vec3(-rx, -rx, -zNeg);
             const vec3 pmax = relPos + vec3( rx,  rx,  rz);
             const float nearW = max(f.hizFwd.w, 1.0) * 0.5 + 1.0;
             const float vpW = f.hizDim.z;
@@ -119,7 +132,7 @@ void main() {
                     int L = 0;
                     while (L < 5 && ((i1 >> L) - (i0 >> L) > 2 || (j1 >> L) - (j0 >> L) > 2)) L++;
                     const uint base = f.curHizLvl[L].x, lw = f.curHizLvl[L].y;
-                    const float cmpZ = zMaxRev + 1.0e-4;
+                    const float cmpZ = zMaxRev + 3.0e-4;
                     bool cov = true;
                     for (int y = j0 >> L; y <= (j1 >> L) && cov; y++) {
                         for (int x = i0 >> L; x <= (i1 >> L); x++) {
@@ -133,12 +146,6 @@ void main() {
                 }
             }
         }
-
-        // Phase 1 + 2: Front-to-back distance ring & LOD bucket (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
-        uint ring = 0u;
-        if (instDist >= f.thinLodParams.w)      ring = 3u;
-        else if (instDist >= f.thinLodParams.z) ring = 2u;
-        else if (instDist >= f.thinRingParams.x) ring = 1u;
 
         const uint cmdIdx = ring * f.limits.y + batchIdx;
         const uint localSlot = atomicAdd(cmds[cmdIdx].instanceCount, 1u);

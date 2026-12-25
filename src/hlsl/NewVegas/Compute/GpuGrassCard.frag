@@ -101,7 +101,8 @@ void main() {
     if (cutAlpha < 0.5)
         discard;
     if (v_fogAndFade.w < 0.999) {
-        const vec2 fadePos = (gl_FragCoord.xy - vec2(0.5)) + vec2(f.extraParams.w);
+        // Static screen-locked IGN (matches D3D9 GRASS23x000TMS.pso and GpuGrassCardShadow.frag; avoids 60 Hz fade shimmer)
+        const vec2 fadePos = gl_FragCoord.xy - vec2(0.5);
         const float ign = fract(52.9829189 * fract(dot(fadePos, vec2(0.06711056, 0.00583715))));
         if ((1.0 - ign) >= v_fogAndFade.w)
             discard;

@@ -1683,6 +1683,7 @@ namespace {
 		UInt32                      tuftOffset = 0;
 		UInt32                      tuftCount  = 0;
 		UInt32                      allocTuftCount = 0;
+		UInt64                      tuftHash   = 0ull;
 		float                       scaleMask[3] = {};
 		float                       tuftBoundRadius = 0.0f;
 		float                       patchRadius = 0.0f;
@@ -1742,6 +1743,7 @@ namespace {
 	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;       // kGrassRingCount * batchCount (front-to-back rings)
 	std::vector<DrawIndexedIndirectCmd> sGrassShadowInitCmds; // batchCount (routed to LOD2 when available)
 	UInt32                       sBindlessTexEpoch       = 1u;
+	UInt32                       sGrassMeshEpoch         = 1u;
 	UInt32                       sGrassBufEpoch          = 0u;
 	UInt32                       sGrassUploadSkips       = 0u;
 	UInt32                       sGrassBackBatches       = 0;
@@ -1813,9 +1815,54 @@ namespace {
 		return SUCCEEDED(DxvkCompute::Extension()->CreateComputePipeline(&desc, out));
 	}
 
+	UInt64 HashGrassTufts(const NiPoint4* data, UInt32 count) {
+		UInt64 h = 14695981039346656037ull ^ ((UInt64)count * 0x9E3779B97F4A7C15ull);
+		const UInt64* words = reinterpret_cast<const UInt64*>(data);
+		const UInt32 nWords = count * 2u;
+		for (UInt32 i = 0u; i < nWords; i++) {
+			h ^= words[i];
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+
+	void ComputeGrassPatchBounds(const NiPoint4* data, UInt32 count, float tuftRadius, float outCenter[3], float& outRadius) {
+		double cx = 0.0, cy = 0.0, cz = 0.0;
+		UInt32 valid = 0u;
+		for (UInt32 ti = 0u; ti < count; ti++) {
+			const NiPoint4& t = data[ti];
+			// Skip FNV's dead/removed slot sentinel (0, 0, -10, 0) if present
+			if (t.x == 0.0f && t.y == 0.0f && t.z == -10.0f && t.w == 0.0f) continue;
+			cx += (double)t.x;
+			cy += (double)t.y;
+			cz += (double)t.z;
+			valid++;
+		}
+		if (valid == 0u) {
+			outCenter[0] = outCenter[1] = outCenter[2] = 0.0f;
+			outRadius = tuftRadius;
+			return;
+		}
+		const double invT = 1.0 / (double)valid;
+		outCenter[0] = (float)(cx * invT);
+		outCenter[1] = (float)(cy * invT);
+		outCenter[2] = (float)(cz * invT);
+		float maxDistSq = 0.0f;
+		for (UInt32 ti = 0u; ti < count; ti++) {
+			const NiPoint4& t = data[ti];
+			if (t.x == 0.0f && t.y == 0.0f && t.z == -10.0f && t.w == 0.0f) continue;
+			const float dx = t.x - outCenter[0];
+			const float dy = t.y - outCenter[1];
+			const float dz = t.z - outCenter[2];
+			const float d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 > maxDistSq) maxDistSq = d2;
+		}
+		outRadius = sqrtf(maxDistSq) + tuftRadius;
+	}
+
 	void ResetGrassTuftPool() {
-		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetGrassTuftPool (tufts=%u/%u patches=%u)",
-			sGrassTuftCursor, kMaxGrassTufts, (unsigned)sGrassPatchCache.size());
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: ResetGrassTuftPool (used=%u cursor=%u/%u patches=%u)",
+			sGrassTuftAlloc.used, sGrassTuftCursor, kMaxGrassTufts, (unsigned)sGrassPatchCache.size());
 		sGrassPatchCache.clear();
 		sLastUploadedGrassBatches.clear();
 		sGrassBufEpoch = 0u;
@@ -1827,10 +1874,11 @@ namespace {
 		for (auto it = sMeshCache.begin(); it != sMeshCache.end(); ) {
 			if (it->first.isSkinned == 2u || it->first.isSkinned == 3u) {
 				const CachedMesh& m = it->second;
-				if (m.indexCount > 0u && m.vertCount > 0u) {
-					sRetiredMeshSpans.push_back({ m.vertexOffset, m.vertCount, m.firstIndex, m.indexCount, sInnerFrameSeq + 6u });
+				const UInt32 allocIdx = m.allocIndexCount ? m.allocIndexCount : m.indexCount;
+				if (allocIdx > 0u && m.vertCount > 0u) {
+					sRetiredMeshSpans.push_back({ m.vertexOffset, m.vertCount, m.firstIndex, allocIdx, sInnerFrameSeq + 6u });
 					sRetiredVerts += m.vertCount;
-					sRetiredIndices += m.indexCount;
+					sRetiredIndices += allocIdx;
 				}
 				it = sMeshCache.erase(it);
 				retiredGrass++;
@@ -1839,6 +1887,7 @@ namespace {
 			}
 		}
 		if (retiredGrass > 0u) {
+			sGrassMeshEpoch++;
 			sMeshPoolEpoch++;
 			InvalidateMeshFrontCache();
 			Stats.cachedMeshes = (unsigned)sMeshCache.size();
@@ -1894,7 +1943,9 @@ namespace {
 				++it;
 				continue;
 			}
-			if (!m.pinned && !Ring0World::UsesBufferData(it->first.data) && (UInt32)(sInnerFrameSeq - ageRef) >= minAgeFrames)
+			const bool isGrassTemplate = (it->first.isSkinned == 2u || it->first.isSkinned == 3u);
+			if (!m.pinned && !(isGrassTemplate && !sGrassPatchCache.empty()) &&
+				!Ring0World::UsesBufferData(it->first.data) && (UInt32)(sInnerFrameSeq - ageRef) >= minAgeFrames)
 				cands.push_back({ it->first, ageRef, m.vertexOffset, m.vertCount, m.firstIndex, m.allocIndexCount ? m.allocIndexCount : m.indexCount });
 			++it;
 		}
@@ -1906,8 +1957,10 @@ namespace {
 			return (SInt32)(a.lastUsed - b.lastUsed) < 0;
 		});
 		UInt32 freedV = 0u, freedI = 0u, evicted = 0u;
+		bool evictedGrass = false;
 		for (const Cand& c : cands) {
 			if (freedV >= targetFreeVerts && freedI >= targetFreeIdx) break;
+			if (c.key.isSkinned == 2u || c.key.isSkinned == 3u) evictedGrass = true;
 			sMeshCache.erase(c.key);
 			sRetiredMeshSpans.push_back({ c.vOff, c.vCnt, c.iOff, c.iCnt, sInnerFrameSeq + 6u });
 			sRetiredVerts += c.vCnt;
@@ -1922,6 +1975,7 @@ namespace {
 		}
 		if (evicted > 0u) {
 			sMeshPoolEpoch++;
+			if (evictedGrass) sGrassMeshEpoch++;
 			sFrameShadowSkinCache.Clear();
 			sFrameShadowRigidCache.Clear();
 			sFrameBuiltSkinCache.Clear();
@@ -1969,6 +2023,7 @@ namespace {
 		sPrevBones.clear();
 		sGeoClaimCache.clear();
 		sMeshPoolEpoch++;
+		sGrassMeshEpoch++;
 		sVertAlloc.Reset(kMaxVertices);
 		sIdxAlloc.Reset(kMaxIndices);
 		sRetiredMeshSpans.clear();
@@ -2021,6 +2076,7 @@ namespace {
 		sPrevBones.clear();
 		sGeoClaimCache.clear();
 		sMeshPoolEpoch++;
+		sGrassMeshEpoch++;
 		sVertAlloc.Reset(kMaxVertices);
 		sIdxAlloc.Reset(kMaxIndices);
 		sRetiredMeshSpans.clear();
@@ -3460,7 +3516,8 @@ namespace {
 		return outRel.size() >= 4u && outRel.compare(outRel.size() - 4u, 4u, ".dds") == 0;
 	}
 
-	IDirect3DTexture9* GetOrBuildAlphaCoverageTexture(NiSourceTexture* tex, float alphaRef, bool isGrass) {
+	IDirect3DTexture9* GetOrBuildAlphaCoverageTexture(NiSourceTexture* tex, float alphaRef, bool isGrass, bool* outDeferred = nullptr) {
+		if (outDeferred) *outDeferred = false;
 		if (!tex || !tex->ddsPath1 || !tex->ddsPath1[0] || !TheRenderManager || !TheRenderManager->device)
 			return nullptr;
 		const uint8_t cutoffU8 = AlphaCoverageMips::QuantizeCutoff(alphaRef);
@@ -3485,8 +3542,12 @@ namespace {
 				sAlphaMipFastCache[fastKey] = { std::string(tex->ddsPath1), cit->second.tex };
 			return cit->second.tex;
 		}
-		if (sAlphaMipByKey.size() >= kMaxAlphaMipCache || sAlphaMipRebuiltThisFrame >= kMaxAlphaMipRebuildsPerFrame)
+		if (sAlphaMipByKey.size() >= kMaxAlphaMipCache)
 			return nullptr;
+		if (sAlphaMipRebuiltThisFrame >= kMaxAlphaMipRebuildsPerFrame) {
+			if (outDeferred) *outDeferred = true;
+			return nullptr;
+		}
 		sAlphaMipRebuiltThisFrame++;
 
 		AlphaMipCacheEntry& entry = sAlphaMipByKey[cacheKey];
@@ -3555,8 +3616,8 @@ namespace {
 		return entry.tex;
 	}
 
-	bool RegisterAlphaCoverageTexture(NiSourceTexture* tex, float alphaRef, bool isGrass, UINT& outSlot) {
-		if (IDirect3DTexture9* covTex = GetOrBuildAlphaCoverageTexture(tex, alphaRef, isGrass)) {
+	bool RegisterAlphaCoverageTexture(NiSourceTexture* tex, float alphaRef, bool isGrass, UINT& outSlot, bool* outDeferred = nullptr) {
+		if (IDirect3DTexture9* covTex = GetOrBuildAlphaCoverageTexture(tex, alphaRef, isGrass, outDeferred)) {
 			if (RegisterRawTexture(covTex, outSlot))
 				return true;
 		}
@@ -5349,9 +5410,8 @@ namespace {
 		const TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
 		frame.extraParams[1] = taa ? (std::clamp)(taa->WorldMipBias(), -3.0f, 0.0f) : 0.0f;
 		frame.extraParams[2] = AlphaHash::Live ? 1.0f : 0.0f;
-		frame.extraParams[3] = (taa && taa->IsJitterActive())
-			? (5.588238f * (float)(TheFrameRateManager ? (TheFrameRateManager->FrameNumber % 64u) : (AlphaHash::Frame % 64u)))
-			: 0.0f;
+		// Keep distance-fade IGN screen-locked (0.0) so fading grass never shimmers at 60 Hz under TAA/DLSS jitter
+		frame.extraParams[3] = 0.0f;
 		frame.alphaHash[0] = AlphaHash::Constant.x;
 		frame.alphaHash[1] = AlphaHash::Constant.y;
 		frame.alphaHash[2] = AlphaHash::Constant.z;
@@ -5418,16 +5478,38 @@ namespace {
 			}
 		}
 
-		double triSum = 0.0;
+		double visTriSum = 0.0;
 		for (const GpuGrassBatch& b : sGrassBatches)
-			triSum += (double)b.texAndTufts[3] * (double)(b.geom[1] / 3u);
-		const float curTufts   = (float)sGrassTufts;
-		const float curAvgTris = (sGrassTufts > 0u) ? (float)(triSum / (double)sGrassTufts) : 0.0f;
+			visTriSum += (double)b.texAndTufts[3] * (double)(b.geom[1] / 3u);
+		// Compute 360-degree camera-rotation-invariant scene tuft count and complexity across all loaded patches
+		// within visible fade range (not frustum-culled sGrassBatches) so turning the camera never waves thinning/LOD.
+		UInt32 sceneTufts = 0u;
+		double sceneTriSum = 0.0;
+		const float maxSceneFade = (frame.alphaParam[2] > 100.0f) ? (frame.alphaParam[2] + frame.alphaParam[3] + 128.0f) : 0.0f;
+		for (const auto& kv : sGrassPatchCache) {
+			const CachedGrassPatch& p = kv.second;
+			if (p.tuftCount == 0u) continue;
+			if (maxSceneFade > 0.0f) {
+				const float dx = p.center[0] - (float)sCamOrigin[0];
+				const float dy = p.center[1] - (float)sCamOrigin[1];
+				const float dz = p.center[2] - (float)sCamOrigin[2];
+				const float lim = maxSceneFade + p.patchRadius;
+				if (dx * dx + dy * dy + dz * dz > lim * lim) continue;
+			}
+			sceneTufts  += p.tuftCount;
+			sceneTriSum += (double)p.tuftCount * (double)(p.indexCount / 3u);
+		}
+		if (sceneTufts < sGrassTufts) {
+			sceneTufts  = sGrassTufts;
+			sceneTriSum = visTriSum;
+		}
+		const float curTufts   = (float)sceneTufts;
+		const float curAvgTris = (sceneTufts > 0u) ? (float)(sceneTriSum / (double)sceneTufts) : 0.0f;
 		if (sSmoothedGrassTufts <= 0.0f) {
 			sSmoothedGrassTufts   = curTufts;
 			sSmoothedGrassAvgTris = curAvgTris;
 		} else if (forceFrameUpload) {
-			// Smooth cell-boundary transitions (~1 s EMA); camera rotation does not change sGrassTufts
+			// Smooth cell-boundary transitions (~1 s EMA); 360-degree sceneTufts is invariant to camera rotation
 			sSmoothedGrassTufts   += (curTufts   - sSmoothedGrassTufts)   * 0.08f;
 			sSmoothedGrassAvgTris += (curAvgTris - sSmoothedGrassAvgTris) * 0.08f;
 		}
@@ -5744,7 +5826,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	} else if (needResetAfterEvict && sFramesSinceReset >= 240u) {
 		ResetGeometryPoolOnly();
 	}
-	if (sGrassTuftCursor > (kMaxGrassTufts * 85u) / 100u) {
+	if (sGrassTuftAlloc.used > (kMaxGrassTufts * 85u) / 100u) {
 		ResetGrassTuftPool();
 	}
 	sGeomPoolHitFull = false;
@@ -6009,7 +6091,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 					CachedGrassPatch& patch = it->second;
 					if (patch.geomData != gd || patch.buffData != bd ||
 						patch.vertCount != gd->m_usVertices || patch.diffuseTex != diffTex ||
-						patch.templateMeshEpoch != sMeshPoolEpoch ||
+						patch.templateMeshEpoch != sGrassMeshEpoch ||
 						(wantRtGrass && (!patch.hasCpuTufts || patch.tuftOffset + patch.tuftCount > sGrassTuftCpu.size()))) {
 						static bool sLoggedGrassInv = false;
 						if (!sLoggedGrassInv) {
@@ -6017,11 +6099,85 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 							Logger::Log("UNOFFICIAL GpuDrivenWorld: grass patch invalidated (gd=%d bd=%d vc=%d tex=%d epoch=%d)",
 								patch.geomData != gd ? 1 : 0, patch.buffData != bd ? 1 : 0,
 								patch.vertCount != gd->m_usVertices ? 1 : 0, patch.diffuseTex != diffTex ? 1 : 0,
-								patch.templateMeshEpoch != sMeshPoolEpoch ? 1 : 0);
+								patch.templateMeshEpoch != sGrassMeshEpoch ? 1 : 0);
+						}
+						const UInt32 freeCnt = patch.allocTuftCount ? patch.allocTuftCount : patch.tuftCount;
+						if (freeCnt > 0u) {
+							sGrassTuftAlloc.Free(patch.tuftOffset, freeCnt);
+							sGrassTuftCursor = sGrassTuftAlloc.cursor;
 						}
 						sGrassPatchCache.erase(it);
 						sGrassFallback++;
 						continue;
+					}
+					// Sync live TallGrassGroup mutations (Add / RemoveTerrainChunk) directly in-place without D3D9 fallback
+					{
+						const NiPoint4* liveData = nullptr;
+						UInt32 liveCount = 0u;
+						if (TryReadTallGrassGroup(g, liveData, liveCount)) {
+							if (liveCount == 0u) {
+								patch.tuftCount = 0u;
+								patch.tuftHash  = 0ull;
+								patch.lastSeenFrame = sInnerFrameSeq;
+								if (patch.templateMesh) {
+									patch.templateMesh->lastUsedFrame = sInnerFrameSeq;
+									patch.templateMesh->lastMainFrame = sInnerFrameSeq;
+								}
+								sClaimedGrassPasses.Insert(pass);
+								continue;
+							}
+							const UInt64 liveHash = HashGrassTufts(liveData, liveCount);
+							if (liveCount != patch.tuftCount || liveHash != patch.tuftHash) {
+								ID3D9NvrExt* grassExt = DxvkCompute::Extension();
+								const uint32_t oldOff   = patch.tuftOffset;
+								const uint32_t oldAlloc = patch.allocTuftCount ? patch.allocTuftCount : patch.tuftCount;
+								uint32_t dstOff = oldOff;
+								uint32_t dstAlloc = oldAlloc;
+								bool allocOk = (grassExt != nullptr);
+								bool freedOld = false;
+								bool allocNew = false;
+								if (allocOk && liveCount > oldAlloc) {
+									if (oldAlloc > 0u) {
+										sGrassTuftAlloc.Free(oldOff, oldAlloc);
+										sGrassTuftCursor = sGrassTuftAlloc.cursor;
+										freedOld = true;
+									}
+									if (sGrassTuftAlloc.Alloc(liveCount, dstOff)) {
+										dstAlloc = liveCount;
+										sGrassTuftCursor = sGrassTuftAlloc.cursor;
+										allocNew = true;
+									} else {
+										allocOk = false;
+									}
+								}
+								if (allocOk && UploadBufferChunked(grassExt, sGrassTuftBuf, dstOff * 16u, liveData, liveCount * 16u)) {
+									patch.tuftOffset     = dstOff;
+									patch.allocTuftCount = dstAlloc;
+									patch.tuftCount      = liveCount;
+									patch.tuftHash       = liveHash;
+									ComputeGrassPatchBounds(liveData, liveCount, patch.tuftBoundRadius, patch.center, patch.patchRadius);
+									if (wantRtGrass) {
+										const size_t need = (size_t)dstOff + (size_t)liveCount;
+										if (sGrassTuftCpu.size() < need) sGrassTuftCpu.resize(need);
+										std::memcpy(sGrassTuftCpu.data() + dstOff, liveData, (size_t)liveCount * sizeof(NiPoint4));
+										patch.hasCpuTufts = true;
+									} else {
+										patch.hasCpuTufts = false;
+									}
+								} else {
+									if (allocNew) {
+										sGrassTuftAlloc.Free(dstOff, dstAlloc);
+										sGrassTuftCursor = sGrassTuftAlloc.cursor;
+									} else if (!freedOld && oldAlloc > 0u) {
+										sGrassTuftAlloc.Free(oldOff, oldAlloc);
+										sGrassTuftCursor = sGrassTuftAlloc.cursor;
+									}
+									sGrassPatchCache.erase(it);
+									sGrassFallback++;
+									continue;
+								}
+							}
+						}
 					}
 					if (patch.templateMesh) {
 						patch.templateMesh->lastUsedFrame = sInnerFrameSeq;
@@ -6088,12 +6244,14 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 				normSlot = patch.cachedNormSlot;
 				sTexCacheHits++;
 			} else {
-				if (cand.diffTex && !RegisterAlphaCoverageTexture(cand.diffTex, grassCovRef, true, diffSlot)) { sGrassFallback++; continue; }
+				bool alphaMipDeferred = false;
+				if (cand.diffTex && !RegisterAlphaCoverageTexture(cand.diffTex, grassCovRef, true, diffSlot, &alphaMipDeferred)) { sGrassFallback++; continue; }
 				if (normEnabled)
 					RegisterRawTexture(patch.normalTex, normSlot);
 				patch.cachedDiffSlot = diffSlot;
 				patch.cachedNormSlot = normSlot;
-				patch.cachedTexEpoch = sBindlessTexEpoch;
+				// If Castano alpha-mip rebuild hit the per-frame cap, retry next frame instead of permanently caching the raw texture
+				patch.cachedTexEpoch = alphaMipDeferred ? 0u : sBindlessTexEpoch;
 				patch.cachedCovRef = grassCovRef;
 				patch.cachedNormEnabled = normEnabled;
 			}
@@ -6140,11 +6298,22 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	if (wantGrass) {
 		HookTimer::Scope _htGrassSort(HookTimer::kGdwGrassLeaf);
 		if ((sInnerFrameSeq % 120u) == 0u && sGrassPatchCache.size() > 64u) {
+			const float keepDist = (sGrassFadeStart > 100.0f) ? (sGrassFadeStart + sGrassFadeRange + 2048.0f) : 16384.0f;
 			for (auto it = sGrassPatchCache.begin(); it != sGrassPatchCache.end(); ) {
-				if (sInnerFrameSeq - it->second.lastSeenFrame > 300u) {
+				const UInt32 unseen = sInnerFrameSeq - it->second.lastSeenFrame;
+				const float dx = it->second.center[0] - (float)sCamOrigin[0];
+				const float dy = it->second.center[1] - (float)sCamOrigin[1];
+				const float dz = it->second.center[2] - (float)sCamOrigin[2];
+				const float lim = keepDist + it->second.patchRadius;
+				const bool farAway = (dx * dx + dy * dy + dz * dz) > (lim * lim);
+				// Keep nearby behind-camera patches cached so turning around never triggers D3D9 fallback pops
+				// and 360-degree scene tuft counts remain camera-rotation-invariant.
+				if ((farAway && unseen > 300u) || unseen > 1800u) {
 					const UInt32 freeCnt = it->second.allocTuftCount ? it->second.allocTuftCount : it->second.tuftCount;
-					sGrassTuftAlloc.Free(it->second.tuftOffset, freeCnt);
-					sGrassTuftCursor = sGrassTuftAlloc.cursor;
+					if (freeCnt > 0u) {
+						sGrassTuftAlloc.Free(it->second.tuftOffset, freeCnt);
+						sGrassTuftCursor = sGrassTuftAlloc.cursor;
+					}
 					it = sGrassPatchCache.erase(it);
 				} else {
 					++it;
@@ -9372,7 +9541,8 @@ bool WantCacheGrass(const NiGeometry* g) {
 	const CachedGrassPatch& p = it->second;
 	if (RtCore::GrassWanted() && (!p.hasCpuTufts || p.tuftOffset + p.tuftCount > sGrassTuftCpu.size()))
 		return true;
-	return p.geomData != g->geomData || p.buffData != g->geomData->m_pkBuffData || p.vertCount != g->geomData->m_usVertices;
+	return p.geomData != g->geomData || p.buffData != g->geomData->m_pkBuffData ||
+		p.vertCount != g->geomData->m_usVertices || p.templateMeshEpoch != sGrassMeshEpoch;
 }
 
 void OnGrassRemovedAll() {
@@ -9388,8 +9558,21 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	const NiTransform& xf = g->m_worldTransform;
 	if (fabsf(xf.pos.x) + fabsf(xf.pos.y) + fabsf(xf.pos.z) > 0.5f || fabsf(xf.scale - 1.0f) > 1.0e-3f)
 		return;
-	TallGrassShader* tgs = TallGrassShader::GetShader();
-	if (!tgs || !tgs->pInstanceData || tgs->ucInstanceCount == 0u || tgs->ucInstanceCount > 228u)
+	const NiPoint4* srcInstData = nullptr;
+	UInt32 tuftCount = 0u;
+	UInt32 vertsPerTuft = NewGrass::GetModel(g).VertsPerModel;
+	if (!TryReadTallGrassGroup(g, srcInstData, tuftCount)) {
+		TallGrassShader* tgs = TallGrassShader::GetShader();
+		if (!tgs || !tgs->pInstanceData || tgs->ucInstanceCount == 0u || tgs->ucInstanceCount > 228u)
+			return;
+		srcInstData = tgs->pInstanceData;
+		tuftCount = (UInt32)tgs->ucInstanceCount;
+		if (vertsPerTuft > 0u) {
+			const UInt32 maxFromVerts = (UInt32)g->geomData->m_usVertices / vertsPerTuft;
+			if (maxFromVerts > 0u && tuftCount > maxFromVerts) tuftCount = maxFromVerts;
+		}
+	}
+	if (!srcInstData || tuftCount == 0u || tuftCount > 228u)
 		return;
 
 	float scaleMask[4] = {}, alphaParam[4] = {}, addlParams[4] = {};
@@ -9406,7 +9589,6 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	const CachedMesh* tm = GetOrUploadGrassTemplateMesh(g->geomData);
 	if (!tm) return;
 
-	const UInt32 tuftCount = (UInt32)tgs->ucInstanceCount;
 	if (sGrassTuftAlloc.capacity != kMaxGrassTufts)
 		sGrassTuftAlloc.Reset(kMaxGrassTufts);
 	uint32_t dstTuftOffset = 0u;
@@ -9420,7 +9602,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 			allocCount = prevAlloc;
 			reuseSlot = true;
 		} else {
-			sGrassTuftAlloc.Free(existingIt->second.tuftOffset, prevAlloc);
+			if (prevAlloc > 0u) sGrassTuftAlloc.Free(existingIt->second.tuftOffset, prevAlloc);
 			sGrassPatchCache.erase(existingIt);
 			sGrassTuftCursor = sGrassTuftAlloc.cursor;
 		}
@@ -9438,7 +9620,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	}
 
 	ID3D9NvrExt* ext = DxvkCompute::Extension();
-	if (!UploadBufferChunked(ext, sGrassTuftBuf, dstTuftOffset * 16u, tgs->pInstanceData, tuftCount * 16u)) {
+	if (!UploadBufferChunked(ext, sGrassTuftBuf, dstTuftOffset * 16u, srcInstData, tuftCount * 16u)) {
 		if (!reuseSlot) {
 			sGrassTuftAlloc.Free(dstTuftOffset, tuftCount);
 			sGrassTuftCursor = sGrassTuftAlloc.cursor;
@@ -9478,6 +9660,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	patch.tuftOffset       = dstTuftOffset;
 	patch.tuftCount        = tuftCount;
 	patch.allocTuftCount   = allocCount;
+	patch.tuftHash         = HashGrassTufts(srcInstData, tuftCount);
 	patch.scaleMask[0]    = scaleMask[0];
 	patch.scaleMask[1]    = scaleMask[1];
 	patch.scaleMask[2]    = scaleMask[2];
@@ -9492,27 +9675,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 		patch.heightSpan = 12.0f;
 	}
 	patch.alphaRef        = alphaRef;
-	{
-		double cx = 0.0, cy = 0.0, cz = 0.0;
-		for (UInt32 ti = 0u; ti < tuftCount; ti++) {
-			cx += (double)tgs->pInstanceData[ti].x;
-			cy += (double)tgs->pInstanceData[ti].y;
-			cz += (double)tgs->pInstanceData[ti].z;
-		}
-		const double invT = 1.0 / (double)tuftCount;
-		patch.center[0] = (float)(cx * invT);
-		patch.center[1] = (float)(cy * invT);
-		patch.center[2] = (float)(cz * invT);
-		float maxDistSq = 0.0f;
-		for (UInt32 ti = 0u; ti < tuftCount; ti++) {
-			const float dx = tgs->pInstanceData[ti].x - patch.center[0];
-			const float dy = tgs->pInstanceData[ti].y - patch.center[1];
-			const float dz = tgs->pInstanceData[ti].z - patch.center[2];
-			const float d2 = dx * dx + dy * dy + dz * dz;
-			if (d2 > maxDistSq) maxDistSq = d2;
-		}
-		patch.patchRadius = sqrtf(maxDistSq) + tuftRadius;
-	}
+	ComputeGrassPatchBounds(srcInstData, tuftCount, tuftRadius, patch.center, patch.patchRadius);
 	DWORD addrU = D3DTADDRESS_CLAMP, addrV = D3DTADDRESS_CLAMP;
 	if (FAILED(dev->GetSamplerState(0, D3DSAMP_ADDRESSU, &addrU))) addrU = D3DTADDRESS_CLAMP;
 	if (FAILED(dev->GetSamplerState(0, D3DSAMP_ADDRESSV, &addrV))) addrV = D3DTADDRESS_CLAMP;
@@ -9526,13 +9689,13 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	patch.diffuseTex        = const_cast<NiSourceTexture*>(diffuseTex);
 	patch.normalTex         = normalTex;
 	patch.templateMesh      = const_cast<CachedMesh*>(tm);
-	patch.templateMeshEpoch = sMeshPoolEpoch;
-	patch.vertsPerTuft      = NewGrass::GetModel(g).VertsPerModel;
+	patch.templateMeshEpoch = sGrassMeshEpoch;
+	patch.vertsPerTuft      = vertsPerTuft;
 	patch.rawAlphaRef       = alphaTest ? (UInt32)alpha->alphaTestRef : 128u;
 	if (RtCore::GrassWanted()) {
 		const size_t need = (size_t)dstTuftOffset + (size_t)tuftCount;
 		if (sGrassTuftCpu.size() < need) sGrassTuftCpu.resize(need);
-		std::memcpy(sGrassTuftCpu.data() + dstTuftOffset, tgs->pInstanceData, (size_t)tuftCount * sizeof(NiPoint4));
+		std::memcpy(sGrassTuftCpu.data() + dstTuftOffset, srcInstData, (size_t)tuftCount * sizeof(NiPoint4));
 		patch.hasCpuTufts = true;
 	} else {
 		patch.hasCpuTufts = false;
@@ -9545,7 +9708,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	static bool sLoggedFirstGrassPatch = false;
 	if (!sLoggedFirstGrassPatch) {
 		sLoggedFirstGrassPatch = true;
-		const NiPoint4& t0 = tgs->pInstanceData[0];
+		const NiPoint4& t0 = srcInstData[0];
 		float dist0 = -1.0f;
 		if (TheRenderManager) {
 			const float dx = t0.x - TheRenderManager->CameraPosition.x;
@@ -9694,13 +9857,18 @@ void RenderGrassShadows(IDirect3DDevice9* dev) {
 }
 
 void RenderGrassCards(IDirect3DDevice9* dev) {
-	auto unclaimGrass = [&]() {
+	auto unclaimGrass = [&](const char* why) {
+		static UInt32 sBailLogs = 0u;
+		if (sGrassActive && sBailLogs < 8u) {
+			sBailLogs++;
+			Logger::Log("[WARN] GpuDrivenWorld: RenderGrassCards bailed (%s)", why ? why : "?");
+		}
 		sGrassActive = false;
 		sGrassAllClaimed = false;
 		sClaimedGrassPasses.Clear();
 	};
 	if (!sGrassActive || !sGrassReady || !sGrassDrawPipe || !CapturedNormals::InSpan || !dev) {
-		if (sGrassActive) unclaimGrass();
+		if (sGrassActive) unclaimGrass("not-ready-or-no-span");
 		return;
 	}
 
@@ -9713,18 +9881,18 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	QueryPerformanceCounter(&t0);
 
 	ComPtr<IDirect3DSurface9> rt0, ds;
-	if (FAILED(dev->GetRenderTarget(0, &rt0.ptr)) || !rt0.ptr) { unclaimGrass(); return; }
-	if (FAILED(dev->GetDepthStencilSurface(&ds.ptr)) || !ds.ptr) { unclaimGrass(); return; }
+	if (FAILED(dev->GetRenderTarget(0, &rt0.ptr)) || !rt0.ptr) { unclaimGrass("no-rt0"); return; }
+	if (FAILED(dev->GetDepthStencilSurface(&ds.ptr)) || !ds.ptr) { unclaimGrass("no-ds"); return; }
 
 	IDirect3DSurface9* rt1 = CapturedNormals::AlbedoDrawSurface();
 	IDirect3DSurface9* rt2 = CapturedNormals::MaterialDrawSurface();
 	IDirect3DSurface9* rt3 = CapturedNormals::DrawSurface();
-	if (!rt1 || !rt2 || !rt3) { unclaimGrass(); return; }
+	if (!rt1 || !rt2 || !rt3) { unclaimGrass("no-gbuf-rts"); return; }
 
 	D3DSURFACE_DESC d0 = {}, d1 = {};
 	if (FAILED(rt0.ptr->GetDesc(&d0)) || FAILED(rt1->GetDesc(&d1)) ||
 		d0.Width != d1.Width || d0.Height != d1.Height || d0.MultiSampleType != d1.MultiSampleType) {
-		unclaimGrass();
+		unclaimGrass("rt-desc-mismatch");
 		return;
 	}
 
@@ -9735,7 +9903,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	RenderRect::ResolveSceneViewport(dev, false, false, sceneVp);
 	const UINT activeW = sceneVp.Width  ? sceneVp.Width  : d0.Width;
 	const UINT activeH = sceneVp.Height ? sceneVp.Height : d0.Height;
-	if (!activeW || !activeH) { unclaimGrass(); return; }
+	if (!activeW || !activeH) { unclaimGrass("zero-vp"); return; }
 
 	ID3D9NvrExt* ext = DxvkCompute::Extension();
 	const bool reversed = TheRenderManager->IsReversedDepth();
@@ -9801,18 +9969,18 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 		}
 	}
 
-	if (!UploadGrassFrameAndBatches(true, activeW, activeH, grassHizLvl, grassHizValid)) { unclaimGrass(); return; }
+	if (!UploadGrassFrameAndBatches(true, activeW, activeH, grassHizLvl, grassHizValid)) { unclaimGrass("upload-frame"); return; }
 
 	const UINT batchCount = (UINT)sGrassBatches.size();
 	const UINT groupsY = (sGrassMaxBatchTufts + 63u) / 64u;
-	if (!batchCount || sGrassInitCmds.size() != (size_t)kGrassRingCount * batchCount || !groupsY) { unclaimGrass(); return; }
+	if (!batchCount || sGrassInitCmds.size() != (size_t)kGrassRingCount * batchCount || !groupsY) { unclaimGrass("bad-batches"); return; }
 
-	if (!UploadBufferChunked(ext, sGrassIndBuf, 0, sGrassInitCmds.data(), kGrassRingCount * batchCount * (UINT)sizeof(DrawIndexedIndirectCmd))) { unclaimGrass(); return; }
+	if (!UploadBufferChunked(ext, sGrassIndBuf, 0, sGrassInitCmds.data(), kGrassRingCount * batchCount * (UINT)sizeof(DrawIndexedIndirectCmd))) { unclaimGrass("upload-ind"); return; }
 
 	const bool wantStats = (sReadback && sGrassCountRb && !sGrassRbQueued && !sGrassRbLogged);
 	if (wantStats) {
 		const UInt32 zeros[kGrassStatsBytes / 4] = {};
-		if (!UploadBufferChunked(ext, sGrassCountBuf, 0, zeros, kGrassStatsBytes)) { unclaimGrass(); return; }
+		if (!UploadBufferChunked(ext, sGrassCountBuf, 0, zeros, kGrassStatsBytes)) { unclaimGrass("upload-counts"); return; }
 	}
 
 	const NVR_EXT_RESOURCE_BINDING cullB[] = {
@@ -9840,7 +10008,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	dd.GroupsZ      = 1u;
 	const HRESULT hrDisp = ext->Dispatch(&dd);
 	if (FAILED(hrDisp)) {
-		unclaimGrass();
+		unclaimGrass("cull-dispatch");
 		return;
 	}
 
@@ -9903,7 +10071,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 		}
 	}
 	if (anyDrawAttempted && !anyDrawOk) {
-		unclaimGrass();
+		unclaimGrass("draw-failed");
 	}
 	if (sGrassActive) {
 		CapturedNormals::Drawn         = true;
@@ -10103,6 +10271,7 @@ void ReleaseResources() {
 	sMeshCache.clear();
 	InvalidateMeshFrontCache();
 	sMeshPoolEpoch++;
+	sGrassMeshEpoch++;
 	sVertAlloc.Reset(kMaxVertices);
 	sIdxAlloc.Reset(kMaxIndices);
 	sRetiredMeshSpans.clear();

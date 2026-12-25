@@ -360,12 +360,21 @@ namespace {
 		IDirect3DBaseTexture9* texture = TheRenderManager->renderState->GetTexture(0);
 		const NewGrass::Ramp& ramp = NewGrass::GetRamp(device, texture, geometry->geomData, model);
 		if (!ramp.Cutout) { StatNotCard++; return false; }
-		TallGrassShader* shader = TallGrassShader::GetShader();
-		if (!shader || !shader->pInstanceData) return false;
-		unsigned tufts = shader->ucInstanceCount;
-		const unsigned fromVertices = model.VertsPerModel ? numVertices / model.VertsPerModel : 0;
-		if (tufts == 0 || tufts > NewGrass::kTufts) tufts = (std::min)(fromVertices, NewGrass::kTufts);
-		if (tufts == 0) return false;
+		const NiPoint4* liveInst = nullptr;
+		UInt32 liveTufts = 0u;
+		unsigned tufts = 0u;
+		if (TryReadTallGrassGroup(geometry, liveInst, liveTufts)) {
+			tufts = (std::min)((unsigned)liveTufts, NewGrass::kTufts);
+		} else {
+			TallGrassShader* shader = TallGrassShader::GetShader();
+			if (!shader || !shader->pInstanceData) return false;
+			liveInst = shader->pInstanceData;
+			const unsigned fromVertices = model.VertsPerModel ? numVertices / model.VertsPerModel : 0;
+			tufts = shader->ucInstanceCount;
+			if (fromVertices && tufts > fromVertices) tufts = fromVertices;
+			if (tufts == 0 || tufts > NewGrass::kTufts) tufts = (std::min)(fromVertices, NewGrass::kTufts);
+		}
+		if (!liveInst || tufts == 0) return false;
 		if (Draws.size() >= kMaxDraws || Tufts.size() + tufts > kMaxTufts) { StatFull++; return false; }
 		float c[16][4];
 		if (FAILED(device->GetVertexShaderConstantF(0, &c[0][0], 16))) return false;
@@ -395,7 +404,7 @@ namespace {
 		}
 		const UInt32 index = (UInt32)Draws.size();
 		Draws.push_back(r);
-		const D3DXVECTOR4* inst = (const D3DXVECTOR4*)shader->pInstanceData;
+		const D3DXVECTOR4* inst = (const D3DXVECTOR4*)liveInst;
 		Tufts.insert(Tufts.end(), inst, inst + tufts);
 		TuftDraw.insert(TuftDraw.end(), tufts, index);
 		return true;
