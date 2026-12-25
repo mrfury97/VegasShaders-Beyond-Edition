@@ -320,7 +320,7 @@ float3 HueShift(float3 c, float angle) {
 }
 
 float3 ApplyPearlescence(float3 col, float NdotV, float pearl, float metal) {
-    if (pearl <= 0.001f || metal <= 0.05f) return col;
+    if (pearl <= 0.001f || metal <= 0.35f) return col;
     float3 c = saturate(col);
     float fMax = max(c.r, max(c.g, c.b));
     float fMin = min(c.r, min(c.g, c.b));
@@ -331,13 +331,13 @@ float3 ApplyPearlescence(float3 col, float NdotV, float pearl, float metal) {
     float lum = max(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.14f);
     float3 thinFilm = lerp(c, lum * (0.35f + 1.15f * filmWave), saturate(0.22f + 0.78f * omv));
     float3 pearlCol = lerp(thinFilm, hueShifted, satMask);
-    return lerp(col, saturate(pearlCol), pearl * saturate((metal - 0.05f) * 2.857f));
+    return lerp(col, saturate(pearlCol), pearl * saturate((metal - 0.35f) * 2.5f));
 }
 
 float3 PearlF90Tint(float3 metalCol, float pearl, float metal) {
-    if (pearl <= 0.001f || metal <= 0.05f) return 1.0f.xxx;
+    if (pearl <= 0.001f || metal <= 0.35f) return 1.0f.xxx;
     float pTop = max(metalCol.r, max(metalCol.g, metalCol.b));
-    return lerp(1.0f.xxx, saturate(metalCol / max(pTop, 0.25f)), pearl * saturate((metal - 0.05f) * 2.857f) * 0.75f);
+    return lerp(1.0f.xxx, saturate(metalCol / max(pTop, 0.25f)), pearl * saturate((metal - 0.35f) * 2.5f) * 0.75f);
 }
 #endif
 

@@ -107,7 +107,7 @@ vec3 HueShift(vec3 c, float angle) {
 }
 
 vec3 ApplyPearlescence(vec3 col, float NdotV, float pearl, float metal) {
-    if (pearl <= 0.001 || metal <= 0.05) return col;
+    if (pearl <= 0.001 || metal <= 0.35) return col;
     vec3 c = clamp(col, vec3(0.0), vec3(1.0));
     float fMax = max(c.r, max(c.g, c.b));
     float fMin = min(c.r, min(c.g, c.b));
@@ -120,13 +120,13 @@ vec3 ApplyPearlescence(vec3 col, float NdotV, float pearl, float metal) {
     float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.14);
     vec3 thinFilm = mix(c, lum * (0.35 + 1.15 * filmWave), clamp(0.22 + 0.78 * graze, 0.0, 1.0));
     vec3 pearlCol = mix(thinFilm, hueShifted, satMask);
-    return mix(col, clamp(pearlCol, vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal));
+    return mix(col, clamp(pearlCol, vec3(0.0), vec3(1.0)), pearl * smoothstep(0.35, 0.75, metal));
 }
 
 vec3 PearlF90Tint(vec3 metalCol, float pearl, float metal) {
-    if (pearl <= 0.001 || metal <= 0.05) return vec3(1.0);
+    if (pearl <= 0.001 || metal <= 0.35) return vec3(1.0);
     float pTop = max(metalCol.r, max(metalCol.g, metalCol.b));
-    return mix(vec3(1.0), clamp(metalCol / max(pTop, 0.25), vec3(0.0), vec3(1.0)), pearl * smoothstep(0.05, 0.40, metal) * 0.75);
+    return mix(vec3(1.0), clamp(metalCol / max(pTop, 0.25), vec3(0.0), vec3(1.0)), pearl * smoothstep(0.35, 0.75, metal) * 0.75);
 }
 
 vec3 CandyCoatAbsorption(vec3 metalCol, float NdotV, float coatAmt, float metal) {

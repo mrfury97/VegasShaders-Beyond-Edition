@@ -52,6 +52,7 @@
 #include "ScopeOverlay.h"
 #include "ReflMaterial.h"
 #include "MaterialPayload.h"
+#include "ViewModelMotion.h"
 
 namespace DeferredFirstPerson {
 	inline const char* kSection = "Main.Main.Quality";
@@ -341,11 +342,22 @@ namespace DeferredFirstPerson {
 		const float tanWX = fabsf(TheRenderManager->InvProjMatrix._11), tanWY = fabsf(TheRenderManager->InvProjMatrix._22);
 		const bool reversed = NiDX9Renderer::GetSingleton()->m_fZClear < 1.0f;
 		const float step = 1.0f / (f.Far - f.Near);
-		proj[0] = reversed ? -(f.Near * step) : f.Far * step;
-		proj[1] = reversed ? f.Near * f.Far * step : -(f.Near * f.Far * step);
+		float tanFpX = width * 0.5f, tanFpY = height * 0.5f;
+		if (ViewModelMotion::VmProjCapturedThisPass) {
+			// Use the exact projection matrix from the first Do_SetCameraData inside RenderFirstPerson so
+			// DeferredSun / DeferredLamps depth comparisons always match TESR_DepthBufferViewModel even when
+			// weapon/ADS/near-clip mods change Camera->Frustum.Near mid-pass.
+			proj[0] = ViewModelMotion::VmProj33;
+			proj[1] = ViewModelMotion::VmProj43;
+			tanFpX = ViewModelMotion::VmTanX;
+			tanFpY = ViewModelMotion::VmTanY;
+		} else {
+			proj[0] = reversed ? -(f.Near * step) : f.Far * step;
+			proj[1] = reversed ? f.Near * f.Far * step : -(f.Near * f.Far * step);
+		}
 		const NiMatrix33& r = Camera->m_worldTransform.rot;	// the axes are its columns: forward, up, side (RenderManager::SetupSceneCamera)
-		Frame[0] = D3DXVECTOR4(r.data[0][2], r.data[1][2], r.data[2][2], width * 0.5f);
-		Frame[1] = D3DXVECTOR4(r.data[0][1], r.data[1][1], r.data[2][1], height * 0.5f);
+		Frame[0] = D3DXVECTOR4(r.data[0][2], r.data[1][2], r.data[2][2], tanFpX);
+		Frame[1] = D3DXVECTOR4(r.data[0][1], r.data[1][1], r.data[2][1], tanFpY);
 		Frame[2] = D3DXVECTOR4(r.data[0][0], r.data[1][0], r.data[2][0], proj[0]);
 		Frame[3] = D3DXVECTOR4(vp.Width ? 1.0f / (float)vp.Width : 0.0f, vp.Height ? 1.0f / (float)vp.Height : 0.0f, (float)vp.X, (float)vp.Y);
 		Frame[4] = D3DXVECTOR4(Eye.x, Eye.y, Eye.z, proj[1]);
@@ -481,9 +493,9 @@ namespace DeferredFirstPerson {
 		if (DiagLines < 4 || StatPasses % 3600 == 0) {
 			DiagLines++;
 			const D3DXMATRIX& rp = NiDX9Renderer::GetSingleton()->projMatrix;
-			Logger::Log("UNOFFICIAL DeferredFirstPerson: frame %u: eye off the world eye + offset %.3f units, forward cosine %.6f, offset (%.1f %.1f %.1f) | tan fp %.4f / %.4f, world %.4f / %.4f | "
+			Logger::Log("UNOFFICIAL DeferredFirstPerson: frame %u: eye off the world eye + offset %.3f units, forward cosine %.6f, offset (%.1f %.1f %.1f) | tan fp %.4f / %.4f (%s), world %.4f / %.4f | "
 				"depth terms %.6g %.6g, the renderer's projection now %.6g %.6g | deferred binds: lamps %u, sun %u | box %ld,%ld-%ld,%ld of %ux%u | parts %d (nearest bound %.1f units from the eye), weather %s (%.2f %.2f %.2f %.2f) | sun map %s",
-				(unsigned)TheFrameRateManager->FrameNumber, EyeOff, Turn, Offset.x, Offset.y, Offset.z, Frame[0].w, Frame[1].w, fabsf(TheRenderManager->InvProjMatrix._11), fabsf(TheRenderManager->InvProjMatrix._22),
+				(unsigned)TheFrameRateManager->FrameNumber, EyeOff, Turn, Offset.x, Offset.y, Offset.z, Frame[0].w, Frame[1].w, ViewModelMotion::VmProjCapturedThisPass ? "captured" : "frustum", fabsf(TheRenderManager->InvProjMatrix._11), fabsf(TheRenderManager->InvProjMatrix._22),
 				proj[0], proj[1], rp._33, rp._43, DeferredLamps::DeferredBindsThisSpan, DeferredSun::LightFreeBindsThisSpan, box.left, box.top, box.right, box.bottom, t.Width, t.Height,
 				GearWeather::PartCount, GearWeather::NearestPart, GearWeather::Live ? "live" : "off", GearWeather::Sent[0], GearWeather::Sent[1], GearWeather::Sent[2], GearWeather::Sent[3],
 				DeferredSun::Vm.charData[3] > 0.0f ? "this frame's" : "none");

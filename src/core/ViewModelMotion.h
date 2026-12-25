@@ -55,6 +55,9 @@ namespace ViewModelMotion {
 	inline bool InvViewSwapped = false;
 	inline D3DXMATRIX SavedWorldInvView;
 	inline bool VmTanCapturedThisPass = false;
+	inline bool VmProjCapturedThisPass = false;
+	inline float VmTanX = 0.0f, VmTanY = 0.0f;
+	inline float VmProj33 = 0.0f, VmProj43 = 0.0f;
 
 	inline bool Ready() {
 		return !Failed && Data.x > 0.0f && Texture && TheFrameRateManager && ReadyFrame == TheFrameRateManager->FrameNumber;
@@ -169,8 +172,16 @@ namespace ViewModelMotion {
 		// overwrite VmTanX with the world frustum tangent.
 		if (!VmTanCapturedThisPass) {
 			const float p11 = fabsf(This->projMatrix._11);
+			const float p22 = fabsf(This->projMatrix._22);
 			if (p11 > 1.0e-5f && TheFrameRateManager) {
 				CapturedNormals::SetViewModelTanX(1.0f / p11, TheFrameRateManager->FrameNumber);
+				if (p22 > 1.0e-5f && _finite(This->projMatrix._33) && _finite(This->projMatrix._43) && fabsf(This->projMatrix._43) > 1.0e-5f) {
+					VmTanX = 1.0f / p11;
+					VmTanY = 1.0f / p22;
+					VmProj33 = This->projMatrix._33;
+					VmProj43 = This->projMatrix._43;
+					VmProjCapturedThisPass = true;
+				}
 				VmTanCapturedThisPass = true;
 			}
 		}
@@ -271,6 +282,7 @@ namespace ViewModelMotion {
 		NativeLayer = false;
 		ProjW = ProjH = 0;
 		VmTanCapturedThisPass = false;
+		VmProjCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 		if (Failed || !TheFrameRateManager) return;
@@ -309,6 +321,7 @@ namespace ViewModelMotion {
 		NativeLayer = false;
 		ProjW = ProjH = 0;
 		VmTanCapturedThisPass = false;
+		VmProjCapturedThisPass = false;
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 

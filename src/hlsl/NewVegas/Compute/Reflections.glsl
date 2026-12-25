@@ -662,6 +662,7 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
                 else if (material.g > 0.01) partMetal = material.g;
             }
         }
+        bool hasGbSpec = true;
         if (!hasPartRough && (MatBufRoughOn || GBufferOn) && VmGBufferOn) {
             vec4 written = textureLod(sampler2D(t_matbuf, POINT_S), uv, 0.0);
             float wb = written.b < -1.99 && written.b > -3.01 ? -2.0 - written.b : written.b;
@@ -669,8 +670,12 @@ float ReflectivityOwn(vec2 uv, float depth, vec3 viewNormal, out float roughness
                 partRough = saturate(wb);
                 partMetal = saturate((written.r - floor(written.r + 0.004)) / 0.484375);
                 hasPartRough = true;
+                // Spec=0 weapons without _rmaos store their wear/scratches in the game's env-map mask (_s.dds),
+                // not in GBufferV2. Skip RT reflection override so EnvTemplate (LiveCube x _s.dds) renders cleanly.
+                if (GBufferOn) hasGbSpec = floor(written.r + 0.01) >= 15.5;
             }
         }
+        if (!explicitRmaos && !hasGbSpec) return 0.0;
         SurfaceRmaos = explicitRmaos;
         if (explicitRmaos || hasPartRough) {
             if (explicitRmaos && (MatBufRoughOn || GBufferOn) && VmGBufferOn) {

@@ -6453,6 +6453,55 @@ static bool IsWaterDepthPassOutsideFrustum(NiGeometry* geo) {
 	return false;
 }
 
+// Preserve masked EnvMap / LiveCube detail on first-person weapons authored with SF_SPECULAR=0 and SF_ENVIRONMENT_MAPPING=1
+// (no _rmaos map): their base pass has no METAL/SPECULAR bit in GBufferV2 and holds all steel wear/scratches in the _s env mask.
+// Suppress ReplaceForward (c36.x) and WithMetal dimming (c34.x) during their 0x244-0x24B env-map pass so EnvTemplate renders intact.
+struct Spec0EnvWeaponScope {
+	IDirect3DDevice9* device = nullptr;
+	PBRShaders* pbr = nullptr;
+	bool active = false;
+	float savedReplaceX = 0.0f;
+	float savedMetalX = 0.0f;
+
+	static bool EnvPsBound() {
+		const char* name = ShaderRecordPixel::Current ? ShaderRecordPixel::Current->Name : nullptr;
+		return name && (!strcmp(name, "SLS2057.pso") || !strcmp(name, "SLS2058.pso"));
+	}
+
+	Spec0EnvWeaponScope(const PointShadowForward::RenderPassView* pass, IDirect3DDevice9* dev) : device(dev) {
+		if (!dev || ShaderSplit::CurrentContext != ShaderSplit::FirstPerson || !pass || !pass->geometry) return;
+		if (pass->passEnum < 0x244 || pass->passEnum > 0x24B) return;
+		if (RmaosDraw::ThisDraw) return;
+		if (!IsFirstPersonWeaponGeometry(pass->geometry)) return;
+		BSShaderProperty* prop = (BSShaderProperty*)pass->geometry->GetProperty(NiProperty::PropertyType::kType_Shade);
+		if (!prop) return;
+		const UInt32 flags = EyeMesh::Flags(prop);
+		if ((flags & BSShaderProperty::Specular) != 0u) return;
+		if ((flags & (1u << BSSP_ENVIRONMENT_MAPPING)) == 0u) return;
+		if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) != 0u) return;
+		active = true;
+		savedReplaceX = ReflMaterial::ForwardReplace[0];
+		ReflMaterial::ForwardReplace[0] = 0.0f;
+		if (EnvPsBound()) dev->SetPixelShaderConstantF(36, ReflMaterial::ForwardReplace, 1);
+		pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+		if (pbr) {
+			savedMetalX = pbr->Constants.Metal.x;
+			pbr->Constants.Metal.x = 0.0f;
+			dev->SetPixelShaderConstantF(34, (const float*)&pbr->Constants.Metal, 1);
+		}
+	}
+
+	~Spec0EnvWeaponScope() {
+		if (!active || !device) return;
+		ReflMaterial::ForwardReplace[0] = savedReplaceX;
+		if (EnvPsBound()) device->SetPixelShaderConstantF(36, ReflMaterial::ForwardReplace, 1);
+		if (pbr) {
+			pbr->Constants.Metal.x = savedMetalX;
+			device->SetPixelShaderConstantF(34, (const float*)&pbr->Constants.Metal, 1);
+		}
+	}
+};
+
 void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 Arg4) {
 	HookTimer::Scope _htStd(HookTimer::kRenderPassStandardHook);
 	OnePassDepth::HookSeen = true;
@@ -6646,6 +6695,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 			}
 		}
 		{
+			Spec0EnvWeaponScope spec0EnvWeapon((const PointShadowForward::RenderPassView*)Pass, TheRenderManager->device);
 			HookTimer::ExcludeScope _htVanilla(_htStd);
 			if (MergeCopies::InList) MergeCopies::Entry(Pass, Arg2, Arg3, Arg4, RenderPassStandard);
 			else RenderPassStandard(Pass, Arg2, Arg3, Arg4);
@@ -6748,6 +6798,7 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	if (DeferredRenderer::SwappedFrom) RmaosDraw::AfterBind();
 	if (DeepProbe::CensusActive()) DeepProbe::NoteDraw(((const PointShadowForward::RenderPassView*)Pass)->geometry, true, (int)ShaderSplit::CurrentContext);
 	{
+		Spec0EnvWeaponScope spec0EnvWeapon((const PointShadowForward::RenderPassView*)Pass, TheRenderManager->device);
 		HookTimer::ExcludeScope _htVanilla(_htSkin);
 		RenderPassSkinned(Pass, Arg2, Arg3, Arg4);
 	}
