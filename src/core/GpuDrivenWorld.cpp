@@ -4215,26 +4215,41 @@ namespace {
 		return 0u;
 	}
 
-	// Phase 6: detect BSFaceGenNiNode ancestors so custom/modded NPC head meshes (even without "FaceGen*" name)
-	// stay on D3D9 for CPU facial morphing/lip-sync while static SkinShader body/arm/hand meshes can claim into GDW.
-	bool HasFaceGenNodeAncestor(const NiGeometry* g) {
-		if (!g) return false;
+	// Optional zero-dependency bridge to NVActorPerf.dll (Phase 4 distant FaceGen freeze).
+	using FnActorPerfIsFaceGenFrozen = bool(__cdecl*)(const void*);
+	static FnActorPerfIsFaceGenFrozen sActorPerfIsFaceGenFrozen = nullptr;
+	static bool sActorPerfBridgeChecked = false;
+	static void RefreshActorPerfBridge() {
+		if (sActorPerfBridgeChecked) return;
+		sActorPerfBridgeChecked = true;
+		if (HMODULE h = GetModuleHandleA("NVActorPerf.dll")) {
+			sActorPerfIsFaceGenFrozen = reinterpret_cast<FnActorPerfIsFaceGenFrozen>(
+				GetProcAddress(h, "NVActorPerf_IsFaceGenFrozen"));
+			if (sActorPerfIsFaceGenFrozen)
+				Logger::Log("GPU DRIVEN WORLD: NVActorPerf.dll Phase 4 FaceGen-freeze bridge active");
+		}
+	}
+
+	// Phase 6 + NVActorPerf Phase 4: locate BSFaceGenNiNode ancestor (if any) so live-morphed heads
+	// stay on D3D9 while static SkinShader body/arm/hand meshes and NVActorPerf-frozen distant heads can claim into GDW.
+	const NiNode* FindFaceGenNodeAncestor(const NiGeometry* g) {
+		if (!g) return nullptr;
 		static const NiRTTI* sFaceGenNodeRtti = nullptr;
 		const NiNode* cur = g->m_parent;
 		for (int depth = 0; cur && (uintptr_t)cur >= 0x10000u && depth < 6; depth++, cur = cur->m_parent) {
 			const NiRTTI* r = cur->GetRTTI();
 			if (sFaceGenNodeRtti) {
-				for (; r; r = r->parent) if (r == sFaceGenNodeRtti) return true;
+				for (; r; r = r->parent) if (r == sFaceGenNodeRtti) return cur;
 			} else {
 				for (; r; r = r->parent) {
 					if (r->name && std::strcmp(r->name, "BSFaceGenNiNode") == 0) {
 						sFaceGenNodeRtti = r;
-						return true;
+						return cur;
 					}
 				}
 			}
 		}
-		return false;
+		return nullptr;
 	}
 
 	void ClaimCompanionPasses(NiGeometry* g, const BSShaderProperty* prop, bool skipEnvPass, bool isSkinShader = false, bool skipSkinSpec = false, bool isParallaxShader = false) {
@@ -4709,14 +4724,20 @@ namespace {
 		if (isDynDecal || (isSkinned && hasDecal)) return FailPass(FbDecal);
 		const bool isStaticDecal = !isSkinned && hasDecal;
 		if (wantParallax && (isSkinned || isStaticDecal)) return FailPass(FbParallax);
-		// Keep CPU-morphed FaceGen / VOLATILE / FaceGen* / BSFaceGenNiNode sub-meshes (lip-sync, blinking, expressions) on D3D9,
-		// while allowing static-VB skinned SkinShader body/arm/hand meshes that use FaceGen (0x400) only for fg0/fg1 tinting.
-		const bool allowFaceGenSkinTint = isSkinShader && isSkinned;
-		const bool underFaceGenNode = (allowFaceGenSkinTint && (curFl0 & BSShaderProperty::FaceGen) != 0u)
-			? HasFaceGenNodeAncestor(g)
-			: false;
+		// Keep live CPU-morphed FaceGen / VOLATILE / FaceGen* / BSFaceGenNiNode sub-meshes (lip-sync, blinking, expressions) on D3D9,
+		// while allowing:
+		//  1) static-VB skinned SkinShader body/arm/hand meshes using FaceGen (0x400) for fg0/fg1 tinting (Phase 6),
+		//  2) static-VB non-Hair rigid FaceGenAccessory meshes (glasses/earrings),
+		//  3) NVActorPerf-frozen distant FaceGenFace heads (automatic 0-frame D3D9 fallback when unfrozen).
+		const bool hasFaceGenFlag = (curFl0 & BSShaderProperty::FaceGen) != 0u;
+		const NiNode* fgNode = (isSkinShader && hasFaceGenFlag) ? FindFaceGenNodeAncestor(g) : nullptr;
+		const bool frozenFaceGen = (fgNode != nullptr) && sActorPerfIsFaceGenFrozen && sActorPerfIsFaceGenFrozen(fgNode);
+		const bool allowFaceGenSkinTint = isSkinShader && (isSkinned || frozenFaceGen);
+		const bool allowStaticFaceGenAcc = !isSkinShader && !hasFaceGenFlag &&
+			((curFl0 & BSShaderProperty::Hair) == 0u) && (g->m_controller == nullptr);
 		if (GpuWorldEligibility::IsCpuMorphedGeometry(curFl0, gd->m_usDirtyFlags, g->m_pcName,
-			allowFaceGenSkinTint, underFaceGenNode, g->m_controller != nullptr))
+			allowFaceGenSkinTint, fgNode != nullptr, g->m_controller != nullptr,
+			frozenFaceGen, allowStaticFaceGenAcc))
 			return FailPass(FbOtherFlags);
 		UInt32 otherSkip0 = isSkinned
 			? (kOtherSkipFlags0 & ~0x00000002u)
@@ -5549,6 +5570,7 @@ bool ShouldBypassAccumulateFadeNode(void* fadeNode) {
 }
 
 void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 last, SInt32 group, bool world) {
+	RefreshActorPerfBridge();
 	Active = false;
 	sInstances.clear();
 	if (sInstances.capacity() < 2048u) sInstances.reserve(2048u);

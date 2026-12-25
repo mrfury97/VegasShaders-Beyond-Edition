@@ -130,8 +130,8 @@ namespace GpuWorldEligibility {
 		return true;
 	}
 
-	// Optional distant interior mouth & sub-pixel eye cull predicate for RenderPassStandardHook (World context only;
-	// caller disables during menus, dialogue, VATS, and scoped aiming).
+	// Optional distant interior mouth & sub-pixel eye cull predicate for RenderPassImmediatelyHook (World context only;
+	// caller disables during menus, dialogue, VATS, and scoped aiming; must run BEFORE BeginPass/DisableNonVolatileConstants).
 	inline bool IsDistantFacialSubPartCullable(const char* geomName, float distSq, bool allowCull) noexcept {
 		if (!allowCull || !geomName) return false;
 		if (!IsCaseInsensitivePrefix(geomName, "facegen")) return false;
