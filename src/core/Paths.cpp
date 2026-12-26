@@ -68,6 +68,7 @@ namespace {
 		{ "VegasShaders.maxquality.toml", "NewVegasReloaded.dll.maxquality.toml" },
 		{ "VegasShaders.maxquality.user.toml", "NewVegasReloaded.dll.maxquality.user.toml" },
 		{ "VegasShaders.materials.txt", "NewVegasReloaded.dll.materials.txt" },
+		{ "VegasShaders.materials.user.txt", "NewVegasReloaded.dll.materials.user.txt" },
 		{ "VegasShaders.imgui.ini", "NewVegasReloaded.imgui.ini" },
 	};
 }

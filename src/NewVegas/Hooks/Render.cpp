@@ -1878,6 +1878,10 @@ namespace MaterialRulesDraw {
 	// Phase 3: 2048-slot per-frame direct-mapped front cache in front of ByTexture.
 	struct TexMatchSlot { const NiSourceTexture* tex; unsigned frame; UInt32 gen; MaterialRules::MatchResult match; };
 	static TexMatchSlot TexMatchCache[2048] = {};
+	// Direct-mapped per-frame front cache for per-mesh rules (zero allocs per draw when mesh rules exist).
+	// rule: -1 = no mesh rule matched, 0 = explicit "default", >0 = matched class index.
+	struct MeshMatchSlot { const NiGeometry* geo; const NiSourceTexture* tex; unsigned frame; UInt32 gen; int rule; };
+	static MeshMatchSlot MeshMatchCache[1024] = {};
 	static UInt32 TexMatchGen = 1u;
 	static size_t ByTextureCap = 4096;	// UNOFFICIAL 2026-11-12: ByTexture is bounded (CapTextureLookup above)
 	static unsigned ByTextureCleared = ~0u;
@@ -1886,6 +1890,7 @@ namespace MaterialRulesDraw {
 	static float Current[12] = {};
 	static bool Active = false;		// Current holds a rule's values (sent; resent after each bind)
 	static std::unordered_map<std::string, MaterialRules::Rule> LiveOverrides;
+	static std::unordered_map<std::string, MaterialRules::Rule> LiveMeshOverrides;
 
 	static std::string NormalizedDiffuseOf(NiGeometry* geometry, const NiSourceTexture** outDiffuse = nullptr) {
 		if (!geometry) return {};
@@ -1902,21 +1907,50 @@ namespace MaterialRulesDraw {
 	}
 
 	static const MaterialRules::Rule* LiveOverrideOf(NiGeometry* geometry) {
-		if (LiveOverrides.empty() || !geometry) return nullptr;
+		if ((LiveOverrides.empty() && LiveMeshOverrides.empty()) || !geometry) return nullptr;
 		const std::string norm = NormalizedDiffuseOf(geometry);
 		if (norm.empty()) return nullptr;
-		auto it = LiveOverrides.find(norm);
-		return it != LiveOverrides.end() ? &it->second : nullptr;
+		if (!LiveMeshOverrides.empty() && geometry->m_pcName && geometry->m_pcName[0]) {
+			const std::string normMesh = MaterialRules::NormalizeMeshName(geometry->m_pcName);
+			if (!normMesh.empty()) {
+				auto mit = LiveMeshOverrides.find(MaterialRules::MakeMeshKey(normMesh, norm));
+				if (mit == LiveMeshOverrides.end())
+					mit = LiveMeshOverrides.find(MaterialRules::MakeMeshKey(normMesh, "*"));
+				if (mit != LiveMeshOverrides.end()) return &mit->second;
+			}
+		}
+		if (!LiveOverrides.empty()) {
+			auto it = LiveOverrides.find(norm);
+			if (it != LiveOverrides.end()) return &it->second;
+		}
+		return nullptr;
 	}
 
 	static void InvalidateCaches() {
 		ByTexture.clear();
-		if (++TexMatchGen == 0u) { memset(TexMatchCache, 0, sizeof(TexMatchCache)); TexMatchGen = 1u; }
+		if (++TexMatchGen == 0u) {
+			memset(TexMatchCache, 0, sizeof(TexMatchCache));
+			memset(MeshMatchCache, 0, sizeof(MeshMatchCache));
+			TexMatchGen = 1u;
+		}
 		ByMeshName.clear();
 		LoggedMatches.clear();
 		Active = false;
 		MaterialRules::BumpMaterialRevision();
 		GpuDrivenWorld::InvalidateMaterialCache();
+	}
+
+	static void LoadUserOverlay() {
+		const std::string userPath = Paths::ReadPath(Paths::ModuleDir(), Paths::File::MaterialsUser);
+		std::ifstream userFile(userPath, std::ios::binary);
+		if (!userFile) return;
+		std::stringstream userText;
+		userText << userFile.rdbuf();
+		std::string userErrors;
+		if (!Table.Append(userText.str(), userErrors))
+			Logger::Log("MaterialRules: lines skipped in %s:\n%s", userPath.c_str(), userErrors.c_str());
+		Logger::Log("MaterialRules: applied user overrides from %s (%d total classes, %zu mesh rules).",
+			userPath.c_str(), Table.Count() - 1, Table.MeshRuleCount());
 	}
 
 	static void ReloadFromDisk() {
@@ -1926,6 +1960,7 @@ namespace MaterialRulesDraw {
 		std::ifstream file(path, std::ios::binary);
 		if (!file) {
 			Table = MaterialRules::Table();
+			LoadUserOverlay();
 			InvalidateCaches();
 			Logger::Log("MaterialRules: %s not found on reload, rules cleared.", path);
 			return;
@@ -1934,6 +1969,7 @@ namespace MaterialRulesDraw {
 		text << file.rdbuf();
 		std::string errors;
 		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		LoadUserOverlay();
 		InvalidateCaches();
 		Logger::Log("MaterialRules: reloaded %d classes from %s.", Table.Count() - 1, path);
 	}
@@ -1946,12 +1982,17 @@ namespace MaterialRulesDraw {
 		const std::string pathText = Paths::ReadPath(Paths::ModuleDir(), Paths::File::Materials);
 		const char* path = pathText.c_str();
 		std::ifstream file(path, std::ios::binary);
-		if (!file) { Logger::Log("MaterialRules: %s not found, no rules.", path); return; }
+		if (!file) {
+			Logger::Log("MaterialRules: %s not found, no base rules.", path);
+			LoadUserOverlay();
+			return;
+		}
 		std::stringstream text;
 		text << file.rdbuf();
 		std::string errors;
 		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
 		Logger::Log("MaterialRules: %d classes read from %s.", Table.Count() - 1, path);
+		LoadUserOverlay();
 	}
 
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): lean = the key looked up through MeshNameProbe, a string kept for it (assign
@@ -1979,6 +2020,29 @@ namespace MaterialRulesDraw {
 		const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
 		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return 0;
 		const unsigned frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		if (Table.HasMeshRules()) {
+			const UInt32 mIdx = ((UInt32)((((uintptr_t)geometry >> 4) ^ ((uintptr_t)diffuse >> 3)) * 2654435761u)) >> 22;
+			MeshMatchSlot& mslot = MeshMatchCache[mIdx];
+			int cachedMesh = -2;
+			if (mslot.geo == geometry && mslot.tex == diffuse && mslot.frame == frame && mslot.gen == TexMatchGen) {
+				cachedMesh = mslot.rule;
+			} else {
+				int mr = 0;
+				cachedMesh = (Table.MightMatchMesh(geometry->m_pcName) && Table.MatchMesh(MaterialRules::Normalize(diffuse->ddsPath1), geometry->m_pcName, mr)) ? mr : -1;
+				mslot = { geometry, diffuse, frame, TexMatchGen, cachedMesh };
+			}
+			if (cachedMesh >= 0) {
+				if (log && cachedMesh > 0) {
+					const std::string& className = Table.Get(cachedMesh).Name;
+					std::string logKey(geometry->m_pcName ? geometry->m_pcName : "");
+					logKey += '|'; logKey += diffuse->ddsPath1; logKey += '|'; logKey += className;
+					if (LoggedMatches.size() >= 2048) LoggedMatches.clear();
+					if (LoggedMatches.insert(std::move(logKey)).second)
+						Logger::Log("[MaterialRules] %s (mesh:%s, mesh-rule) -> %s", diffuse->ddsPath1, geometry->m_pcName ? geometry->m_pcName : "", className.c_str());
+				}
+				return cachedMesh;
+			}
+		}
 		TexMatchSlot& tslot = TexMatchCache[((UInt32)(((uintptr_t)diffuse >> 4) * 2654435761u)) >> 21];
 		MaterialRules::MatchResult pathMatch;
 		if (tslot.tex == diffuse && tslot.frame == frame && tslot.gen == TexMatchGen) {
@@ -2060,7 +2124,7 @@ namespace MaterialRulesDraw {
 		if (!geometry) return 0;
 		if (!Loaded) Load();
 		if (const MaterialRules::Rule* live = LiveOverrideOf(geometry))
-			return MaterialRules::SssModelId(live->Sss);
+			return live->Name == "default" ? 0 : MaterialRules::SssModelId(live->Sss);
 		int rule;
 		if (LeanHooks::On && ruleHint >= 0) {
 			rule = ruleHint;
@@ -2090,7 +2154,7 @@ namespace MaterialRulesDraw {
 			0.0f, 0.0f, 0.0f, 1.0f,
 			-1.0f, -1.0f, pbr->MaterialRough.z, 0.0f,
 			0.0f, 0.0f, 0.0f, 0.0f };
-		const MaterialRules::Rule* resolvedRule = live ? live : (index ? &Table.Get(index) : nullptr);
+		const MaterialRules::Rule* resolvedRule = live ? (live->Name == "default" ? nullptr : live) : (index ? &Table.Get(index) : nullptr);
 		if (resolvedRule) {
 			const MaterialRules::Rule& rule = *resolvedRule;
 			const bool metal = pbr->MaterialRulesSettings.MetalOn && rule.Metal != MaterialRules::MetalOff;
@@ -2126,7 +2190,7 @@ bool RtMaterialRuleOf(NiGeometry* geometry, float* roughness, float* metal) {
 	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 	const MaterialRules::Rule* live = geometry ? MaterialRulesDraw::LiveOverrideOf(geometry) : nullptr;
 	const int index = (!live && geometry) ? MaterialRulesDraw::RuleFor(geometry, false) : 0;
-	if (!live && !index) return false;
+	if ((live && live->Name == "default") || (!live && !index)) return false;
 	const MaterialRules::Rule& rule = live ? *live : MaterialRulesDraw::Table.Get(index);
 	if (rule.RoughMin >= 0.0f && rule.RoughMax >= 0.0f) *roughness = 0.5f * (rule.RoughMin + rule.RoughMax);
 	if (rule.Metal == MaterialRules::MetalFull) *metal = rule.Strength;
@@ -2139,7 +2203,7 @@ bool RtMaterialRuleOf(NiGeometry* geometry, float* roughness, float* metal) {
 const char* RtMaterialClassOf(NiGeometry* geometry) {
 	if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 	if (const MaterialRules::Rule* live = geometry ? MaterialRulesDraw::LiveOverrideOf(geometry) : nullptr)
-		return live->Name.c_str();
+		return live->Name == "default" ? "" : live->Name.c_str();
 	const int index = geometry ? MaterialRulesDraw::RuleFor(geometry, false) : 0;
 	return index ? MaterialRulesDraw::Table.Get(index).Name.c_str() : "";
 }
@@ -3399,26 +3463,65 @@ static MaterialResolver::GlobalSettings CurrentMaterialGlobals() {
 }
 
 namespace MaterialEditorBridge {
-	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals) {
-		outIsFileRule = false;
-		outHasLiveOverride = false;
+	bool QueryRuleDetailed(const std::string& normPath, const char* meshName, RuleMatchInfo& outInfo, const MaterialRules::MeshSignals* signals) {
+		outInfo = RuleMatchInfo();
 		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
 		if (normPath.empty()) {
-			outRule = MaterialRules::Rule();
+			outInfo.rule = MaterialRules::Rule();
+			outInfo.rule.Name = "default";
+			outInfo.matchDesc = "no texture";
 			return false;
 		}
 		MaterialResolver::SurfaceInput in = {};
 		in.table = &MaterialRulesDraw::Table;
 		in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+		in.liveMeshOverrides = &MaterialRulesDraw::LiveMeshOverrides;
 		in.normDiffuse = normPath;
 		in.signals = signals ? *signals : MaterialRules::MeshSignals{};
 		in.signals.MeshName = meshName ? meshName : "";
 		if (!signals) in.signals.HasSpecular = true;
 		const MaterialResolver::ResolvedMaterial res = MaterialResolver::ResolveSurface(CurrentMaterialGlobals(), in);
-		outIsFileRule = res.isExactFileRule;
-		outHasLiveOverride = res.hasLiveOverride;
-		outRule = res.rule;
+		outInfo.isFileRule = res.isExactFileRule;
+		outInfo.isMeshRule = res.isMeshRule;
+		outInfo.hasLiveOverride = res.hasLiveOverride;
+		outInfo.rule = res.rule;
+		if (outInfo.rule.Name.empty()) outInfo.rule.Name = "default";
+		if (res.hasLiveOverride) {
+			outInfo.kind = res.isMeshRule ? MaterialRules::MatchKind::MeshExact : MaterialRules::MatchKind::Exact;
+			outInfo.matchDesc = res.isMeshRule ? "live preview (mesh + texture)" : "live preview (texture)";
+		} else {
+			int tracedRule = 0;
+			outInfo.matchDesc = MaterialRulesDraw::Table.DescribeMatch(normPath, in.signals, &tracedRule, &outInfo.kind);
+		}
 		return res.hasLiveOverride || res.ruleIndex > 0;
+	}
+
+	bool QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals) {
+		RuleMatchInfo info;
+		const bool ok = QueryRuleDetailed(normPath, meshName, info, signals);
+		outRule = info.rule;
+		outIsFileRule = info.isFileRule;
+		outHasLiveOverride = info.hasLiveOverride;
+		return ok;
+	}
+
+	std::vector<MaterialRules::Rule> ListMaterialClasses() {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		return MaterialRulesDraw::Table.AllRules();
+	}
+
+	bool FindClassRule(const std::string& className, MaterialRules::Rule& outRule) {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		std::string low = className;
+		for (char& c : low) c = (char)tolower((unsigned char)c);
+		if (low == "default") {
+			outRule = MaterialRulesDraw::Table.Get(0);
+			return true;
+		}
+		const int idx = MaterialRulesDraw::Table.FindClass(low.c_str());
+		if (idx <= 0) return false;
+		outRule = MaterialRulesDraw::Table.Get(idx);
+		return true;
 	}
 
 	void SetLiveRuleOverride(const std::string& normPath, const MaterialRules::Rule& rule) {
@@ -3432,9 +3535,22 @@ namespace MaterialEditorBridge {
 			MaterialRulesDraw::InvalidateCaches();
 	}
 
+	void SetLiveMeshRuleOverride(const std::string& normMesh, const std::string& normPath, const MaterialRules::Rule& rule) {
+		if (normMesh.empty() || normPath.empty()) return;
+		MaterialRulesDraw::LiveMeshOverrides[MaterialRules::MakeMeshKey(normMesh, normPath)] = rule;
+		MaterialRulesDraw::InvalidateCaches();
+	}
+
+	void ClearLiveMeshRuleOverride(const std::string& normMesh, const std::string& normPath) {
+		if (normMesh.empty() || normPath.empty()) return;
+		if (MaterialRulesDraw::LiveMeshOverrides.erase(MaterialRules::MakeMeshKey(normMesh, normPath)))
+			MaterialRulesDraw::InvalidateCaches();
+	}
+
 	void ClearAllLiveRuleOverrides() {
-		if (MaterialRulesDraw::LiveOverrides.empty()) return;
+		if (MaterialRulesDraw::LiveOverrides.empty() && MaterialRulesDraw::LiveMeshOverrides.empty()) return;
 		MaterialRulesDraw::LiveOverrides.clear();
+		MaterialRulesDraw::LiveMeshOverrides.clear();
 		MaterialRulesDraw::InvalidateCaches();
 	}
 
@@ -3509,6 +3625,10 @@ namespace MaterialEditorBridge {
 		if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
 			return readPath;
 		return Paths::WritePath(Paths::ModuleDir(), Paths::File::Materials);
+	}
+
+	std::string UserMaterialsFilePath() {
+		return Paths::WritePath(Paths::ModuleDir(), Paths::File::MaterialsUser);
 	}
 
 	bool IsRmaosCompiled() {
@@ -6095,6 +6215,7 @@ static void GpuWorldQueryMaterial(NiGeometry* geometry, const NiSourceTexture* d
 	MaterialResolver::SurfaceInput in = {};
 	in.table = &MaterialRulesDraw::Table;
 	in.liveOverrides = &MaterialRulesDraw::LiveOverrides;
+	in.liveMeshOverrides = &MaterialRulesDraw::LiveMeshOverrides;
 	in.normDiffuse = (diffuse && diffuse->ddsPath1 && diffuse->ddsPath1[0]) ? MaterialRules::Normalize(diffuse->ddsPath1) : std::string();
 	in.rmaosReady = (out.rmaosTex != nullptr);
 	in.hasCoatTex = (out.coatTex != nullptr);

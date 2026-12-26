@@ -242,6 +242,7 @@ static void SetOverlayVisible(bool visible) {
 	if (!visible) {
 		MenuTools::ScreenshotMode = false;
 		MenuTools::OnMenuClosed();
+		MaterialEditor::OnOverlayClosed();
 		SetGameInputBlocked(false);
 		io.MouseDrawCursor = false;
 		return;

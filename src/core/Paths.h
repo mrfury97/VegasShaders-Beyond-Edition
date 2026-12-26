@@ -54,6 +54,7 @@ namespace Paths {
 		MaxQuality,			// VegasShaders.maxquality.toml      (old: NewVegasReloaded.dll.maxquality.toml)
 		MaxQualityUser,		// VegasShaders.maxquality.user.toml (old: NewVegasReloaded.dll.maxquality.user.toml)
 		Materials,			// VegasShaders.materials.txt        (old: NewVegasReloaded.dll.materials.txt)
+		MaterialsUser,		// VegasShaders.materials.user.txt   (old: NewVegasReloaded.dll.materials.user.txt)
 		ImGuiLayout,		// VegasShaders.imgui.ini            (old: NewVegasReloaded.imgui.ini)
 	};
 	const char* NewName(File file);

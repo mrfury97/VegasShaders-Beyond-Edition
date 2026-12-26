@@ -70,6 +70,7 @@ namespace MaterialResolver {
 	struct SurfaceInput {
 		const MaterialRules::Table*                              table = nullptr;
 		const std::unordered_map<std::string, MaterialRules::Rule>* liveOverrides = nullptr;
+		const std::unordered_map<std::string, MaterialRules::Rule>* liveMeshOverrides = nullptr;
 		std::string                                              normDiffuse;
 		MaterialRules::MatchResult                               preMatched = {};
 		bool                                                     hasPreMatch = false;
@@ -89,6 +90,7 @@ namespace MaterialResolver {
 		MetalMode           metalMode         = MetalMode::Off;
 		bool                hasRule           = false;
 		bool                isExactFileRule   = false;
+		bool                isMeshRule        = false;
 		bool                hasLiveOverride   = false;
 		bool                ruleReflective    = false;
 		bool                replaceAuthored   = false;
@@ -170,21 +172,44 @@ namespace MaterialResolver {
 		out.rmaosMetalFromMap = g.rmaosMetalFromMap;
 
 		const MaterialRules::Rule* live = nullptr;
-		if (in.liveOverrides && !in.liveOverrides->empty() && !in.normDiffuse.empty()) {
+		if (in.liveMeshOverrides && !in.liveMeshOverrides->empty() && in.signals.MeshName && in.signals.MeshName[0] && !in.normDiffuse.empty()) {
+			const std::string normMesh = MaterialRules::NormalizeMeshName(in.signals.MeshName);
+			if (!normMesh.empty()) {
+				auto it = in.liveMeshOverrides->find(MaterialRules::MakeMeshKey(normMesh, in.normDiffuse));
+				if (it == in.liveMeshOverrides->end())
+					it = in.liveMeshOverrides->find(MaterialRules::MakeMeshKey(normMesh, "*"));
+				if (it != in.liveMeshOverrides->end()) {
+					live = &it->second;
+					out.isMeshRule = true;
+				}
+			}
+		}
+		if (!live && in.liveOverrides && !in.liveOverrides->empty() && !in.normDiffuse.empty()) {
 			auto it = in.liveOverrides->find(in.normDiffuse);
 			if (it != in.liveOverrides->end()) live = &it->second;
 		}
 
 		MaterialRules::MatchResult baseMatch = in.preMatched;
-		if (!in.hasPreMatch && in.table && !in.normDiffuse.empty()) {
+		int meshRule = 0;
+		if (!live && in.table && in.table->MatchMesh(in.normDiffuse, in.signals.MeshName, meshRule)) {
+			baseMatch = { meshRule, MaterialRules::MatchKind::MeshExact };
+			out.isMeshRule = true;
+		} else if (!in.hasPreMatch && in.table && !in.normDiffuse.empty()) {
 			baseMatch = in.table->MatchDetailed(in.normDiffuse);
 		}
 		out.isExactFileRule = (baseMatch.Kind == MaterialRules::MatchKind::Exact);
 		out.hasLiveOverride = (live != nullptr);
 
 		int ruleIdx = 0;
-		const MaterialRules::Rule* resolvedRule = live;
-		if (!resolvedRule && in.table) {
+		const MaterialRules::Rule* resolvedRule = nullptr;
+		if (live) {
+			if (live->Name == "default") {
+				out.rule = *live;
+				resolvedRule = nullptr;
+			} else {
+				resolvedRule = live;
+			}
+		} else if (in.table) {
 			const int cachedKw = in.hasCachedMeshRule ? in.cachedMeshKeywordRule : -1;
 			ruleIdx = in.table->RefineWithMesh(baseMatch, in.signals, outReason, cachedKw, in.leanMode);
 			if (ruleIdx > 0) resolvedRule = &in.table->Get(ruleIdx);

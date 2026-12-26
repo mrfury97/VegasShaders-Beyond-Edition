@@ -215,6 +215,63 @@ int main(int argc, char** argv) {
 		ExpectResolved(table, "textures\\bale\\radscorps\\base\\base.dds", sig, "creature", "radscorpion-skinned-creature");
 	}
 
+	// Phase 1: overlay Append, per-mesh rules (including spaces + wildcard + default), folder override, DescribeMatch, quoted paths.
+	{
+		MaterialRules::Table overlay = table;
+		std::string overlayErrs;
+		const std::string userTxt =
+			"# User overlay test\n"
+			"class mycustommetal metal=full strength=0.95 rough=0.10-0.25 reflections=1.30 tint=0.2,0.9,1.0 authored=replace\n"
+			"file \"textures\\my mod\\gun metal.dds\" mycustommetal\n"
+			"mesh \"AR15 Receiver:0\" textures\\weapons\\2handrifle\\huntingrifle.dds chrome\n"
+			"mesh \"AR15 Grip:1\" textures\\weapons\\2handrifle\\huntingrifle.dds wood\n"
+			"mesh \"Reset Mesh:0\" textures\\weapons\\2handrifle\\huntingrifle.dds default\n"
+			"mesh \"Wildcard Prop:2\" * glass\n"
+			"folder textures\\somemod\\custompack\\ metal final\n"
+			"folder " + MaterialRules::QuoteToken("textures\\my mod\\folder with spaces\\") + " chrome final\n"
+			"mesh " + MaterialRules::QuoteToken("Space Mesh:3") + " " + MaterialRules::QuoteToken("textures\\my mod\\gun metal.dds") + " brass\n";
+		// Define brass before using it via Append (separate call tests multi-overlay ordering too).
+		if (!overlay.Append("class brass metal=full strength=0.95 rough=0.18-0.38 reflections=1.15 tint=0.9,0.75,0.2\n", overlayErrs)) {
+			printf("FAIL brass class Append errors: %s\n", overlayErrs.c_str());
+			++failures;
+		}
+		if (!overlay.Append(userTxt, overlayErrs)) {
+			printf("FAIL overlay Append errors: %s\n", overlayErrs.c_str());
+			++failures;
+		}
+		Expect(overlay, "textures\\my mod\\gun metal.dds", "mycustommetal");
+		Expect(overlay, "textures\\somemod\\custompack\\whatever_wood.dds", "metal");
+		Expect(overlay, "textures\\my mod\\folder with spaces\\wood_crate.dds", "chrome");
+
+		MaterialRules::MeshSignals sig;
+		sig.MeshName = "Space Mesh:3";
+		ExpectResolved(overlay, "textures\\my mod\\gun metal.dds", sig, "brass", "mesh-quoted-spaces");
+		sig.MeshName = "AR15 Receiver:0";
+		ExpectResolved(overlay, "textures\\weapons\\2handrifle\\huntingrifle.dds", sig, "chrome", "mesh-exact-receiver");
+		sig.MeshName = "AR15 Grip:1";
+		ExpectResolved(overlay, "textures\\weapons\\2handrifle\\huntingrifle.dds", sig, "wood", "mesh-exact-grip");
+		sig.MeshName = "Reset Mesh:0";
+		ExpectResolved(overlay, "textures\\weapons\\2handrifle\\huntingrifle.dds", sig, "default", "mesh-exact-default");
+		sig.MeshName = "Other Mesh:0";
+		ExpectResolved(overlay, "textures\\weapons\\2handrifle\\huntingrifle.dds", sig, "gun", "mesh-unmatched-keeps-folder");
+		sig.MeshName = "Wildcard Prop:2";
+		ExpectResolved(overlay, "textures\\architecture\\barn\\barnwood01.dds", sig, "glass", "mesh-wildcard");
+
+		// Explicit mesh rule beats refraction signal.
+		sig.MeshName = "AR15 Grip:1";
+		sig.IsRefraction = true;
+		ExpectResolved(overlay, "textures\\weapons\\2handrifle\\huntingrifle.dds", sig, "wood", "mesh-beats-refraction");
+
+		// DescribeMatch returns non-empty trace.
+		int tracedRule = -1;
+		MaterialRules::MatchKind tracedKind = MaterialRules::MatchKind::None;
+		const std::string desc = overlay.DescribeMatch("textures\\weapons\\2handrifle\\huntingrifle.dds", sig, &tracedRule, &tracedKind);
+		if (tracedKind != MaterialRules::MatchKind::MeshExact || desc.find("mesh rule") == std::string::npos) {
+			printf("FAIL DescribeMatch mesh: kind=%d desc=%s\n", (int)tracedKind, desc.c_str());
+			++failures;
+		}
+	}
+
 	if (argc >= 3) {
 		std::ifstream list(argv[2]);
 		std::map<std::string, std::vector<std::string>> byClass;

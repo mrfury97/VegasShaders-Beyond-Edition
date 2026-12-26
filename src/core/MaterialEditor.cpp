@@ -119,6 +119,7 @@ std::string ResolveGamePath(const std::string& p) {
 
 struct TargetPart {
 	std::string meshName;
+	bool        hasRealMeshName = false;
 	std::string normDiffuse;
 	std::string rawDiffuse;
 	std::string normNormal;
@@ -126,7 +127,17 @@ struct TargetPart {
 	bool        hasSpecular = true;
 	bool        hasEnvMap = false;
 	float       envMapScale = 0.0f;
+	bool        hasMaterial = false;
 	float       glossiness = 20.0f;
+	float       specularLuma = 0.5f;
+	bool        isEmissive = false;
+	bool        isRefraction = false;
+	bool        isSkinned = false;
+	bool        isFaceGen = false;
+	bool        isHair = false;
+	bool        isEyeEnv = false;
+	bool        isWindowEnv = false;
+	bool        isDecal = false;
 	IDirect3DTexture9* diffD3D = nullptr;
 	IDirect3DTexture9* normD3D = nullptr;
 	IDirect3DTexture9* envMaskD3D = nullptr;
@@ -145,22 +156,51 @@ struct TargetPart {
 	}
 private:
 	void CopyFrom(const TargetPart& o) {
-		meshName = o.meshName; normDiffuse = o.normDiffuse; rawDiffuse = o.rawDiffuse;
+		meshName = o.meshName; hasRealMeshName = o.hasRealMeshName;
+		normDiffuse = o.normDiffuse; rawDiffuse = o.rawDiffuse;
 		normNormal = o.normNormal; normEnvMask = o.normEnvMask;
-		hasSpecular = o.hasSpecular; hasEnvMap = o.hasEnvMap; envMapScale = o.envMapScale; glossiness = o.glossiness;
+		hasSpecular = o.hasSpecular; hasEnvMap = o.hasEnvMap; envMapScale = o.envMapScale;
+		hasMaterial = o.hasMaterial; glossiness = o.glossiness; specularLuma = o.specularLuma;
+		isEmissive = o.isEmissive; isRefraction = o.isRefraction; isSkinned = o.isSkinned;
+		isFaceGen = o.isFaceGen; isHair = o.isHair; isEyeEnv = o.isEyeEnv; isWindowEnv = o.isWindowEnv; isDecal = o.isDecal;
 		diffD3D = o.diffD3D; if (diffD3D) diffD3D->AddRef();
 		normD3D = o.normD3D; if (normD3D) normD3D->AddRef();
 		envMaskD3D = o.envMaskD3D; if (envMaskD3D) envMaskD3D->AddRef();
 	}
 	void MoveFrom(TargetPart& o) noexcept {
-		meshName = std::move(o.meshName); normDiffuse = std::move(o.normDiffuse); rawDiffuse = std::move(o.rawDiffuse);
+		meshName = std::move(o.meshName); hasRealMeshName = o.hasRealMeshName;
+		normDiffuse = std::move(o.normDiffuse); rawDiffuse = std::move(o.rawDiffuse);
 		normNormal = std::move(o.normNormal); normEnvMask = std::move(o.normEnvMask);
-		hasSpecular = o.hasSpecular; hasEnvMap = o.hasEnvMap; envMapScale = o.envMapScale; glossiness = o.glossiness;
+		hasSpecular = o.hasSpecular; hasEnvMap = o.hasEnvMap; envMapScale = o.envMapScale;
+		hasMaterial = o.hasMaterial; glossiness = o.glossiness; specularLuma = o.specularLuma;
+		isEmissive = o.isEmissive; isRefraction = o.isRefraction; isSkinned = o.isSkinned;
+		isFaceGen = o.isFaceGen; isHair = o.isHair; isEyeEnv = o.isEyeEnv; isWindowEnv = o.isWindowEnv; isDecal = o.isDecal;
 		diffD3D = o.diffD3D; o.diffD3D = nullptr;
 		normD3D = o.normD3D; o.normD3D = nullptr;
 		envMaskD3D = o.envMaskD3D; o.envMaskD3D = nullptr;
 	}
 };
+
+MaterialRules::MeshSignals BuildSignalsForPart(const TargetPart& part) {
+	MaterialRules::MeshSignals sig = {};
+	sig.MeshName = part.hasRealMeshName ? part.meshName.c_str() : nullptr;
+	sig.IsFaceGen = part.isFaceGen;
+	sig.IsHair = part.isHair;
+	sig.IsEyeEnv = part.isEyeEnv;
+	sig.IsWindowEnv = part.isWindowEnv;
+	sig.IsRefraction = part.isRefraction;
+	sig.IsDecal = part.isDecal;
+	sig.IsSkinned = part.isSkinned;
+	sig.HasEnvMap = part.hasEnvMap;
+	sig.HasEnvMask = !part.normEnvMask.empty() || part.envMaskD3D != nullptr;
+	sig.EnvMapScale = part.envMapScale;
+	sig.HasSpecular = part.hasSpecular;
+	sig.HasMaterial = part.hasMaterial;
+	sig.Glossiness = part.glossiness;
+	sig.SpecularLuma = part.specularLuma;
+	sig.IsEmissive = part.isEmissive;
+	return sig;
+}
 
 struct RmaosParams {
 	bool  uniformOverride = false;
@@ -182,6 +222,55 @@ struct CpuRgbaImage {
 	std::vector<uint8_t> rgba; // RGBA8 interleaved (4 bytes/pixel)
 	std::string sourceDesc;
 	bool valid() const { return width > 0 && height > 0 && rgba.size() == (size_t)width * height * 4u; }
+};
+
+enum class AssignScope : int {
+	Texture = 0,     // file <diffuse.dds> <class>
+	AllObjectParts = 1, // file lines for every unique texture on picked object
+	FolderFinal = 2, // folder <dir>\ <class> final
+	MeshTexture = 3  // mesh <meshName> <diffuse.dds> <class>
+};
+
+struct PendingRuleWrite {
+	enum class Kind { CustomClass, FileRule, MeshRule, FolderRule };
+	Kind                kind = Kind::FileRule;
+	std::string         meshName;   // raw/normalized mesh name (for MeshRule)
+	std::string         path;       // normDiffuse (FileRule/MeshRule) or folder prefix (FolderRule)
+	std::string         className;  // target class name (or custom class name for CustomClass)
+	MaterialRules::Rule customRule; // only used when kind == CustomClass
+};
+
+struct LiveOverrideBackup {
+	bool                isMesh = false;
+	std::string         normMesh;
+	std::string         normPath;
+	bool                hadPrev = false;
+	MaterialRules::Rule prevRule;
+};
+
+struct PaintStroke {
+	std::string                     label;
+	std::vector<LiveOverrideBackup> liveChanges;
+	size_t                          stagedStartIdx = 0;
+	size_t                          stagedCount = 0;
+};
+
+struct UserRuleEntry {
+	int         lineIdx = -1;
+	std::string kind;
+	std::string target;
+	std::string className;
+	std::string rawLine;
+};
+
+struct HoverInfo {
+	bool                                valid = false;
+	std::string                         meshName;
+	bool                                hasRealMeshName = false;
+	std::string                         normDiffuse;
+	MaterialEditorBridge::RuleMatchInfo matchInfo;
+	bool                                hasRmaos = false;
+	float                               hitDist = 0.0f;
 };
 
 struct ModalState {
@@ -209,26 +298,63 @@ struct EditorState {
 	UInt32                  lastWeaponFormId = 0;
 
 	bool                    picking = false;
+	bool                    paintMode = false;
+	bool                    autoDebugViewOnPaint = true;
+	bool                    paintRestoresDebugView = false;
+	bool                    debugViewBeforePaint = false;
 	int                     pickSkipFrames = 0;
 	double                  pickFailMsgUntilMs = 0.0;
 	bool                    menuHiddenForPick = false;
 
+	// Paint Mode & Class Assignment state
+	std::string             brushClassName = "metal";
+	AssignScope             assignScope = AssignScope::Texture;
+	AssignScope             paintScope = AssignScope::Texture;
+	char                    classFilter[64] = {};
+	char                    customClassName[64] = {};
+	char                    userRuleFilter[64] = {};
+	std::unordered_map<std::string, MaterialRules::Rule> liveTexMap;
+	std::unordered_map<std::string, MaterialRules::Rule> liveMeshMap;
+	std::vector<PendingRuleWrite> stagedWrites;
+	std::vector<PaintStroke>      paintUndo;
+	bool                    prevKeyV = false;
+	bool                    prevKeyZ = false;
+	bool                    prevKeyEsc = false;
+
+	// Cached Debug Legend (rebuilt only when MaterialRevision changes)
+	struct LegendEntry { std::string label; ImU32 color; };
+	uint32_t                 legendRevision = 0u;
+	std::vector<LegendEntry> legendItems;
+
+	// Throttled hover inspector
+	double                  lastHoverMs = 0.0;
+	float                   lastHoverMouseX = -1.0f;
+	float                   lastHoverMouseY = -1.0f;
+	HoverInfo               hover;
+
+	// Managed user rules cache
+	std::vector<UserRuleEntry> userRules;
+	bool                       userRulesLoaded = false;
+
 	bool                    detachedWindow = false;
 	int                     editorTab = 0; // 0 = _rmaos.dds Map Tuner, 1 = Material Rules
+	bool                    requestSelectRmaosTab = false;
 
 	// Mode A (MaterialRules) live state for current selected part
-	MaterialRules::Rule     editRule;
-	bool                    ruleIsFile = false;
-	bool                    ruleHasOverride = false;
-	bool                    ruleLivePreview = true;
-	bool                    ruleDirty = false;
-	std::unordered_set<std::string> liveRulePaths;
+	MaterialRules::Rule                 editRule;
+	MaterialEditorBridge::RuleMatchInfo matchInfo;
+	bool                                ruleIsFile = false;
+	bool                                ruleHasOverride = false;
+	bool                                ruleLivePreview = true;
+	bool                                ruleDirty = false;
+	std::unordered_set<std::string>     liveRulePaths;
 
 	// Mode B (_rmaos.dds) live state for current selected part
 	MaterialEditorBridge::RmaosStatus rmaosStatus;
 	RmaosParams             rmaosParams;
 	bool                    rmaosPreviewActive = false;
 	std::string             loadedRmaosPath;
+	std::string             loadedPartKey;
 	CpuRgbaImage            baseFull;
 	CpuRgbaImage            basePreview; // max 256x256 for zero-lag live dragging
 	struct PreviewGpuEntry {
@@ -289,7 +415,8 @@ bool ExtractPartFromGeometry(NiGeometry* g, TargetPart& out) {
 	out.normDiffuse = MaterialRules::Normalize(diff->ddsPath1);
 	if (out.normDiffuse.empty()) return false;
 	out.rawDiffuse = diff->ddsPath1;
-	out.meshName = g->m_pcName ? g->m_pcName : FileNameOf(out.normDiffuse);
+	out.hasRealMeshName = (g->m_pcName && g->m_pcName[0]);
+	out.meshName = out.hasRealMeshName ? g->m_pcName : FileNameOf(out.normDiffuse);
 	out.diffD3D = LiveD3DOf(diff);
 	if (out.diffD3D) out.diffD3D->AddRef();
 	NiSourceTexture* norm = (lighting->ppTextures[1] && lighting->ppTextures[1][0]) ? lighting->ppTextures[1][0] : nullptr;
@@ -301,24 +428,43 @@ bool ExtractPartFromGeometry(NiGeometry* g, TargetPart& out) {
 	if (norm && norm->ddsPath1) out.normNormal = MaterialRules::Normalize(norm->ddsPath1);
 	if (mask && mask->ddsPath1) out.normEnvMask = MaterialRules::Normalize(mask->ddsPath1);
 	const UInt32 fl = EyeMesh::Flags(prop);
+	out.isFaceGen = (fl & (1u << BSSP_FACEGEN)) != 0;
+	out.isHair = (fl & (1u << BSSP_HAIR)) != 0;
+	out.isEyeEnv = (fl & (1u << BSSP_EYE_ENVIRONMENT_MAPPING)) != 0;
+	out.isWindowEnv = (fl & (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)) != 0;
+	out.isRefraction = (fl & (1u << BSSP_REFRACTION)) != 0;
+	out.isDecal = (fl & ((1u << BSSP_DECAL) | (1u << BSSP_DYNAMIC_DECAL))) != 0;
+	out.isSkinned = (fl & 0x2u) != 0 || g->skinInstance != nullptr;
 	out.hasSpecular = (fl & BSShaderProperty::Specular) != 0;
 	out.hasEnvMap = (fl & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0 &&
-	                !(fl & ((1u << BSSP_FACEGEN) | (1u << BSSP_HAIR) | (1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING)));
+	                !out.isFaceGen && !out.isHair && !out.isEyeEnv && !out.isWindowEnv;
 	out.envMapScale = out.hasEnvMap ? std::clamp(prop->fEnvMapScale, 0.0f, 4.0f) : 0.0f;
-	if (const NiMaterialProperty* mat = (const NiMaterialProperty*)g->GetProperty(NiProperty::PropertyType::kType_Material))
+	out.hasMaterial = false;
+	out.glossiness = 20.0f;
+	out.specularLuma = out.hasSpecular ? 0.5f : 0.0f;
+	out.isEmissive = false;
+	if (const NiMaterialProperty* mat = (const NiMaterialProperty*)g->GetProperty(NiProperty::PropertyType::kType_Material)) {
+		out.hasMaterial = true;
 		out.glossiness = mat->fShine;
+		out.specularLuma = 0.2126f * mat->spec.r + 0.7152f * mat->spec.g + 0.7152f * mat->spec.b;
+		const float emitLuma = (0.2126f * mat->emit.r + 0.7152f * mat->emit.g + 0.7152f * mat->emit.b) * mat->fEmitMult;
+		out.isEmissive = emitLuma > 0.25f;
+	}
 	return true;
 }
 
 void CollectPartsRecursive(NiAVObject* obj, bool skipBodyHands, std::unordered_set<const void*>& visited,
-                           std::unordered_set<std::string>& seenPaths, std::vector<TargetPart>& out, int depth) {
+                           std::unordered_set<std::string>& seenKeys, std::vector<TargetPart>& out, int depth) {
 	if (!obj || depth > 48 || !visited.insert(obj).second) return;
 	if (obj->m_flags & NiAVObject::NiFlags::APP_CULLED) return;
 
 	if (obj->IsGeometry()) {
 		TargetPart part;
 		if (ExtractPartFromGeometry((NiGeometry*)obj, part)) {
-			if ((!skipBodyHands || !IsBodyOrHandTexture(part.normDiffuse)) && seenPaths.insert(part.normDiffuse).second)
+			const std::string key = MaterialRules::MakeMeshKey(
+				part.hasRealMeshName ? MaterialRules::NormalizeMeshName(part.meshName.c_str()) : std::string(),
+				part.normDiffuse);
+			if ((!skipBodyHands || !IsBodyOrHandTexture(part.normDiffuse)) && seenKeys.insert(key).second)
 				out.push_back(std::move(part));
 		}
 		return;
@@ -328,13 +474,13 @@ void CollectPartsRecursive(NiAVObject* obj, bool skipBodyHands, std::unordered_s
 		if (node->IsKindOf(NiSwitchNode::ms_RTTI)) {
 			const NiSwitchNode* sw = (const NiSwitchNode*)node;
 			if (sw->m_iIndex >= 0 && sw->m_iIndex < (SInt32)node->m_children.end && node->m_children.data)
-				CollectPartsRecursive(node->m_children.data[sw->m_iIndex], skipBodyHands, visited, seenPaths, out, depth + 1);
+				CollectPartsRecursive(node->m_children.data[sw->m_iIndex], skipBodyHands, visited, seenKeys, out, depth + 1);
 			return;
 		}
 		if (node->m_children.data && node->m_children.end > 0) {
 			const UInt16 n = node->m_children.end;
 			for (UInt16 i = 0; i < n; ++i)
-				CollectPartsRecursive(node->m_children.data[i], skipBodyHands, visited, seenPaths, out, depth + 1);
+				CollectPartsRecursive(node->m_children.data[i], skipBodyHands, visited, seenKeys, out, depth + 1);
 		}
 	}
 }
@@ -925,34 +1071,102 @@ bool WriteRmaosToDiskAndHotReload(const std::string& normPath, const std::string
 	return true;
 }
 
-// ---- MaterialRules.txt Inspection & Atomic Update ----------------------------------------------------------------------------
+// ---- MaterialRules User Overlay Inspection & Atomic Update (VegasShaders.materials.user.txt) --------------------------------
 
-std::vector<std::string> TokenizeRuleLine(std::string line) {
-	const size_t hash = line.find('#');
-	if (hash != std::string::npos) line.erase(hash);
+std::vector<std::string> TokenizeRuleLine(const std::string& line) {
 	std::vector<std::string> words;
 	size_t i = 0;
 	while (i < line.size()) {
 		while (i < line.size() && isspace((unsigned char)line[i])) ++i;
-		size_t j = i;
-		while (j < line.size() && !isspace((unsigned char)line[j])) ++j;
-		if (j > i) words.push_back(line.substr(i, j - i));
-		i = j;
+		if (i >= line.size() || line[i] == '#') break;
+		if (line[i] == '"') {
+			++i;
+			std::string tok;
+			while (i < line.size()) {
+				if (line[i] == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+					tok.push_back('"');
+					i += 2;
+				} else if (line[i] == '"') {
+					++i;
+					break;
+				} else {
+					tok.push_back(line[i++]);
+				}
+			}
+			words.push_back(std::move(tok));
+		} else {
+			size_t j = i;
+			while (j < line.size() && !isspace((unsigned char)line[j]) && line[j] != '#') ++j;
+			if (j > i) words.push_back(line.substr(i, j - i));
+			i = j;
+		}
 	}
 	return words;
 }
 
-bool MaterialsTxtHasFileRule(const std::string& filePath, const std::string& normPath) {
-	std::ifstream in(filePath, std::ios::binary);
-	if (!in) return false;
-	std::string line;
-	while (std::getline(in, line)) {
-		const std::vector<std::string> words = TokenizeRuleLine(line);
-		if (words.size() >= 3 && ToLower(words[0]) == "file") {
-			if (MaterialRules::Normalize(words[1].c_str()) == normPath) return true;
-		}
+std::string FolderOfTexture(const std::string& normPath) {
+	const size_t sl = normPath.rfind('\\');
+	if (sl == std::string::npos || sl < 9) return {}; // never assign all of "textures\"
+	return normPath.substr(0, sl + 1);
+}
+
+std::string SanitizeClassName(const std::string& raw) {
+	std::string out;
+	out.reserve(raw.size());
+	for (unsigned char c : raw) {
+		if (isalnum(c) || c == '_' || c == '-') out.push_back((char)tolower(c));
 	}
-	return false;
+	if (out == "default") return {};
+	return out;
+}
+
+bool IsMaterialDebugViewOn() {
+	if (!TheShaderManager || !TheShaderManager->Shaders.PBR) return false;
+	return TheShaderManager->Shaders.PBR->MaterialRulesSettings.DebugView;
+}
+
+void SetMaterialDebugView(bool on) {
+	if (!TheSettingManager) return;
+	if (on && TheShaderManager && TheShaderManager->Shaders.PBR && !TheShaderManager->Shaders.PBR->MaterialRulesSettings.Enabled) {
+		TheSettingManager->SetSetting("Shaders.PBR.MaterialRules", "Enabled", true);
+	}
+	TheSettingManager->SetSetting("Shaders.PBR.MaterialRules", "DebugView", on);
+	TheSettingManager->LoadSettings();
+}
+
+void RefreshUserRulesCache() {
+	S.userRules.clear();
+	S.userRulesLoaded = true;
+	const std::string userPath = MaterialEditorBridge::UserMaterialsFilePath();
+	std::ifstream in(userPath, std::ios::binary);
+	if (!in) return;
+	std::string line;
+	int lineIdx = 0;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		const std::vector<std::string> w = TokenizeRuleLine(line);
+		if (w.size() >= 2) {
+			const std::string k = ToLower(w[0]);
+			UserRuleEntry e;
+			e.lineIdx = lineIdx;
+			e.kind = k;
+			e.rawLine = line;
+			if (k == "mesh" && w.size() >= 4) {
+				e.target = w[1] + "  @  " + FileNameOf(w[2]);
+				e.className = ToLower(w[3]);
+				S.userRules.push_back(std::move(e));
+			} else if ((k == "file" || k == "folder" || k == "keyword" || k == "pathword") && w.size() >= 3) {
+				e.target = w[1];
+				e.className = ToLower(w[2]);
+				S.userRules.push_back(std::move(e));
+			} else if (k == "class") {
+				e.target = ToLower(w[1]);
+				e.className = "(definition)";
+				S.userRules.push_back(std::move(e));
+			}
+		}
+		++lineIdx;
+	}
 }
 
 std::string FormatClassLine(const std::string& className, const MaterialRules::Rule& r) {
@@ -960,80 +1174,294 @@ std::string FormatClassLine(const std::string& className, const MaterialRules::R
 	static const char* const kSss[] = { "none", "leaf", "cloth", "wax", "marble", "snow", "flesh", "plastic" };
 	const char* mStr = (r.Metal >= 0 && r.Metal <= 3) ? kMetals[r.Metal] : "guess";
 	const char* sStr = (r.Sss >= 0 && r.Sss <= 7) ? kSss[r.Sss] : "none";
+	const float tr = std::clamp(r.Tint[0], 0.0f, 1.0f);
+	const float tg = std::clamp(r.Tint[1], 0.0f, 1.0f);
+	const float tb = std::clamp(r.Tint[2], 0.0f, 1.0f);
 	char buf[512];
 	if (r.RoughMin >= 0.0f && r.RoughMax >= 0.0f) {
 		const float mn = (std::min)(r.RoughMin, r.RoughMax);
 		const float mx = (std::max)(r.RoughMin, r.RoughMax);
 		snprintf(buf, sizeof(buf),
-			"class %s metal=%s strength=%.2f rough=%.2f-%.2f reflections=%.2f authored=%s sss=%s",
+			"class %s metal=%s strength=%.2f rough=%.2f-%.2f reflections=%.2f tint=%.2f,%.2f,%.2f authored=%s sss=%s",
 			className.c_str(), mStr, std::clamp(r.Strength, 0.0f, 1.0f), mn, mx,
-			std::clamp(r.Reflections, 0.0f, 2.0f), r.ReplaceAuthored ? "replace" : "keep", sStr);
+			std::clamp(r.Reflections, 0.0f, 2.0f), tr, tg, tb, r.ReplaceAuthored ? "replace" : "keep", sStr);
 	} else {
 		snprintf(buf, sizeof(buf),
-			"class %s metal=%s strength=%.2f reflections=%.2f authored=%s sss=%s",
+			"class %s metal=%s strength=%.2f reflections=%.2f tint=%.2f,%.2f,%.2f authored=%s sss=%s",
 			className.c_str(), mStr, std::clamp(r.Strength, 0.0f, 1.0f),
-			std::clamp(r.Reflections, 0.0f, 2.0f), r.ReplaceAuthored ? "replace" : "keep", sStr);
+			std::clamp(r.Reflections, 0.0f, 2.0f), tr, tg, tb, r.ReplaceAuthored ? "replace" : "keep", sStr);
 	}
 	return std::string(buf);
 }
 
-bool WriteRuleToMaterialsTxt(const std::string& normPath, const MaterialRules::Rule& r, bool makeBackup) {
-	if (normPath.empty() || ContainsWhitespace(normPath)) {
-		SetStatus("Cannot save MaterialRules 'file' line: texture path contains whitespace (" + normPath + ")", true);
-		return false;
-	}
-	const std::string matPath = MaterialEditorBridge::MaterialsFilePath();
-	char clsBuf[32];
-	snprintf(clsBuf, sizeof(clsBuf), "ed_%08x", Fnv1a32(normPath));
-	const std::string customClass(clsBuf);
+bool UpsertUserRulesBatch(const std::vector<PendingRuleWrite>& writes, bool makeBackup, bool clearAllLive = false) {
+	if (writes.empty()) return false;
+	const std::string userPath = MaterialEditorBridge::UserMaterialsFilePath();
 
-	std::vector<std::string> lines;
-	bool hasBanner = false;
-	{
-		std::ifstream in(matPath, std::ios::binary);
-		std::string line;
-		while (std::getline(in, line)) {
-			if (!line.empty() && line.back() == '\r') line.pop_back();
-			if (line.find("[MaterialEditor]") != std::string::npos) hasBanner = true;
-			const std::vector<std::string> words = TokenizeRuleLine(line);
-			if (words.size() >= 2 && ToLower(words[0]) == "class" && ToLower(words[1]) == customClass) continue;
-			if (words.size() >= 3 && ToLower(words[0]) == "file" && MaterialRules::Normalize(words[1].c_str()) == normPath) continue;
-			lines.push_back(std::move(line));
+	// Deduplicate incoming writes (last write wins for same target).
+	std::vector<PendingRuleWrite> classWrites;
+	std::vector<PendingRuleWrite> ruleWrites;
+	for (const PendingRuleWrite& w : writes) {
+		if (w.kind == PendingRuleWrite::Kind::CustomClass) {
+			bool replaced = false;
+			for (PendingRuleWrite& cw : classWrites) {
+				if (ToLower(cw.className) == ToLower(w.className)) { cw = w; replaced = true; break; }
+			}
+			if (!replaced) classWrites.push_back(w);
+		} else {
+			bool replaced = false;
+			for (PendingRuleWrite& rw : ruleWrites) {
+				if (rw.kind != w.kind) continue;
+				if (w.kind == PendingRuleWrite::Kind::FileRule && rw.path == w.path) { rw = w; replaced = true; break; }
+				if (w.kind == PendingRuleWrite::Kind::FolderRule && rw.path == w.path) { rw = w; replaced = true; break; }
+				if (w.kind == PendingRuleWrite::Kind::MeshRule &&
+					MaterialRules::NormalizeMeshName(rw.meshName.c_str()) == MaterialRules::NormalizeMeshName(w.meshName.c_str()) &&
+					rw.path == w.path) { rw = w; replaced = true; break; }
+			}
+			if (!replaced) ruleWrites.push_back(w);
 		}
 	}
 
-	if (makeBackup && FileExists(matPath)) {
-		CopyFileA(matPath.c_str(), (matPath + ".bak").c_str(), FALSE);
+	std::vector<std::string> lines;
+	bool hasHeader = false;
+	{
+		std::ifstream in(userPath, std::ios::binary);
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			if (line.find("Vegas Shaders user material overrides") != std::string::npos) hasHeader = true;
+			const std::vector<std::string> words = TokenizeRuleLine(line);
+			bool drop = false;
+			if (!words.empty()) {
+				const std::string k = ToLower(words[0]);
+				if (k == "class" && words.size() >= 2) {
+					const std::string nm = ToLower(words[1]);
+					for (const auto& cw : classWrites)
+						if (ToLower(cw.className) == nm) { drop = true; break; }
+				} else if (k == "file" && words.size() >= 3) {
+					const std::string np = MaterialRules::Normalize(words[1].c_str());
+					for (const auto& rw : ruleWrites)
+						if (rw.kind == PendingRuleWrite::Kind::FileRule && rw.path == np) { drop = true; break; }
+				} else if (k == "folder" && words.size() >= 3) {
+					std::string fp = MaterialRules::Normalize(words[1].c_str());
+					if (!fp.empty() && fp.back() != '\\') fp += '\\';
+					for (const auto& rw : ruleWrites)
+						if (rw.kind == PendingRuleWrite::Kind::FolderRule && rw.path == fp) { drop = true; break; }
+				} else if (k == "mesh" && words.size() >= 4) {
+					const std::string nm = MaterialRules::NormalizeMeshName(words[1].c_str());
+					const std::string np = (words[2] == "*") ? std::string("*") : MaterialRules::Normalize(words[2].c_str());
+					for (const auto& rw : ruleWrites)
+						if (rw.kind == PendingRuleWrite::Kind::MeshRule &&
+							MaterialRules::NormalizeMeshName(rw.meshName.c_str()) == nm && rw.path == np) { drop = true; break; }
+				}
+			}
+			if (!drop) lines.push_back(std::move(line));
+		}
+	}
+
+	if (makeBackup && FileExists(userPath)) {
+		CopyFileA(userPath.c_str(), (userPath + ".bak").c_str(), FALSE);
+	}
+
+	if (!hasHeader) {
+		std::vector<std::string> hdr = {
+			"# Vegas Shaders user material overrides (auto-loaded on top of VegasShaders.materials.txt; safe across VS updates)",
+			"# Supported lines: class <name> ..., file <diffuse.dds> <class>, folder <dir\\> <class> [final], mesh \"<mesh>\" <diffuse.dds|*> <class>",
+			""
+		};
+		lines.insert(lines.begin(), hdr.begin(), hdr.end());
+	}
+
+	// Keep custom class definitions ahead of rules so MaterialRules::Table resolves them in a single pass.
+	size_t insertClassAt = 0;
+	while (insertClassAt < lines.size()) {
+		const std::vector<std::string> w = TokenizeRuleLine(lines[insertClassAt]);
+		if (w.empty() || ToLower(w[0]) == "class") ++insertClassAt;
+		else break;
+	}
+	for (const auto& cw : classWrites) {
+		lines.insert(lines.begin() + (ptrdiff_t)insertClassAt, FormatClassLine(cw.className, cw.customRule));
+		++insertClassAt;
 	}
 
 	while (!lines.empty() && lines.back().empty()) lines.pop_back();
-	if (!hasBanner) {
-		if (!lines.empty()) lines.push_back("");
-		lines.push_back("# [MaterialEditor] Custom per-texture rules added in-game");
+	for (const auto& rw : ruleWrites) {
+		if (rw.kind == PendingRuleWrite::Kind::FileRule) {
+			lines.push_back("file " + MaterialRules::QuoteToken(rw.path) + " " + rw.className);
+		} else if (rw.kind == PendingRuleWrite::Kind::FolderRule) {
+			lines.push_back("folder " + MaterialRules::QuoteToken(rw.path) + " " + rw.className + " final");
+		} else if (rw.kind == PendingRuleWrite::Kind::MeshRule) {
+			lines.push_back("mesh " + MaterialRules::QuoteToken(rw.meshName) + " " + MaterialRules::QuoteToken(rw.path) + " " + rw.className);
+		}
 	}
-	lines.push_back(FormatClassLine(customClass, r));
-	lines.push_back("file " + normPath + " " + customClass);
 
 	std::error_code ec;
-	const std::filesystem::path fsMat(matPath);
-	if (fsMat.has_parent_path()) std::filesystem::create_directories(fsMat.parent_path(), ec);
+	const std::filesystem::path fsUser(userPath);
+	if (fsUser.has_parent_path()) std::filesystem::create_directories(fsUser.parent_path(), ec);
 
 	std::ostringstream doc;
 	for (const std::string& l : lines) doc << l << "\r\n";
 	const std::string content = doc.str();
-	if (!WriteBytesAtomic(matPath, content.data(), content.size())) {
-		SetStatus("Failed to write rules file: " + matPath, true);
+	if (!WriteBytesAtomic(userPath, content.data(), content.size())) {
+		SetStatus("Failed to write user rules file: " + userPath, true);
 		return false;
 	}
 
-	MaterialEditorBridge::ClearLiveRuleOverride(normPath);
-	S.liveRulePaths.erase(normPath);
+	if (clearAllLive) {
+		MaterialEditorBridge::ClearAllLiveRuleOverrides();
+		S.liveTexMap.clear();
+		S.liveMeshMap.clear();
+		S.liveRulePaths.clear();
+	} else {
+		for (const auto& rw : ruleWrites) {
+			if (rw.kind == PendingRuleWrite::Kind::FileRule) {
+				MaterialEditorBridge::ClearLiveRuleOverride(rw.path);
+				S.liveTexMap.erase(rw.path);
+				S.liveRulePaths.erase(rw.path);
+			} else if (rw.kind == PendingRuleWrite::Kind::MeshRule) {
+				const std::string nm = MaterialRules::NormalizeMeshName(rw.meshName.c_str());
+				MaterialEditorBridge::ClearLiveMeshRuleOverride(nm, rw.path);
+				S.liveMeshMap.erase(MaterialRules::MakeMeshKey(nm, rw.path));
+			} else if (rw.kind == PendingRuleWrite::Kind::FolderRule) {
+				for (auto it = S.liveTexMap.begin(); it != S.liveTexMap.end(); ) {
+					if (it->first.compare(0, rw.path.size(), rw.path) == 0) {
+						MaterialEditorBridge::ClearLiveRuleOverride(it->first);
+						S.liveRulePaths.erase(it->first);
+						it = S.liveTexMap.erase(it);
+					} else {
+						++it;
+					}
+				}
+			}
+		}
+	}
 	MaterialEditorBridge::ReloadMaterialRulesFromDisk();
+	RefreshUserRulesCache();
+	S.loadedPartKey.clear();
 	S.ruleHasOverride = false;
-	S.ruleIsFile = true;
 	S.ruleDirty = false;
-	SetStatus("Saved rule to " + FileNameOf(matPath) + " for " + FileNameOf(normPath));
 	return true;
+}
+
+bool DeleteUserRuleLine(int targetLineIdx) {
+	const std::string userPath = MaterialEditorBridge::UserMaterialsFilePath();
+	std::vector<std::string> lines;
+	{
+		std::ifstream in(userPath, std::ios::binary);
+		if (!in) return false;
+		std::string line;
+		while (std::getline(in, line)) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			lines.push_back(std::move(line));
+		}
+	}
+	if (targetLineIdx < 0 || targetLineIdx >= (int)lines.size()) return false;
+	CopyFileA(userPath.c_str(), (userPath + ".bak").c_str(), FALSE);
+	lines.erase(lines.begin() + targetLineIdx);
+
+	std::ostringstream doc;
+	for (const std::string& l : lines) doc << l << "\r\n";
+	const std::string content = doc.str();
+	if (!WriteBytesAtomic(userPath, content.data(), content.size())) {
+		SetStatus("Failed to update " + FileNameOf(userPath), true);
+		return false;
+	}
+	MaterialEditorBridge::ReloadMaterialRulesFromDisk();
+	RefreshUserRulesCache();
+	S.loadedPartKey.clear();
+	SetStatus("Removed rule from " + FileNameOf(userPath) + " and reloaded.");
+	return true;
+}
+
+void ApplyTrackedLiveTex(const std::string& normPath, const MaterialRules::Rule& rule, std::vector<LiveOverrideBackup>* undoOut) {
+	if (normPath.empty()) return;
+	if (undoOut) {
+		LiveOverrideBackup b;
+		b.isMesh = false;
+		b.normPath = normPath;
+		auto it = S.liveTexMap.find(normPath);
+		if (it != S.liveTexMap.end()) { b.hadPrev = true; b.prevRule = it->second; }
+		undoOut->push_back(std::move(b));
+	}
+	S.liveTexMap[normPath] = rule;
+	S.liveRulePaths.insert(normPath);
+	MaterialEditorBridge::SetLiveRuleOverride(normPath, rule);
+}
+
+void ApplyTrackedLiveMesh(const std::string& rawMeshName, const std::string& normPath, const MaterialRules::Rule& rule, std::vector<LiveOverrideBackup>* undoOut) {
+	const std::string normMesh = MaterialRules::NormalizeMeshName(rawMeshName.c_str());
+	if (normMesh.empty() || normPath.empty()) return;
+	const std::string key = MaterialRules::MakeMeshKey(normMesh, normPath);
+	if (undoOut) {
+		LiveOverrideBackup b;
+		b.isMesh = true;
+		b.normMesh = normMesh;
+		b.normPath = normPath;
+		auto it = S.liveMeshMap.find(key);
+		if (it != S.liveMeshMap.end()) { b.hadPrev = true; b.prevRule = it->second; }
+		undoOut->push_back(std::move(b));
+	}
+	S.liveMeshMap[key] = rule;
+	MaterialEditorBridge::SetLiveMeshRuleOverride(normMesh, normPath, rule);
+}
+
+void ClearAllTrackedLiveRules() {
+	MaterialEditorBridge::ClearAllLiveRuleOverrides();
+	S.liveTexMap.clear();
+	S.liveMeshMap.clear();
+	S.liveRulePaths.clear();
+	S.stagedWrites.clear();
+	S.paintUndo.clear();
+	S.ruleHasOverride = false;
+	S.ruleDirty = false;
+	S.loadedPartKey.clear();
+}
+
+bool UndoLastPaintStroke() {
+	if (S.paintUndo.empty()) return false;
+	const PaintStroke stroke = std::move(S.paintUndo.back());
+	S.paintUndo.pop_back();
+	for (auto it = stroke.liveChanges.rbegin(); it != stroke.liveChanges.rend(); ++it) {
+		if (it->isMesh) {
+			const std::string key = MaterialRules::MakeMeshKey(it->normMesh, it->normPath);
+			if (it->hadPrev) {
+				S.liveMeshMap[key] = it->prevRule;
+				MaterialEditorBridge::SetLiveMeshRuleOverride(it->normMesh, it->normPath, it->prevRule);
+			} else {
+				S.liveMeshMap.erase(key);
+				MaterialEditorBridge::ClearLiveMeshRuleOverride(it->normMesh, it->normPath);
+			}
+		} else {
+			if (it->hadPrev) {
+				S.liveTexMap[it->normPath] = it->prevRule;
+				MaterialEditorBridge::SetLiveRuleOverride(it->normPath, it->prevRule);
+			} else {
+				S.liveTexMap.erase(it->normPath);
+				S.liveRulePaths.erase(it->normPath);
+				MaterialEditorBridge::ClearLiveRuleOverride(it->normPath);
+			}
+		}
+	}
+	if (stroke.stagedStartIdx <= S.stagedWrites.size()) {
+		S.stagedWrites.resize(stroke.stagedStartIdx);
+	}
+	S.loadedPartKey.clear();
+	SetStatus("Undid: " + stroke.label);
+	return true;
+}
+
+bool SaveAllStagedWrites() {
+	if (S.stagedWrites.empty()) return false;
+	const size_t n = S.stagedWrites.size();
+	if (UpsertUserRulesBatch(S.stagedWrites, true, true)) {
+		S.stagedWrites.clear();
+		S.paintUndo.clear();
+		char msg[160];
+		snprintf(msg, sizeof(msg), "Saved %zu material assignment%s to %s", n, n == 1 ? "" : "s", FileNameOf(MaterialEditorBridge::UserMaterialsFilePath()).c_str());
+		SetStatus(msg);
+		return true;
+	}
+	return false;
 }
 
 // ---- Viewport Raycast Picker -------------------------------------------------------------------------------------------------
@@ -1218,7 +1646,10 @@ void RaycastSceneNode(NiAVObject* obj, const NiPoint3& orig, const NiPoint3& dir
 	}
 }
 
-bool TryPickSceneObjectUnderCursor() {
+bool RaycastUnderCursor(NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& outDist, bool logPick) {
+	outHitGeo = nullptr;
+	outWorldRoot = nullptr;
+	outDist = 0.0f;
 	NiCamera* cam = WorldSceneGraph ? WorldSceneGraph->camera : nullptr;
 	if (!cam) return false;
 	const ImGuiIO& io = ImGui::GetIO();
@@ -1249,6 +1680,7 @@ bool TryPickSceneObjectUnderCursor() {
 	NiNode* root = (NiNode*)BSShaderManager::GetShadowSceneNode(BSShaderManager::BSSM_SSN_WORLD);
 	if (!root) root = WorldSceneGraph;
 	if (!root) return false;
+	outWorldRoot = root;
 
 	const NiAVObject* fpRoot = Player ? Player->firstPersonNiNode : nullptr;
 	NiGeometry* bestExact = nullptr;
@@ -1256,40 +1688,41 @@ bool TryPickSceneObjectUnderCursor() {
 	float bestExactT = 16000.0f;
 	float bestSphereT = 16000.0f;
 	// UNOFFICIAL 2026-12-08: one full walk of the scene graph (WorldSceneGraph: the world's ShadowSceneNode is below it) that trusts
-	// no grouping node's bounding sphere: the log showed the world node's own bound is stale, so pruning by bounds dropped the
-	// whole scene at the root on every click. About 15-19 thousand nodes per click. (pass 0 = the old pruning walk, kept off.)
-	for (int pass = 1; pass < 2; ++pass) {
-		sPick = PickStats();
-		sPickPruneNodes = pass == 0;
-		NiNode* walkRoot = (pass == 1 && WorldSceneGraph) ? WorldSceneGraph : root;
-		std::unordered_set<const void*> visited;
-		RaycastSceneNode(walkRoot, orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, 0);
-		Logger::Log("Material editor pick: %s (%u nodes, %u culled, %u geometries, %u editable, %u triangle hits, %u bound-only hits)",
-			(bestExact || bestSphere) ? "found one" : "found nothing", sPick.nodes, sPick.culled, sPick.geoms, sPick.editable, sPick.exact, sPick.sphere);
-	}
+	// no grouping node's bounding sphere (the world node's own bound can be stale).
+	sPick = PickStats();
+	sPickPruneNodes = false;
+	NiNode* walkRoot = WorldSceneGraph ? WorldSceneGraph : root;
+	std::unordered_set<const void*> visited;
+	RaycastSceneNode(walkRoot, orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, 0);
 	sPickPruneNodes = true;
 
 	NiGeometry* hitGeo = (bestSphere && (!bestExact || bestSphereT < bestExactT)) ? bestSphere : bestExact;
-	if (hitGeo) {
-		TargetPart named;
-		if (ExtractPartFromGeometry(hitGeo, named))
-			Logger::Log("Material editor pick: %s '%s' (%s) at %.0f units", hitGeo == bestExact ? "triangle hit" : "bound-only hit",
-				hitGeo->m_pcName ? hitGeo->m_pcName : "?", named.normDiffuse.c_str(), hitGeo == bestExact ? bestExactT : bestSphereT);
+	const float hitT = hitGeo == bestExact ? bestExactT : bestSphereT;
+	if (logPick) {
+		Logger::Log("Material editor pick: %s (%u nodes, %u culled, %u geometries, %u editable, %u triangle hits, %u bound-only hits)",
+			hitGeo ? "found one" : "found nothing", sPick.nodes, sPick.culled, sPick.geoms, sPick.editable, sPick.exact, sPick.sphere);
+		if (hitGeo) {
+			TargetPart named;
+			if (ExtractPartFromGeometry(hitGeo, named))
+				Logger::Log("Material editor pick: %s '%s' (%s) at %.0f units", hitGeo == bestExact ? "triangle hit" : "bound-only hit",
+					hitGeo->m_pcName ? hitGeo->m_pcName : "?", named.normDiffuse.c_str(), hitT);
+		} else {
+			Logger::Log("Material editor pick: nothing under the cursor at %.0f,%.0f of %.0fx%.0f; camera %.0f %.0f %.0f, ray %.2f %.2f %.2f, frustum %.3f %.3f %.3f %.3f",
+				io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, orig.x, orig.y, orig.z, dir.x, dir.y, dir.z,
+				cam->Frustum.Left, cam->Frustum.Right, cam->Frustum.Top, cam->Frustum.Bottom);
+		}
 	}
-	if (!hitGeo) {
-		Logger::Log("Material editor pick: nothing under the cursor at %.0f,%.0f of %.0fx%.0f; camera %.0f %.0f %.0f, ray %.2f %.2f %.2f, frustum %.3f %.3f %.3f %.3f",
-			io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, orig.x, orig.y, orig.z, dir.x, dir.y, dir.z,
-			cam->Frustum.Left, cam->Frustum.Right, cam->Frustum.Top, cam->Frustum.Bottom);
-		return false;
-	}
+	if (!hitGeo) return false;
+	outHitGeo = hitGeo;
+	outDist = hitT;
+	return true;
+}
 
-	TargetPart hitPart;
-	if (!ExtractPartFromGeometry(hitGeo, hitPart)) return false;
-
+void SelectObjectFromHitGeometry(NiGeometry* hitGeo, NiNode* worldRoot, const TargetPart& hitPart) {
 	// Climb to the nearest BSFadeNode parent (typical Fallout object root) so multi-part props appear together.
 	NiAVObject* collectRoot = hitGeo;
 	NiAVObject* walk = hitGeo->m_parent;
-	for (int hop = 0; walk && hop < 4 && walk != root && walk != WorldSceneGraph; ++hop, walk = walk->m_parent) {
+	for (int hop = 0; walk && hop < 4 && walk != worldRoot && walk != WorldSceneGraph; ++hop, walk = walk->m_parent) {
 		if (walk->IsFadeNode()) {
 			collectRoot = walk;
 			break;
@@ -1303,14 +1736,168 @@ bool TryPickSceneObjectUnderCursor() {
 	S.origin = TargetOrigin::ScenePick;
 	S.objectLabel = (collectRoot->m_pcName && collectRoot->m_pcName[0]) ? collectRoot->m_pcName : hitPart.meshName;
 	S.selectedPartIdx = 0;
+	const std::string hitMeshNorm = hitPart.hasRealMeshName ? MaterialRules::NormalizeMeshName(hitPart.meshName.c_str()) : std::string();
 	for (int i = 0; i < (int)S.parts.size(); ++i) {
-		if (S.parts[i].normDiffuse == hitPart.normDiffuse) {
+		if (S.parts[i].normDiffuse == hitPart.normDiffuse &&
+			(!hitPart.hasRealMeshName || MaterialRules::NormalizeMeshName(S.parts[i].meshName.c_str()) == hitMeshNorm)) {
 			S.selectedPartIdx = i;
 			break;
 		}
 	}
 	S.loadedRmaosPath.clear();
+	S.loadedPartKey.clear();
 	S.ruleDirty = false;
+}
+
+bool TryPickSceneObjectUnderCursor() {
+	NiGeometry* hitGeo = nullptr;
+	NiNode* root = nullptr;
+	float hitDist = 0.0f;
+	if (!RaycastUnderCursor(hitGeo, root, hitDist, true)) return false;
+	TargetPart hitPart;
+	if (!ExtractPartFromGeometry(hitGeo, hitPart)) return false;
+	SelectObjectFromHitGeometry(hitGeo, root, hitPart);
+	return true;
+}
+
+void UpdateHoverInspector(bool force) {
+	const ImGuiIO& io = ImGui::GetIO();
+	if (io.WantCaptureMouse) {
+		S.hover.valid = false;
+		return;
+	}
+	const double now = NowMs();
+	const float dx = fabsf(io.MousePos.x - S.lastHoverMouseX);
+	const float dy = fabsf(io.MousePos.y - S.lastHoverMouseY);
+	const bool moved = (dx >= 4.0f || dy >= 4.0f);
+	if (!force && (now - S.lastHoverMs) < (moved ? 85.0 : 200.0)) return;
+	S.lastHoverMs = now;
+	S.lastHoverMouseX = io.MousePos.x;
+	S.lastHoverMouseY = io.MousePos.y;
+
+	NiGeometry* hitGeo = nullptr;
+	NiNode* root = nullptr;
+	float hitDist = 0.0f;
+	if (!RaycastUnderCursor(hitGeo, root, hitDist, false)) {
+		S.hover.valid = false;
+		return;
+	}
+	TargetPart hitPart;
+	if (!ExtractPartFromGeometry(hitGeo, hitPart)) {
+		S.hover.valid = false;
+		return;
+	}
+	const MaterialRules::MeshSignals sig = BuildSignalsForPart(hitPart);
+	MaterialEditorBridge::RuleMatchInfo info;
+	MaterialEditorBridge::QueryRuleDetailed(hitPart.normDiffuse, hitPart.hasRealMeshName ? hitPart.meshName.c_str() : nullptr, info, &sig);
+	const bool sameTex = S.hover.valid && S.hover.normDiffuse == hitPart.normDiffuse;
+	const bool hasRmaos = sameTex ? S.hover.hasRmaos : [&]() {
+		const MaterialEditorBridge::RmaosStatus rm = MaterialEditorBridge::QueryRmaos(hitPart.normDiffuse);
+		return rm.hasLoose || rm.hasBsa;
+	}();
+
+	S.hover.valid = true;
+	S.hover.meshName = hitPart.meshName;
+	S.hover.hasRealMeshName = hitPart.hasRealMeshName;
+	S.hover.normDiffuse = hitPart.normDiffuse;
+	S.hover.matchInfo = std::move(info);
+	S.hover.hasRmaos = hasRmaos;
+	S.hover.hitDist = hitDist;
+}
+
+bool PaintObjectUnderCursor() {
+	NiGeometry* hitGeo = nullptr;
+	NiNode* root = nullptr;
+	float hitDist = 0.0f;
+	if (!RaycastUnderCursor(hitGeo, root, hitDist, false)) return false;
+	TargetPart hitPart;
+	if (!ExtractPartFromGeometry(hitGeo, hitPart)) return false;
+
+	MaterialRules::Rule brushRule;
+	if (!MaterialEditorBridge::FindClassRule(S.brushClassName, brushRule)) {
+		SetStatus("Unknown brush class: " + S.brushClassName, true);
+		return false;
+	}
+	if (S.paintScope == AssignScope::FolderFinal && FolderOfTexture(hitPart.normDiffuse).empty()) {
+		SetStatus("Cannot assign top-level textures\\ folder; pick a texture inside a subfolder.", true);
+		return false;
+	}
+
+	SelectObjectFromHitGeometry(hitGeo, root, hitPart);
+
+	PaintStroke stroke;
+	stroke.stagedStartIdx = S.stagedWrites.size();
+
+	if (S.paintScope == AssignScope::MeshTexture && hitPart.hasRealMeshName) {
+		ApplyTrackedLiveMesh(hitPart.meshName, hitPart.normDiffuse, brushRule, &stroke.liveChanges);
+		PendingRuleWrite w;
+		w.kind = PendingRuleWrite::Kind::MeshRule;
+		w.meshName = hitPart.meshName;
+		w.path = hitPart.normDiffuse;
+		w.className = brushRule.Name;
+		S.stagedWrites.push_back(std::move(w));
+		stroke.label = "mesh '" + hitPart.meshName + "' -> " + brushRule.Name;
+	} else if (S.paintScope == AssignScope::AllObjectParts) {
+		std::unordered_set<std::string> doneTex;
+		for (const TargetPart& tp : S.parts) {
+			if (!doneTex.insert(tp.normDiffuse).second) continue;
+			ApplyTrackedLiveTex(tp.normDiffuse, brushRule, &stroke.liveChanges);
+			PendingRuleWrite w;
+			w.kind = PendingRuleWrite::Kind::FileRule;
+			w.path = tp.normDiffuse;
+			w.className = brushRule.Name;
+			S.stagedWrites.push_back(std::move(w));
+		}
+		stroke.label = S.objectLabel + " (" + std::to_string(doneTex.size()) + " tex) -> " + brushRule.Name;
+	} else if (S.paintScope == AssignScope::FolderFinal) {
+		const std::string dir = FolderOfTexture(hitPart.normDiffuse);
+		if (dir.empty()) {
+			SetStatus("Cannot assign top-level textures\\ folder; pick a texture inside a subfolder.", true);
+			return false;
+		}
+		std::unordered_set<std::string> doneTex;
+		for (const TargetPart& tp : S.parts) {
+			if (tp.normDiffuse.compare(0, dir.size(), dir) == 0 && doneTex.insert(tp.normDiffuse).second)
+				ApplyTrackedLiveTex(tp.normDiffuse, brushRule, &stroke.liveChanges);
+		}
+		if (doneTex.empty()) ApplyTrackedLiveTex(hitPart.normDiffuse, brushRule, &stroke.liveChanges);
+		PendingRuleWrite w;
+		w.kind = PendingRuleWrite::Kind::FolderRule;
+		w.path = dir;
+		w.className = brushRule.Name;
+		S.stagedWrites.push_back(std::move(w));
+		stroke.label = "folder " + dir + " -> " + brushRule.Name + " (Save to apply to entire folder)";
+	} else {
+		ApplyTrackedLiveTex(hitPart.normDiffuse, brushRule, &stroke.liveChanges);
+		PendingRuleWrite w;
+		w.kind = PendingRuleWrite::Kind::FileRule;
+		w.path = hitPart.normDiffuse;
+		w.className = brushRule.Name;
+		S.stagedWrites.push_back(std::move(w));
+		stroke.label = FileNameOf(hitPart.normDiffuse) + " -> " + brushRule.Name;
+	}
+
+	stroke.stagedCount = S.stagedWrites.size() - stroke.stagedStartIdx;
+	const std::string label = stroke.label;
+	S.paintUndo.push_back(std::move(stroke));
+	SetStatus("Painted: " + label);
+	UpdateHoverInspector(true);
+	return true;
+}
+
+bool EyedropperUnderCursor() {
+	NiGeometry* hitGeo = nullptr;
+	NiNode* root = nullptr;
+	float hitDist = 0.0f;
+	if (!RaycastUnderCursor(hitGeo, root, hitDist, false)) return false;
+	TargetPart hitPart;
+	if (!ExtractPartFromGeometry(hitGeo, hitPart)) return false;
+	SelectObjectFromHitGeometry(hitGeo, root, hitPart);
+	const MaterialRules::MeshSignals sig = BuildSignalsForPart(hitPart);
+	MaterialEditorBridge::RuleMatchInfo info;
+	MaterialEditorBridge::QueryRuleDetailed(hitPart.normDiffuse, hitPart.hasRealMeshName ? hitPart.meshName.c_str() : nullptr, info, &sig);
+	S.brushClassName = info.rule.Name.empty() ? "default" : info.rule.Name;
+	SetStatus("Eyedropper: brush set to '" + S.brushClassName + "' from " + hitPart.meshName);
 	return true;
 }
 
@@ -1319,24 +1906,28 @@ bool TryPickSceneObjectUnderCursor() {
 void SyncStateForSelectedPart() {
 	if (S.selectedPartIdx < 0 || S.selectedPartIdx >= (int)S.parts.size()) return;
 	const TargetPart& part = S.parts[S.selectedPartIdx];
+	const std::string partKey = MaterialRules::MakeMeshKey(
+		part.hasRealMeshName ? MaterialRules::NormalizeMeshName(part.meshName.c_str()) : std::string(),
+		part.normDiffuse);
 	if (S.loadedRmaosPath != part.normDiffuse) {
 		S.rmaosParams = RmaosParams();
 		AcquireBaseRmaos(part);
 		S.rmaosPreviewActive = S.livePreviewPaths.count(part.normDiffuse) != 0;
+	}
+	if (S.loadedPartKey != partKey) {
+		S.loadedPartKey = partKey;
 		S.ruleDirty = false;
-		MaterialRules::MeshSignals sig = {};
-		sig.HasEnvMap = part.hasEnvMap;
-		sig.HasEnvMask = !part.normEnvMask.empty() || part.envMaskD3D != nullptr;
-		sig.EnvMapScale = part.envMapScale;
-		sig.HasSpecular = part.hasSpecular;
-		sig.HasMaterial = true;
-		sig.Glossiness = part.glossiness;
-		sig.SpecularLuma = part.hasSpecular ? 0.5f : 0.0f;
-		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride, &sig);
-		if (S.editRule.RoughMin < 0.0f || S.editRule.RoughMax < 0.0f) {
-			// Give sensible starting roughness sliders if the matched rule leaves rough unspecified.
+		const MaterialRules::MeshSignals sig = BuildSignalsForPart(part);
+		MaterialEditorBridge::QueryRuleDetailed(part.normDiffuse, part.hasRealMeshName ? part.meshName.c_str() : nullptr, S.matchInfo, &sig);
+		S.editRule = S.matchInfo.rule;
+		S.ruleIsFile = S.matchInfo.isFileRule || S.matchInfo.isMeshRule;
+		S.ruleHasOverride = S.matchInfo.hasLiveOverride;
+		if (!S.editRule.Name.empty() && S.editRule.Name.compare(0, 3, "ed_") != 0) {
+			// Keep brush synced when picking/inspecting if user isn't actively painting.
+			if (!S.paintMode && S.brushClassName.empty()) S.brushClassName = S.editRule.Name;
 		}
 	}
+	if (!S.userRulesLoaded) RefreshUserRulesCache();
 }
 
 void RefreshEquippedWeapon(bool force) {
@@ -1386,24 +1977,146 @@ void RefreshEquippedWeapon(bool force) {
 			if (S.parts[i].normDiffuse == prevNorm) { S.selectedPartIdx = i; break; }
 		}
 		const std::string nextNorm = (!S.parts.empty() && S.selectedPartIdx >= 0 && S.selectedPartIdx < (int)S.parts.size()) ? S.parts[S.selectedPartIdx].normDiffuse : "";
-		if (prevNorm.empty() || nextNorm != prevNorm) S.loadedRmaosPath.clear();
+		if (prevNorm.empty() || nextNorm != prevNorm) {
+			S.loadedRmaosPath.clear();
+			S.loadedPartKey.clear();
+		}
 	}
 	SyncStateForSelectedPart();
 }
 
 // ---- ImGui Controls ----------------------------------------------------------------------------------------------------------
 
+ImU32 RuleSwatchU32(const MaterialRules::Rule& r) {
+	if (r.Name.empty() || r.Name == "default") return IM_COL32(80, 80, 86, 255);
+	const int cr = (int)(std::clamp(r.Tint[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+	const int cg = (int)(std::clamp(r.Tint[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+	const int cb = (int)(std::clamp(r.Tint[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+	return IM_COL32(cr, cg, cb, 255);
+}
+
+ImVec4 RuleSwatchVec4(const MaterialRules::Rule& r) {
+	if (r.Name.empty() || r.Name == "default") return ImVec4(0.32f, 0.32f, 0.35f, 1.0f);
+	return ImVec4(std::clamp(r.Tint[0], 0.0f, 1.0f), std::clamp(r.Tint[1], 0.0f, 1.0f), std::clamp(r.Tint[2], 0.0f, 1.0f), 1.0f);
+}
+
+void DrawColorSwatchInline(ImU32 col, float size = 12.0f) {
+	const ImVec2 p = ImGui::GetCursorScreenPos();
+	const float yOff = (ImGui::GetTextLineHeight() - size) * 0.5f;
+	ImGui::Dummy(ImVec2(size, ImGui::GetTextLineHeight()));
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	if (dl) {
+		dl->AddRectFilled(ImVec2(p.x, p.y + yOff), ImVec2(p.x + size, p.y + yOff + size), col, 2.0f);
+		dl->AddRect(ImVec2(p.x, p.y + yOff), ImVec2(p.x + size, p.y + yOff + size), IM_COL32(25, 25, 25, 220), 2.0f);
+	}
+}
+
+bool DrawClassCombo(const char* comboId, std::string& selectedClass, float width) {
+	const std::vector<MaterialRules::Rule> classes = MaterialEditorBridge::ListMaterialClasses();
+	MaterialRules::Rule curRule;
+	if (!MaterialEditorBridge::FindClassRule(selectedClass, curRule)) {
+		curRule.Name = selectedClass.empty() ? "default" : selectedClass;
+	}
+
+	bool changed = false;
+	DrawColorSwatchInline(RuleSwatchU32(curRule), 13.0f);
+	ImGui::SameLine(0.0f, 6.0f);
+	if (width != 0.0f) ImGui::SetNextItemWidth(width);
+	const char* preview = curRule.Name.empty() ? "default" : curRule.Name.c_str();
+	if (ImGui::BeginCombo(comboId, preview, ImGuiComboFlags_HeightLarge)) {
+		ImGui::SetNextItemWidth(-1.0f);
+		ImGui::InputTextWithHint("##cls_flt", "Filter classes...", S.classFilter, sizeof(S.classFilter));
+		ImGui::Separator();
+
+		for (size_t i = 0; i < classes.size(); ++i) {
+			const MaterialRules::Rule& c = classes[i];
+			if (c.Name.compare(0, 3, "ed_") == 0) continue; // hide auto-hashed one-offs from class picker
+			if (S.classFilter[0] && !ContainsNoCase(c.Name.c_str(), S.classFilter)) continue;
+
+			const bool isSel = (ToLower(selectedClass) == ToLower(c.Name));
+			ImGui::PushID((int)i);
+			DrawColorSwatchInline(RuleSwatchU32(c), 11.0f);
+			ImGui::SameLine(0.0f, 6.0f);
+			if (ImGui::Selectable(c.Name.c_str(), isSel)) {
+				selectedClass = c.Name;
+				changed = true;
+			}
+			if (ImGui::IsItemHovered()) {
+				static const char* const kM[] = { "guess", "mask", "full", "off" };
+				const char* ms = (c.Metal >= 0 && c.Metal <= 3) ? kM[c.Metal] : "guess";
+				if (c.Name == "default") {
+					ImGui::SetTooltip("default: no material rule (vanilla / global fallback)");
+				} else if (c.RoughMin >= 0.0f) {
+					ImGui::SetTooltip("%s: metal=%s (%.2f)  rough=%.2f-%.2f  refl=%.2f%s",
+						c.Name.c_str(), ms, c.Strength, c.RoughMin, c.RoughMax, c.Reflections,
+						c.ReplaceAuthored ? "  authored=replace" : "");
+				} else {
+					ImGui::SetTooltip("%s: metal=%s (%.2f)  rough=global  refl=%.2f",
+						c.Name.c_str(), ms, c.Strength, c.Reflections);
+				}
+			}
+			if (isSel) ImGui::SetItemDefaultFocus();
+			ImGui::PopID();
+		}
+		ImGui::EndCombo();
+	}
+	return changed;
+}
+
+void EnterPaintMode() {
+	S.useEquippedWeapon = false;
+	S.picking = false;
+	S.paintMode = true;
+	S.pickSkipFrames = 2;
+	S.menuHiddenForPick = true;
+	S.hover.valid = false;
+	S.lastHoverMs = 0.0;
+	S.prevKeyV = (GetAsyncKeyState('V') & 0x8000) != 0;
+	S.prevKeyZ = (GetAsyncKeyState('Z') & 0x8000) != 0;
+	S.prevKeyEsc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+	if (S.autoDebugViewOnPaint) {
+		S.debugViewBeforePaint = IsMaterialDebugViewOn();
+		S.paintRestoresDebugView = !S.debugViewBeforePaint;
+		if (!S.debugViewBeforePaint) SetMaterialDebugView(true);
+	} else {
+		S.paintRestoresDebugView = false;
+	}
+}
+
+void ExitPaintMode() {
+	S.paintMode = false;
+	S.menuHiddenForPick = false;
+	S.hover.valid = false;
+	if (S.paintRestoresDebugView) {
+		SetMaterialDebugView(S.debugViewBeforePaint);
+		S.paintRestoresDebugView = false;
+	}
+	if (!S.stagedWrites.empty()) {
+		char msg[160];
+		snprintf(msg, sizeof(msg), "Paint Mode closed - %zu staged change%s still live (Save or Discard in Material Rules tab)",
+			S.stagedWrites.size(), S.stagedWrites.size() == 1 ? "" : "s");
+		SetStatus(msg, false, 8000.0);
+	}
+	S.loadedPartKey.clear();
+}
+
 void ApplyRuleToTargets(const MaterialRules::Rule& rule) {
 	if (!S.ruleLivePreview) return;
-	if (S.applyAllParts) {
+	if (S.assignScope == AssignScope::MeshTexture && S.selectedPartIdx >= 0 && S.selectedPartIdx < (int)S.parts.size()) {
+		const TargetPart& tp = S.parts[S.selectedPartIdx];
+		if (tp.hasRealMeshName) {
+			ApplyTrackedLiveMesh(tp.meshName, tp.normDiffuse, rule, nullptr);
+		} else {
+			ApplyTrackedLiveTex(tp.normDiffuse, rule, nullptr);
+		}
+	} else if (S.assignScope == AssignScope::AllObjectParts || S.applyAllParts) {
+		std::unordered_set<std::string> done;
 		for (const TargetPart& tp : S.parts) {
-			MaterialEditorBridge::SetLiveRuleOverride(tp.normDiffuse, rule);
-			S.liveRulePaths.insert(tp.normDiffuse);
+			if (done.insert(tp.normDiffuse).second)
+				ApplyTrackedLiveTex(tp.normDiffuse, rule, nullptr);
 		}
 	} else if (S.selectedPartIdx >= 0 && S.selectedPartIdx < (int)S.parts.size()) {
-		const std::string& path = S.parts[S.selectedPartIdx].normDiffuse;
-		MaterialEditorBridge::SetLiveRuleOverride(path, rule);
-		S.liveRulePaths.insert(path);
+		ApplyTrackedLiveTex(S.parts[S.selectedPartIdx].normDiffuse, rule, nullptr);
 	}
 	S.ruleHasOverride = true;
 }
@@ -1420,7 +2133,7 @@ void DrawOverwriteConfirmationModal() {
 	if (!ImGui::BeginPopupModal("Confirm Overwrite##mat_ed_overwrite", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
 	if (S.modal.isRuleSave) {
-		ImGui::TextWrapped("An explicit 'file' material rule for this texture already exists in:");
+		ImGui::TextWrapped("An explicit material rule for this texture already exists in:");
 		ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "%s", S.modal.targetPath.c_str());
 		ImGui::Spacing();
 		ImGui::TextWrapped("Texture: %s", S.modal.pendingNormPath.c_str());
@@ -1443,15 +2156,13 @@ void DrawOverwriteConfirmationModal() {
 	ImGui::Spacing();
 
 	if (ImGui::Button("Overwrite", ImVec2(120.0f, 0.0f))) {
-		if (S.modal.isRuleSave) WriteRuleToMaterialsTxt(S.modal.pendingNormPath, S.modal.pendingRule, false);
-		else WriteRmaosToDiskAndHotReload(S.modal.pendingNormPath, S.modal.targetPath, S.modal.pendingRmaosParams, false);
+		WriteRmaosToDiskAndHotReload(S.modal.pendingNormPath, S.modal.targetPath, S.modal.pendingRmaosParams, false);
 		ImGui::CloseCurrentPopup();
 	}
 	if (S.modal.hasLooseFileOnDisk) {
 		ImGui::SameLine();
 		if (ImGui::Button("Backup (.bak) & Overwrite", ImVec2(190.0f, 0.0f))) {
-			if (S.modal.isRuleSave) WriteRuleToMaterialsTxt(S.modal.pendingNormPath, S.modal.pendingRule, true);
-			else WriteRmaosToDiskAndHotReload(S.modal.pendingNormPath, S.modal.targetPath, S.modal.pendingRmaosParams, true);
+			WriteRmaosToDiskAndHotReload(S.modal.pendingNormPath, S.modal.targetPath, S.modal.pendingRmaosParams, true);
 			ImGui::CloseCurrentPopup();
 		}
 	}
@@ -1514,6 +2225,25 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 	if (ImGui::SmallButton("Painted"))     applyPreset(0.90f, 0.05f, 0.22f, 0.72f, 0.2f, 0.05f, 1.0f, false);
 	ImGui::SameLine();
 	if (ImGui::SmallButton("Matte Wood"))  applyPreset(1.15f, 0.18f, 0.45f, 0.95f, 0.0f, 0.0f, 1.0f, false);
+
+	if (!S.editRule.Name.empty() && S.editRule.Name != "default") {
+		char seedBtn[96];
+		snprintf(seedBtn, sizeof(seedBtn), "Seed from Class (%s)##rm_seed", S.editRule.Name.c_str());
+		if (ImGui::SmallButton(seedBtn)) {
+			const float rMin = (S.editRule.RoughMin >= 0.0f) ? S.editRule.RoughMin : 0.20f;
+			const float rMax = (S.editRule.RoughMax >= 0.0f) ? S.editRule.RoughMax : 0.85f;
+			float mScale = 0.0f, mBias = 0.0f;
+			if (S.editRule.Metal == MaterialRules::MetalFull) {
+				mScale = 0.0f;
+				mBias = std::clamp(S.editRule.Strength, 0.0f, 1.0f);
+			} else if (S.editRule.Metal == MaterialRules::MetalMask || S.editRule.Metal == MaterialRules::MetalGuess) {
+				mScale = std::clamp(S.editRule.Strength, 0.0f, 1.0f);
+				mBias = 0.0f;
+			}
+			applyPreset(1.0f, 0.0f, rMin, rMax, mScale, mBias, 1.0f, false);
+			SetStatus("Seeded _rmaos grading from class '" + S.editRule.Name + "'");
+		}
+	}
 
 	ImGui::Spacing();
 	bool changed = false;
@@ -1584,6 +2314,76 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 	}
 }
 
+void DrawManagedUserRulesSection() {
+	if (!S.userRulesLoaded) RefreshUserRulesCache();
+	char hdr[96];
+	snprintf(hdr, sizeof(hdr), "Saved User Overrides (%zu) - VegasShaders.materials.user.txt###mr_usermgr", S.userRules.size());
+	if (!ImGui::CollapsingHeader(hdr)) return;
+
+	ImGui::TextDisabled("File: %s", MaterialEditorBridge::UserMaterialsFilePath().c_str());
+	ImGui::SetNextItemWidth(220.0f);
+	ImGui::InputTextWithHint("##usr_flt", "Filter overrides...", S.userRuleFilter, sizeof(S.userRuleFilter));
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Reload from Disk##usr_rel")) {
+		MaterialEditorBridge::ReloadMaterialRulesFromDisk();
+		RefreshUserRulesCache();
+		S.loadedPartKey.clear();
+		SetStatus("Reloaded VegasShaders.materials.txt + user overrides from disk.");
+	}
+
+	if (S.userRules.empty()) {
+		ImGui::TextDisabled("No user material overrides saved yet.");
+		return;
+	}
+
+	int deleteLine = -1;
+	const float tableH = (std::min)(210.0f, 30.0f + (float)S.userRules.size() * 23.0f);
+	if (ImGui::BeginTable("##usr_rules_tbl", 4,
+		ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+		ImVec2(0.0f, tableH))) {
+		ImGui::TableSetupScrollFreeze(0, 1);
+		ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 52.0f);
+		ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+		ImGui::TableSetupColumn("Class", ImGuiTableColumnFlags_WidthFixed, 105.0f);
+		ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 28.0f);
+		ImGui::TableHeadersRow();
+
+		for (size_t i = 0; i < S.userRules.size(); ++i) {
+			const UserRuleEntry& e = S.userRules[i];
+			if (S.userRuleFilter[0] &&
+				!ContainsNoCase(e.kind.c_str(), S.userRuleFilter) &&
+				!ContainsNoCase(e.target.c_str(), S.userRuleFilter) &&
+				!ContainsNoCase(e.className.c_str(), S.userRuleFilter)) {
+				continue;
+			}
+			ImGui::TableNextRow();
+			ImGui::PushID((int)i);
+			ImGui::TableSetColumnIndex(0);
+			ImGui::TextUnformatted(e.kind.c_str());
+			ImGui::TableSetColumnIndex(1);
+			ImGui::TextUnformatted(e.target.c_str());
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.rawLine.c_str());
+			ImGui::TableSetColumnIndex(2);
+			if (e.kind != "class") {
+				MaterialRules::Rule cr;
+				if (MaterialEditorBridge::FindClassRule(e.className, cr)) {
+					DrawColorSwatchInline(RuleSwatchU32(cr), 10.0f);
+					ImGui::SameLine(0.0f, 4.0f);
+				}
+			}
+			ImGui::TextUnformatted(e.className.c_str());
+			ImGui::TableSetColumnIndex(3);
+			if (ImGui::SmallButton("X")) deleteLine = e.lineIdx;
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove this rule and reload");
+			ImGui::PopID();
+		}
+		ImGui::EndTable();
+	}
+	if (deleteLine >= 0) {
+		DeleteUserRuleLine(deleteLine);
+	}
+}
+
 void DrawMaterialRulesTab(const TargetPart& part) {
 	if (TheShaderManager && TheShaderManager->Shaders.PBR && !TheShaderManager->Shaders.PBR->MaterialRulesSettings.Enabled) {
 		ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "[Shaders.PBR.MaterialRules] Enabled is OFF.");
@@ -1594,137 +2394,295 @@ void DrawMaterialRulesTab(const TargetPart& part) {
 		}
 	}
 
-	ImGui::TextDisabled("Active class: %s%s",
-		S.editRule.Name.empty() ? "default" : S.editRule.Name.c_str(),
-		S.ruleHasOverride ? " (Live Preview)" : (S.ruleIsFile ? " (Explicit file rule)" : " (Inherited rule)"));
+	// 1. Active surface status + match trace + _rmaos override warning
+	DrawColorSwatchInline(RuleSwatchU32(S.editRule), 13.0f);
+	ImGui::SameLine(0.0f, 6.0f);
+	ImGui::Text("Active class: %s", S.editRule.Name.empty() ? "default" : S.editRule.Name.c_str());
+	ImGui::SameLine();
+	ImGui::TextDisabled("(%s)", S.matchInfo.matchDesc.empty() ? "unknown" : S.matchInfo.matchDesc.c_str());
 
-	bool changed = false;
-	if (ImGui::Checkbox("Live Preview in Viewport##mr_live", &S.ruleLivePreview)) {
-		if (!S.ruleLivePreview) {
-			for (const std::string& p : S.liveRulePaths) MaterialEditorBridge::ClearLiveRuleOverride(p);
-			S.liveRulePaths.clear();
-			S.ruleHasOverride = false;
-		} else {
-			ApplyRuleToTargets(S.editRule);
+	if (S.rmaosStatus.hasLoose || S.rmaosStatus.hasBsa) {
+		ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.28f, 1.0f),
+			"Note: _rmaos.dds is active (%s) and overrides MaterialRules rough/metal when RMAOS is on.",
+			FileNameOf(S.rmaosStatus.activeFile).c_str());
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Open _rmaos Tab")) S.requestSelectRmaosTab = true;
+	}
+
+	// Staged Paint Mode changes banner
+	if (!S.stagedWrites.empty()) {
+		ImGui::Spacing();
+		ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%zu staged assignment%s live in viewport:",
+			S.stagedWrites.size(), S.stagedWrites.size() == 1 ? "" : "s");
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Save All##mr_st_save")) SaveAllStagedWrites();
+		ImGui::SameLine();
+		if (!S.paintUndo.empty()) {
+			if (ImGui::SmallButton("Undo##mr_st_undo")) UndoLastPaintStroke();
+			ImGui::SameLine();
+		}
+		if (ImGui::SmallButton("Discard All##mr_st_disc")) {
+			ClearAllTrackedLiveRules();
+			SetStatus("Discarded all staged live assignments.");
 		}
 	}
 
-	static const char* const kMetalItems[] = { "guess (colour/env)", "mask (_m / guess)", "full (always metal)", "off (never metal)" };
-	int metalIdx = (int)S.editRule.Metal;
-	if (ImGui::Combo("Metal Mode##mr_metal", &metalIdx, kMetalItems, IM_ARRAYSIZE(kMetalItems))) {
-		S.editRule.Metal = (MaterialRules::Metal)metalIdx;
-		changed = true;
-	}
-	if (S.editRule.Metal != MaterialRules::MetalOff) {
-		changed |= ImGui::SliderFloat("Metal Strength##mr_str", &S.editRule.Strength, 0.0f, 1.0f, "%.2f");
-	}
-
-	bool hasRough = (S.editRule.RoughMin >= 0.0f && S.editRule.RoughMax >= 0.0f);
-	if (ImGui::Checkbox("Override Roughness Range##mr_hr", &hasRough)) {
-		if (hasRough) { S.editRule.RoughMin = 0.25f; S.editRule.RoughMax = 0.55f; }
-		else          { S.editRule.RoughMin = -1.0f; S.editRule.RoughMax = -1.0f; }
-		changed = true;
-	}
-	if (hasRough) {
-		changed |= ImGui::SliderFloat("Roughness Min##mr_rmin", &S.editRule.RoughMin, 0.02f, 1.00f, "%.2f");
-		changed |= ImGui::SliderFloat("Roughness Max##mr_rmax", &S.editRule.RoughMax, 0.02f, 1.00f, "%.2f");
-		if (S.editRule.RoughMin > S.editRule.RoughMax) S.editRule.RoughMax = S.editRule.RoughMin;
-	}
-
-	changed |= ImGui::SliderFloat("Reflections##mr_refl", &S.editRule.Reflections, 0.00f, 2.00f, "%.2f");
-
-	int authoredIdx = S.editRule.ReplaceAuthored ? 1 : 0;
-	static const char* const kAuthored[] = { "keep (respect normal alpha/gloss)", "replace (force rule roughness)" };
-	if (ImGui::Combo("Authored Specular##mr_auth", &authoredIdx, kAuthored, IM_ARRAYSIZE(kAuthored))) {
-		S.editRule.ReplaceAuthored = (authoredIdx == 1);
-		changed = true;
-	}
-
-	static const char* const kSss[] = { "none", "leaf", "cloth", "wax", "marble", "snow", "flesh", "plastic" };
-	int sssIdx = std::clamp(S.editRule.Sss, 0, 7);
-	if (ImGui::Combo("Subsurface (SSS)##mr_sss", &sssIdx, kSss, IM_ARRAYSIZE(kSss))) {
-		S.editRule.Sss = sssIdx;
-		changed = true;
-	}
-
-	if (changed) {
-		S.ruleDirty = true;
-		ApplyRuleToTargets(S.editRule);
-	}
-
+	// 2. Quick Assign Existing Material Class
 	ImGui::Spacing();
-	if (ImGui::Button("Revert Live Rule##mr_rev")) {
-		for (const std::string& p : S.liveRulePaths) MaterialEditorBridge::ClearLiveRuleOverride(p);
-		S.liveRulePaths.clear();
-		MaterialRules::MeshSignals sig = {};
-		sig.HasEnvMap = part.hasEnvMap;
-		sig.HasEnvMask = !part.normEnvMask.empty() || part.envMaskD3D != nullptr;
-		sig.EnvMapScale = part.envMapScale;
-		sig.HasSpecular = part.hasSpecular;
-		sig.HasMaterial = true;
-		sig.Glossiness = part.glossiness;
-		sig.SpecularLuma = part.hasSpecular ? 0.5f : 0.0f;
-		MaterialEditorBridge::QueryRule(part.normDiffuse, part.meshName.c_str(), S.editRule, S.ruleIsFile, S.ruleHasOverride, &sig);
-		S.ruleDirty = false;
-		SetStatus("Reverted live material rule.");
+	ImGui::Separator();
+	ImGui::TextUnformatted("Assign Material Class (update-safe: saves to VegasShaders.materials.user.txt):");
+
+	if (S.brushClassName.empty()) S.brushClassName = "metal";
+	ImGui::TextUnformatted("Class:");
+	ImGui::SameLine();
+	DrawClassCombo("##mr_assign_cls", S.brushClassName, 190.0f);
+
+	static const char* const kScopes[] = {
+		"This Texture (file)",
+		"All Parts of Object (files)",
+		"This Texture's Folder (folder final)",
+		"This Mesh + Texture Only (mesh)"
+	};
+	int scopeIdx = (int)S.assignScope;
+	ImGui::SameLine();
+	ImGui::SetNextItemWidth(220.0f);
+	if (ImGui::Combo("##mr_scope", &scopeIdx, kScopes, IM_ARRAYSIZE(kScopes))) {
+		S.assignScope = (AssignScope)scopeIdx;
+	}
+
+	// Preview line showing exact target that will be written
+	const std::string folderPrefix = FolderOfTexture(part.normDiffuse);
+	if (S.assignScope == AssignScope::Texture) {
+		ImGui::TextDisabled("Rule: file %s %s", MaterialRules::QuoteToken(part.normDiffuse).c_str(), S.brushClassName.c_str());
+	} else if (S.assignScope == AssignScope::AllObjectParts) {
+		std::unordered_set<std::string> uniq;
+		for (const TargetPart& tp : S.parts) uniq.insert(tp.normDiffuse);
+		ImGui::TextDisabled("Rule: %zu unique texture%s on %s -> %s", uniq.size(), uniq.size() == 1 ? "" : "s", S.objectLabel.c_str(), S.brushClassName.c_str());
+	} else if (S.assignScope == AssignScope::FolderFinal) {
+		if (folderPrefix.empty()) ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.35f, 1.0f), "Texture is in root textures\\; select a subfolder texture for folder scope.");
+		else ImGui::TextDisabled("Rule: folder %s %s final", MaterialRules::QuoteToken(folderPrefix).c_str(), S.brushClassName.c_str());
+	} else if (S.assignScope == AssignScope::MeshTexture) {
+		if (!part.hasRealMeshName) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "Mesh has no NIF node name; will fall back to texture rule.");
+		else ImGui::TextDisabled("Rule: mesh %s %s %s", MaterialRules::QuoteToken(part.meshName).c_str(), MaterialRules::QuoteToken(part.normDiffuse).c_str(), S.brushClassName.c_str());
+	}
+
+	if (ImGui::Button("Preview Class Live##mr_prev_cls")) {
+		MaterialRules::Rule clsRule;
+		if (MaterialEditorBridge::FindClassRule(S.brushClassName, clsRule)) {
+			S.editRule = clsRule;
+			const bool wasLive = S.ruleLivePreview;
+			S.ruleLivePreview = true;
+			ApplyRuleToTargets(clsRule);
+			S.ruleLivePreview = wasLive;
+			S.loadedPartKey.clear();
+			SetStatus("Live preview: " + clsRule.Name);
+		}
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Save Rule to VegasShaders.materials.txt##mr_save")) {
-		const std::string matFile = MaterialEditorBridge::MaterialsFilePath();
-		const bool alreadyExists = MaterialsTxtHasFileRule(matFile, part.normDiffuse);
-		if (alreadyExists) {
-			S.modal = ModalState();
-			S.modal.openRequested = true;
-			S.modal.isRuleSave = true;
-			S.modal.targetPath = matFile;
-			S.modal.hasLooseFileOnDisk = true;
-			S.modal.pendingNormPath = part.normDiffuse;
-			S.modal.pendingRule = S.editRule;
+	if (ImGui::Button("Assign & Save##mr_assign_save")) {
+		MaterialRules::Rule clsRule;
+		if (!MaterialEditorBridge::FindClassRule(S.brushClassName, clsRule)) {
+			SetStatus("Unknown class: " + S.brushClassName, true);
 		} else {
-			if (WriteRuleToMaterialsTxt(part.normDiffuse, S.editRule, false) && S.applyAllParts) {
+			std::vector<PendingRuleWrite> batch;
+			if (S.assignScope == AssignScope::Texture) {
+				batch.push_back({ PendingRuleWrite::Kind::FileRule, {}, part.normDiffuse, clsRule.Name, {} });
+			} else if (S.assignScope == AssignScope::AllObjectParts) {
+				std::unordered_set<std::string> uniq;
 				for (const TargetPart& tp : S.parts) {
-					if (tp.normDiffuse != part.normDiffuse && S.liveRulePaths.count(tp.normDiffuse)) {
-						MaterialEditorBridge::ClearLiveRuleOverride(tp.normDiffuse);
-						S.liveRulePaths.erase(tp.normDiffuse);
-					}
+					if (uniq.insert(tp.normDiffuse).second)
+						batch.push_back({ PendingRuleWrite::Kind::FileRule, {}, tp.normDiffuse, clsRule.Name, {} });
 				}
+			} else if (S.assignScope == AssignScope::FolderFinal) {
+				if (folderPrefix.empty()) {
+					SetStatus("Cannot assign top-level textures\\ folder.", true);
+				} else {
+					batch.push_back({ PendingRuleWrite::Kind::FolderRule, {}, folderPrefix, clsRule.Name, {} });
+				}
+			} else if (S.assignScope == AssignScope::MeshTexture) {
+				if (part.hasRealMeshName)
+					batch.push_back({ PendingRuleWrite::Kind::MeshRule, part.meshName, part.normDiffuse, clsRule.Name, {} });
+				else
+					batch.push_back({ PendingRuleWrite::Kind::FileRule, {}, part.normDiffuse, clsRule.Name, {} });
+			}
+			if (!batch.empty() && UpsertUserRulesBatch(batch, true)) {
+				SetStatus("Assigned '" + clsRule.Name + "' and saved to VegasShaders.materials.user.txt");
 			}
 		}
 	}
+	ImGui::SameLine();
+	if (ImGui::Button("Revert Live Previews##mr_rev")) {
+		ClearAllTrackedLiveRules();
+		SyncStateForSelectedPart();
+		SetStatus("Reverted live material previews.");
+	}
+
+	// 3. Fine-Tune / Create Custom Class (collapsible so quick assignment stays uncluttered)
+	ImGui::Spacing();
+	if (ImGui::CollapsingHeader("Custom Material Sliders / Create Named Class###mr_custom")) {
+		bool changed = false;
+		if (ImGui::Checkbox("Live Preview in Viewport##mr_live", &S.ruleLivePreview)) {
+			if (!S.ruleLivePreview) {
+				ClearAllTrackedLiveRules();
+			} else {
+				ApplyRuleToTargets(S.editRule);
+			}
+		}
+
+		ImGui::SetNextItemWidth(200.0f);
+		ImGui::InputTextWithHint("Custom Class Name##mr_cname", "blank = auto ed_<hash>", S.customClassName, sizeof(S.customClassName));
+
+		static const char* const kMetalItems[] = { "guess (colour/env)", "mask (_m / guess)", "full (always metal)", "off (never metal)" };
+		int metalIdx = (int)S.editRule.Metal;
+		if (ImGui::Combo("Metal Mode##mr_metal", &metalIdx, kMetalItems, IM_ARRAYSIZE(kMetalItems))) {
+			S.editRule.Metal = (MaterialRules::Metal)metalIdx;
+			changed = true;
+		}
+		if (S.editRule.Metal != MaterialRules::MetalOff) {
+			changed |= ImGui::SliderFloat("Metal Strength##mr_str", &S.editRule.Strength, 0.0f, 1.0f, "%.2f");
+		}
+
+		bool hasRough = (S.editRule.RoughMin >= 0.0f && S.editRule.RoughMax >= 0.0f);
+		if (ImGui::Checkbox("Override Roughness Range##mr_hr", &hasRough)) {
+			if (hasRough) { S.editRule.RoughMin = 0.25f; S.editRule.RoughMax = 0.55f; }
+			else          { S.editRule.RoughMin = -1.0f; S.editRule.RoughMax = -1.0f; }
+			changed = true;
+		}
+		if (hasRough) {
+			changed |= ImGui::SliderFloat("Roughness Min##mr_rmin", &S.editRule.RoughMin, 0.02f, 1.00f, "%.2f");
+			changed |= ImGui::SliderFloat("Roughness Max##mr_rmax", &S.editRule.RoughMax, 0.02f, 1.00f, "%.2f");
+			if (S.editRule.RoughMin > S.editRule.RoughMax) S.editRule.RoughMax = S.editRule.RoughMin;
+		}
+
+		changed |= ImGui::SliderFloat("Reflections##mr_refl", &S.editRule.Reflections, 0.00f, 2.00f, "%.2f");
+
+		int authoredIdx = S.editRule.ReplaceAuthored ? 1 : 0;
+		static const char* const kAuthored[] = { "keep (respect normal alpha/gloss)", "replace (force rule roughness)" };
+		if (ImGui::Combo("Authored Specular##mr_auth", &authoredIdx, kAuthored, IM_ARRAYSIZE(kAuthored))) {
+			S.editRule.ReplaceAuthored = (authoredIdx == 1);
+			changed = true;
+		}
+
+		static const char* const kSss[] = { "none", "leaf", "cloth", "wax", "marble", "snow", "flesh", "plastic" };
+		int sssIdx = std::clamp(S.editRule.Sss, 0, 7);
+		if (ImGui::Combo("Subsurface (SSS)##mr_sss", &sssIdx, kSss, IM_ARRAYSIZE(kSss))) {
+			S.editRule.Sss = sssIdx;
+			changed = true;
+		}
+
+		changed |= ImGui::ColorEdit3("Debug View Tint##mr_tint", S.editRule.Tint, ImGuiColorEditFlags_NoInputs);
+
+		if (changed) {
+			S.ruleDirty = true;
+			if (S.editRule.Name == "default") S.editRule.Name = "custom";
+			ApplyRuleToTargets(S.editRule);
+		}
+
+		ImGui::Spacing();
+		if (ImGui::Button("Save Custom Class & Assign##mr_save_custom")) {
+			std::string clsName = SanitizeClassName(S.customClassName);
+			if (clsName.empty()) {
+				char clsBuf[32];
+				snprintf(clsBuf, sizeof(clsBuf), "ed_%08x", Fnv1a32(part.normDiffuse));
+				clsName = clsBuf;
+			}
+			std::vector<PendingRuleWrite> batch;
+			PendingRuleWrite cw;
+			cw.kind = PendingRuleWrite::Kind::CustomClass;
+			cw.className = clsName;
+			cw.customRule = S.editRule;
+			cw.customRule.Name = clsName;
+			batch.push_back(std::move(cw));
+
+			if (S.assignScope == AssignScope::MeshTexture && part.hasRealMeshName) {
+				batch.push_back({ PendingRuleWrite::Kind::MeshRule, part.meshName, part.normDiffuse, clsName, {} });
+			} else if (S.assignScope == AssignScope::AllObjectParts) {
+				std::unordered_set<std::string> uniq;
+				for (const TargetPart& tp : S.parts) {
+					if (uniq.insert(tp.normDiffuse).second)
+						batch.push_back({ PendingRuleWrite::Kind::FileRule, {}, tp.normDiffuse, clsName, {} });
+				}
+			} else if (S.assignScope == AssignScope::FolderFinal && !folderPrefix.empty()) {
+				batch.push_back({ PendingRuleWrite::Kind::FolderRule, {}, folderPrefix, clsName, {} });
+			} else {
+				batch.push_back({ PendingRuleWrite::Kind::FileRule, {}, part.normDiffuse, clsName, {} });
+			}
+
+			if (UpsertUserRulesBatch(batch, true)) {
+				S.brushClassName = clsName;
+				SetStatus("Saved custom class '" + clsName + "' to VegasShaders.materials.user.txt");
+			}
+		}
+	}
+
+	// 4. Managed User Overrides List
+	ImGui::Spacing();
+	DrawManagedUserRulesSection();
 }
 
 void DrawEditorBody(bool insideFloating) {
-	if (S.useEquippedWeapon && !S.modal.openRequested && !ImGui::IsPopupOpen("Confirm Overwrite##mat_ed_overwrite"))
+	if (S.useEquippedWeapon && !S.modal.openRequested && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
 		RefreshEquippedWeapon(false);
 
-	// 1. Target Selection Row
-	if (ImGui::Checkbox("Select Equipped Weapon##mated_eq", &S.useEquippedWeapon)) {
+	// 1. Target Selection & Mode Row
+	if (ImGui::Checkbox("Equipped Weapon##mated_eq", &S.useEquippedWeapon)) {
 		if (S.useEquippedWeapon) {
 			S.picking = false;
+			if (S.paintMode) ExitPaintMode();
 			RefreshEquippedWeapon(true);
 		}
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Pick Object in Scene##mated_pick")) {
+	if (ImGui::Button("Pick Object##mated_pick")) {
 		S.useEquippedWeapon = false;
+		if (S.paintMode) ExitPaintMode();
 		S.picking = true;
 		S.pickSkipFrames = 2;
 		S.menuHiddenForPick = true;
 	}
 	ImGui::SameLine();
-	if (ImGui::SmallButton(insideFloating ? "Dock in Menu##mated_dock" : "Pop Out##mated_pop")) {
+	if (ImGui::Button("Paint Mode##mated_paint")) {
+		EnterPaintMode();
+	}
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("Enter interactive viewport brush mode: click meshes to assign material classes live,\nMiddle-click / Alt+Click for Eyedropper, Right-click / Ctrl+Z to Undo, V to toggle Material View.");
+	}
+	ImGui::SameLine();
+	const bool dbgOn = IsMaterialDebugViewOn();
+	if (dbgOn) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.34f, 1.0f));
+	if (ImGui::SmallButton(dbgOn ? "Material View: ON##mated_dbg" : "Material View: OFF##mated_dbg")) {
+		SetMaterialDebugView(!dbgOn);
+	}
+	if (dbgOn) ImGui::PopStyleColor();
+	ImGui::SameLine();
+	if (ImGui::SmallButton(insideFloating ? "Dock##mated_dock" : "Pop Out##mated_pop")) {
 		S.detachedWindow = !insideFloating;
 	}
 
 	if (S.parts.empty()) {
 		ImGui::Spacing();
 		ImGui::TextDisabled("%s", S.useEquippedWeapon
-			? "No equipped first-person weapon geometry found. Draw a weapon or click 'Pick Object in Scene'."
-			: "Check 'Select Equipped Weapon' or click 'Pick Object in Scene' to inspect and edit PBR materials.");
+			? "No equipped first-person weapon geometry found. Draw a weapon, click 'Pick Object', or open 'Paint Mode'."
+			: "Check 'Equipped Weapon', click 'Pick Object', or use 'Paint Mode' to assign & edit PBR materials.");
+		if (!S.stagedWrites.empty()) {
+			ImGui::Spacing();
+			ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%zu staged paint assignment%s live:", S.stagedWrites.size(), S.stagedWrites.size() == 1 ? "" : "s");
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Save All##mated_empty_save")) SaveAllStagedWrites();
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Discard##mated_empty_disc")) ClearAllTrackedLiveRules();
+		}
+		ImGui::Spacing();
+		DrawManagedUserRulesSection();
+		if (!S.statusMsg.empty() && NowMs() < S.statusUntilMs) {
+			ImGui::Spacing();
+			ImGui::TextColored(S.statusIsError ? ImVec4(1.0f, 0.4f, 0.35f, 1.0f) : ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
+				"%s", S.statusMsg.c_str());
+		}
 		return;
 	}
 
-	ImGui::Text("Target: %s (%d texture%s)", S.objectLabel.c_str(), (int)S.parts.size(), S.parts.size() == 1 ? "" : "s");
+	ImGui::Text("Target: %s (%d part%s)", S.objectLabel.c_str(), (int)S.parts.size(), S.parts.size() == 1 ? "" : "s");
 
 	// Part / texture dropdown
 	if (S.selectedPartIdx >= (int)S.parts.size()) S.selectedPartIdx = 0;
@@ -1753,29 +2711,29 @@ void DrawEditorBody(bool insideFloating) {
 			if (picked) {
 				S.selectedPartIdx = i;
 				S.loadedRmaosPath.clear();
+				S.loadedPartKey.clear();
 				SyncStateForSelectedPart();
 			}
 			if (isSel) ImGui::SetItemDefaultFocus();
 		}
 		ImGui::EndCombo();
 	}
+	SyncStateForSelectedPart();
 	const TargetPart& curPart = S.parts[S.selectedPartIdx];
-	ImGui::TextDisabled("Diffuse: %s", curPart.normDiffuse.c_str());
-
-	if (S.parts.size() > 1) {
-		ImGui::Checkbox("Apply live Material Rules to all parts of this object##mated_all", &S.applyAllParts);
-	}
+	ImGui::TextDisabled("Mesh: %s  |  Diffuse: %s", curPart.hasRealMeshName ? curPart.meshName.c_str() : "(unnamed)", curPart.normDiffuse.c_str());
 
 	ImGui::Spacing();
 	if (ImGui::BeginTabBar("##mated_tabs")) {
-		if (ImGui::BeginTabItem("_rmaos.dds Map Tuner & Saver")) {
-			S.editorTab = 0;
-			DrawRmaosTunerTab(curPart);
-			ImGui::EndTabItem();
-		}
-		if (ImGui::BeginTabItem("Material Rules (VegasShaders.materials.txt)")) {
+		const ImGuiTabItemFlags rmaosFlags = S.requestSelectRmaosTab ? ImGuiTabItemFlags_SetSelected : 0;
+		if (S.requestSelectRmaosTab) S.requestSelectRmaosTab = false;
+		if (ImGui::BeginTabItem("Material Rules (Assign & Edit)")) {
 			S.editorTab = 1;
 			DrawMaterialRulesTab(curPart);
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem("_rmaos.dds Map Tuner & Saver", nullptr, rmaosFlags)) {
+			S.editorTab = 0;
+			DrawRmaosTunerTab(curPart);
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
@@ -1785,6 +2743,162 @@ void DrawEditorBody(bool insideFloating) {
 		ImGui::Spacing();
 		ImGui::TextColored(S.statusIsError ? ImVec4(1.0f, 0.4f, 0.35f, 1.0f) : ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
 			"%s", S.statusMsg.c_str());
+	}
+}
+
+void DrawHoverInspectorCard(ImDrawList* dl, const ImGuiIO& io) {
+	if (!dl || !S.hover.valid || io.WantCaptureMouse) return;
+
+	const std::string cls = S.hover.matchInfo.rule.Name.empty() ? "default" : S.hover.matchInfo.rule.Name;
+	char line1[256], line2[256], line3[320], line4[256];
+	snprintf(line1, sizeof(line1), "Class: %s   (%.0f u)", cls.c_str(), S.hover.hitDist);
+	snprintf(line2, sizeof(line2), "Mesh:  %s", S.hover.hasRealMeshName ? S.hover.meshName.c_str() : "(unnamed)");
+	snprintf(line3, sizeof(line3), "Tex:   %s", S.hover.normDiffuse.c_str());
+	snprintf(line4, sizeof(line4), "Why:   %s", S.hover.matchInfo.matchDesc.c_str());
+	const char* line5 = S.hover.hasRmaos ? "Note:  _rmaos.dds active (overrides rule rough/metal)" : nullptr;
+
+	const float padX = 10.0f, padY = 7.0f, rowH = 16.0f;
+	float maxW = ImGui::CalcTextSize(line1).x + 18.0f;
+	maxW = (std::max)(maxW, ImGui::CalcTextSize(line2).x);
+	maxW = (std::max)(maxW, ImGui::CalcTextSize(line3).x);
+	maxW = (std::max)(maxW, ImGui::CalcTextSize(line4).x);
+	if (line5) maxW = (std::max)(maxW, ImGui::CalcTextSize(line5).x);
+	const float boxW = (std::min)(maxW + padX * 2.0f, io.DisplaySize.x - 24.0f);
+	const float boxH = padY * 2.0f + rowH * (line5 ? 5.0f : 4.0f);
+
+	float x = io.MousePos.x + 18.0f;
+	float y = io.MousePos.y + 18.0f;
+	if (x + boxW > io.DisplaySize.x - 10.0f) x = io.MousePos.x - boxW - 18.0f;
+	if (y + boxH > io.DisplaySize.y - 10.0f) y = io.MousePos.y - boxH - 18.0f;
+	x = std::clamp(x, 10.0f, (std::max)(10.0f, io.DisplaySize.x - boxW - 10.0f));
+	y = std::clamp(y, 10.0f, (std::max)(10.0f, io.DisplaySize.y - boxH - 10.0f));
+
+	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(12, 16, 22, 225), 5.0f);
+	dl->AddRect(ImVec2(x, y), ImVec2(x + boxW, y + boxH), IM_COL32(150, 185, 225, 200), 5.0f);
+
+	const ImU32 swCol = RuleSwatchU32(S.hover.matchInfo.rule);
+	dl->AddRectFilled(ImVec2(x + padX, y + padY + 2.0f), ImVec2(x + padX + 11.0f, y + padY + 13.0f), swCol, 2.0f);
+	dl->AddRect(ImVec2(x + padX, y + padY + 2.0f), ImVec2(x + padX + 11.0f, y + padY + 13.0f), IM_COL32(20, 20, 20, 220), 2.0f);
+	dl->AddText(ImVec2(x + padX + 16.0f, y + padY), IM_COL32(245, 248, 255, 255), line1);
+	dl->AddText(ImVec2(x + padX, y + padY + rowH * 1.0f), IM_COL32(215, 225, 238, 255), line2);
+	dl->AddText(ImVec2(x + padX, y + padY + rowH * 2.0f), IM_COL32(190, 205, 222, 255), line3);
+	dl->AddText(ImVec2(x + padX, y + padY + rowH * 3.0f), IM_COL32(175, 220, 185, 255), line4);
+	if (line5) {
+		dl->AddText(ImVec2(x + padX, y + padY + rowH * 4.0f), IM_COL32(255, 205, 80, 255), line5);
+	}
+}
+
+void DrawPaintModeOverlay() {
+	const ImGuiIO& io = ImGui::GetIO();
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+
+	// Floating bottom-center Paint Mode toolbar (never overlaps top-left Debug Key; real ImGui window so io.WantCaptureMouse blocks painting behind it)
+	const float barW = 780.0f;
+	ImGui::SetNextWindowPos(ImVec2((std::max)(14.0f, (io.DisplaySize.x - barW) * 0.5f), (std::max)(14.0f, io.DisplaySize.y - 122.0f)), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowBgAlpha(0.90f);
+	const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+	bool keepOpen = true;
+	if (ImGui::Begin("Material Paint & Inspect Mode###NVR_MatPaintBar", &keepOpen, flags)) {
+		ImGui::TextUnformatted("Brush:");
+		ImGui::SameLine();
+		DrawClassCombo("##paint_cls", S.brushClassName, 155.0f);
+
+		ImGui::SameLine();
+		ImGui::TextUnformatted("Scope:");
+		ImGui::SameLine();
+		static const char* const kPaintScopes[] = { "Texture (file)", "All Parts (files)", "Folder (final)", "Mesh + Tex (mesh)" };
+		int pScope = (int)S.paintScope;
+		ImGui::SetNextItemWidth(155.0f);
+		if (ImGui::Combo("##paint_scope", &pScope, kPaintScopes, IM_ARRAYSIZE(kPaintScopes))) {
+			S.paintScope = (AssignScope)pScope;
+		}
+
+		ImGui::SameLine();
+		const bool dbgOn = IsMaterialDebugViewOn();
+		if (dbgOn) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.34f, 1.0f));
+		if (ImGui::Button(dbgOn ? "Material View: ON (V)##p_dbg" : "Material View: OFF (V)##p_dbg")) {
+			SetMaterialDebugView(!dbgOn);
+			S.paintRestoresDebugView = false; // user explicitly chose state
+		}
+		if (dbgOn) ImGui::PopStyleColor();
+
+		// Row 2: Undo / Save / Discard / Done
+		char undoBtn[48], saveBtn[64];
+		snprintf(undoBtn, sizeof(undoBtn), "Undo (%zu)##p_undo", S.paintUndo.size());
+		snprintf(saveBtn, sizeof(saveBtn), "Save All (%zu)##p_save", S.stagedWrites.size());
+		if (ImGui::Button(undoBtn)) UndoLastPaintStroke();
+		ImGui::SameLine();
+		if (ImGui::Button(saveBtn)) SaveAllStagedWrites();
+		ImGui::SameLine();
+		if (ImGui::Button("Discard All##p_disc")) {
+			ClearAllTrackedLiveRules();
+			SetStatus("Discarded all staged paint changes.");
+		}
+		ImGui::SameLine();
+		ImGui::Checkbox("Auto Material View##p_autodbg", &S.autoDebugViewOnPaint);
+		ImGui::SameLine();
+		if (ImGui::Button("Done (ESC)##p_done")) keepOpen = false;
+
+		ImGui::TextDisabled("LMB: Paint  |  MMB or Alt+LMB: Eyedropper  |  RMB or Ctrl+Z: Undo  |  V: Material View  |  ESC: Done");
+		if (!S.statusMsg.empty() && NowMs() < S.statusUntilMs) {
+			ImGui::TextColored(S.statusIsError ? ImVec4(1.0f, 0.4f, 0.35f, 1.0f) : ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
+				"%s", S.statusMsg.c_str());
+		}
+	}
+	ImGui::End();
+
+	DWORD fgPid = 0;
+	if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
+	const bool appFocused = (fgPid == GetCurrentProcessId());
+	const bool keyV = appFocused && ((GetAsyncKeyState('V') & 0x8000) != 0);
+	const bool keyZ = appFocused && ((GetAsyncKeyState('Z') & 0x8000) != 0);
+	const bool keyEsc = appFocused && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
+	const bool ctrlHeld = appFocused && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+	const bool altHeld = appFocused && ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+	const bool popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+
+	if (!keepOpen || (keyEsc && !S.prevKeyEsc && !io.WantTextInput && !popupOpen)) {
+		S.prevKeyEsc = keyEsc;
+		ExitPaintMode();
+		return;
+	}
+	if (!io.WantTextInput && !popupOpen) {
+		if (keyV && !S.prevKeyV) {
+			SetMaterialDebugView(!IsMaterialDebugViewOn());
+			S.paintRestoresDebugView = false;
+		}
+		if (ctrlHeld && keyZ && !S.prevKeyZ) {
+			UndoLastPaintStroke();
+		}
+	}
+	S.prevKeyV = keyV;
+	S.prevKeyZ = keyZ;
+	S.prevKeyEsc = keyEsc;
+
+	// Crosshair ring tinted with the active brush class color
+	if (dl && !io.WantCaptureMouse) {
+		MaterialRules::Rule brushRule;
+		MaterialEditorBridge::FindClassRule(S.brushClassName, brushRule);
+		const ImU32 ringCol = RuleSwatchU32(brushRule);
+		dl->AddCircle(io.MousePos, 10.0f, IM_COL32(12, 14, 18, 230), 24, 3.0f);
+		dl->AddCircle(io.MousePos, 10.0f, ringCol, 24, 1.8f);
+	}
+
+	UpdateHoverInspector(false);
+	DrawHoverInspectorCard(dl, io);
+
+	if (S.pickSkipFrames > 0) {
+		S.pickSkipFrames--;
+		return;
+	}
+	if (!io.WantCaptureMouse) {
+		if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) || (altHeld && ImGui::IsMouseClicked(ImGuiMouseButton_Left))) {
+			if (!EyedropperUnderCursor()) S.pickFailMsgUntilMs = NowMs() + 1500.0;
+		} else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+			if (!PaintObjectUnderCursor()) S.pickFailMsgUntilMs = NowMs() + 1500.0;
+		} else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+			if (!UndoLastPaintStroke()) SetStatus("Nothing to undo (press ESC to exit Paint Mode).");
+		}
 	}
 }
 
@@ -1811,52 +2925,49 @@ void DrawDebugLegend() {
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
 	if (!dl) return;
 
-	struct LegendItem { const char* label; ImU32 color; };
-	static const LegendItem kItems[] = {
-		{ "building",     IM_COL32(153, 153, 153, 255) },
-		{ "wood",         IM_COL32(153,  89,  26, 255) },
-		{ "masonry",      IM_COL32(191, 179, 166, 255) },
-		{ "rock",         IM_COL32(115, 115, 102, 255) },
-		{ "ground",       IM_COL32(140, 102,  51, 255) },
-		{ "plant",        IM_COL32( 26, 204,  26, 255) },
-		{ "furniture",    IM_COL32(179, 128,  77, 255) },
-		{ "clutter",      IM_COL32(255, 255,  77, 255) },
-		{ "clothing",     IM_COL32(204,  51, 204, 255) },
-		{ "leather",      IM_COL32(128,  64,  26, 255) },
-		{ "soft",         IM_COL32(255, 153, 204, 255) },
-		{ "creature",     IM_COL32(230, 153, 128, 255) },
-		{ "metal",        IM_COL32(102, 179, 255, 255) },
-		{ "envmetal",     IM_COL32( 26, 230, 230, 255) },
-		{ "paintedmetal", IM_COL32( 51, 217, 179, 255) },
-		{ "corrugated",   IM_COL32(128, 166, 204, 255) },
-		{ "rustymetal",   IM_COL32(179,  89,  26, 255) },
-		{ "chrome",       IM_COL32(255, 255, 255, 255) },
-		{ "gun",          IM_COL32(255,  26,  26, 255) },
-		{ "glass",        IM_COL32(153, 255, 255, 255) },
-		{ "sign",         IM_COL32(255,   0, 255, 255) },
-	};
-	constexpr int kCols = 3;
-	constexpr int kRows = 7;
+	const uint32_t rev = MaterialRules::MaterialRevision();
+	if (S.legendRevision != rev) {
+		S.legendRevision = rev;
+		S.legendItems.clear();
+		const std::vector<MaterialRules::Rule> all = MaterialEditorBridge::ListMaterialClasses();
+		S.legendItems.reserve(all.size());
+		for (const MaterialRules::Rule& r : all) {
+			if (r.Name.empty() || r.Name == "default") continue;
+			if (r.Name.compare(0, 3, "ed_") == 0) continue;
+			S.legendItems.push_back({ r.Name, RuleSwatchU32(r) });
+		}
+	}
+	if (S.legendItems.empty()) return;
+
+	const int cols = (S.legendItems.size() > 24) ? 4 : 3;
+	const int rows = ((int)S.legendItems.size() + cols - 1) / cols;
 	constexpr float kPadX = 10.0f, kPadY = 8.0f, kHeaderH = 20.0f;
-	constexpr float kColW = 112.0f, kRowH = 16.0f;
+	constexpr float kColW = 116.0f, kRowH = 16.0f;
 	const float x0 = 14.0f, y0 = 14.0f;
-	const float w = kPadX * 2.0f + kColW * kCols;
-	const float h = kPadY * 2.0f + kHeaderH + kRowH * kRows;
+	const float w = kPadX * 2.0f + kColW * (float)cols;
+	const float h = kPadY * 2.0f + kHeaderH + kRowH * (float)rows;
 	dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(12, 16, 22, 205), 5.0f);
 	dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), IM_COL32(130, 165, 210, 180), 5.0f);
 	dl->AddText(ImVec2(x0 + kPadX, y0 + kPadY), IM_COL32(235, 240, 248, 255), "MaterialRules Debug Key");
-	for (int i = 0; i < (int)(sizeof(kItems) / sizeof(kItems[0])); ++i) {
-		const int col = i / kRows;
-		const int row = i % kRows;
-		const float ix = x0 + kPadX + col * kColW;
-		const float iy = y0 + kPadY + kHeaderH + row * kRowH;
-		dl->AddRectFilled(ImVec2(ix, iy + 2.0f), ImVec2(ix + 10.0f, iy + 12.0f), kItems[i].color, 2.0f);
+	for (int i = 0; i < (int)S.legendItems.size(); ++i) {
+		const int col = i / rows;
+		const int row = i % rows;
+		const float ix = x0 + kPadX + (float)col * kColW;
+		const float iy = y0 + kPadY + kHeaderH + (float)row * kRowH;
+		dl->AddRectFilled(ImVec2(ix, iy + 2.0f), ImVec2(ix + 10.0f, iy + 12.0f), S.legendItems[i].color, 2.0f);
 		dl->AddRect(ImVec2(ix, iy + 2.0f), ImVec2(ix + 10.0f, iy + 12.0f), IM_COL32(20, 20, 20, 200), 2.0f);
-		dl->AddText(ImVec2(ix + 15.0f, iy), IM_COL32(230, 234, 240, 255), kItems[i].label);
+		dl->PushClipRect(ImVec2(ix + 14.0f, iy), ImVec2(ix + kColW - 4.0f, iy + kRowH), true);
+		dl->AddText(ImVec2(ix + 15.0f, iy), IM_COL32(230, 234, 240, 255), S.legendItems[i].label.c_str());
+		dl->PopClipRect();
 	}
 }
 
 void DrawOverlayAndFloating() {
+	if (S.paintMode) {
+		DrawPaintModeOverlay();
+		return;
+	}
+
 	if (S.picking) {
 		ImDrawList* dl = ImGui::GetForegroundDrawList();
 		const ImGuiIO& io = ImGui::GetIO();
@@ -1871,12 +2982,15 @@ void DrawOverlayAndFloating() {
 			IM_COL32(235, 195, 95, 220), 6.0f);
 		dl->AddText(ImVec2(cx - sz.x * 0.5f, 24.0f), IM_COL32(245, 232, 185, 255), banner);
 
-		// Crosshair highlight at cursor
+		// Crosshair highlight + live hover inspector at cursor
 		dl->AddCircle(io.MousePos, 9.0f, IM_COL32(245, 210, 100, 230), 20, 1.5f);
+		UpdateHoverInspector(false);
+		DrawHoverInspectorCard(dl, io);
 
 		if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
 			S.picking = false;
 			S.menuHiddenForPick = false;
+			S.hover.valid = false;
 			return;
 		}
 		if (S.pickSkipFrames > 0) {
@@ -1887,6 +3001,7 @@ void DrawOverlayAndFloating() {
 			if (TryPickSceneObjectUnderCursor()) {
 				S.picking = false;
 				S.menuHiddenForPick = false;
+				S.hover.valid = false;
 				SyncStateForSelectedPart();
 				SetStatus("Picked object: " + S.objectLabel);
 			} else {
@@ -1897,7 +3012,7 @@ void DrawOverlayAndFloating() {
 	}
 
 	if (S.detachedWindow) {
-		ImGui::SetNextWindowSize(ImVec2(480.0f, 520.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(520.0f, 560.0f), ImGuiCond_FirstUseEver);
 		bool open = true;
 		if (ImGui::Begin("PBR Material & Map Editor###NVR_MaterialEditor", &open)) {
 			DrawEditorBody(true);
@@ -1910,11 +3025,22 @@ void DrawOverlayAndFloating() {
 }
 
 bool IsPicking() {
-	return S.picking;
+	return S.picking || S.paintMode;
 }
 
 bool IsDetached() {
 	return S.detachedWindow;
+}
+
+void OnOverlayClosed() {
+	if (S.paintMode) {
+		ExitPaintMode();
+	}
+	if (S.picking) {
+		S.picking = false;
+		S.menuHiddenForPick = false;
+		S.hover.valid = false;
+	}
 }
 
 void OnDeviceLost() {

@@ -17,8 +17,10 @@
 #   keyword  <word in the file name> <class> [not=<word>,<word>]
 #   pathword <word in a directory segment> <class> [not=<word>,<word>]
 #   file     <full texture path> <class>
+#   mesh     <mesh name> <full texture path|*> <class>   per-mesh override (quote names/paths with spaces); highest priority
 #   strip    <folder>   look through one folder level (e.g. "strip textures\nvdlc01")
-# First match wins: file, final folder, keyword, folder, pathword, fallback folder, then live mesh/shader refinement.
+# First match wins: mesh, file, final folder, keyword, folder, pathword, fallback folder, then live mesh/shader refinement.
+# Custom in-game assignments are saved to VegasShaders.materials.user.txt (loaded on top of this file; safe across VS updates).
 
 # ---- classes --------------------------------------------------------------------------------------------------------
 class gun           metal=mask  strength=0.72  rough=0.25-0.60 reflections=0.65 tint=1,0.1,0.1     authored=replace
