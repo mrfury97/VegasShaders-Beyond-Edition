@@ -5,6 +5,7 @@
 #include "imgui_impl_win32.h"
 #include "GpuProfiler.h"
 #include "TestTools.h"
+#include "LiveStudioBridge.h"
 #include "PixelInspector.h"	// UNOFFICIAL 2026-10-26 (debugging tool)
 #include "MaterialEditor.h"
 #include "MenuSkin.h"
@@ -33,6 +34,7 @@
 #include "DeferredLamps.h"
 #include "DeferredSkin.h"
 #include "DeferredFirstPerson.h"
+#include <mutex>
 #include "ManyLamps.h"
 #include "NewGrass.h"
 #include "Upscaler.h"
@@ -219,9 +221,12 @@ void ImGuiManager::TestShowMenu(const char* Section, bool ShowTests) {
 }
 #endif
 
+static bool StudioVirtualInputActive();
+
 // A cursor outside the window (left on another monitor before alt-tab) is moved to the window's centre, so the menu has a
-// usable mouse position from its first frame.
+// usable mouse position from its first frame. Skipped when Live Studio virtual input is active so we never jerk the desktop mouse.
 static void BringCursorIntoWindow() {
+	if (StudioVirtualInputActive()) return;
 	const HWND window = TheRenderManager->m_kWndFocus;
 	RECT client;
 	POINT screen;
@@ -326,7 +331,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 		DeepProbe::OnGameExit();	// UNOFFICIAL 2026-11-28: live mode's final report (the writer gets at most 1 s)
 	}
 
-	if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) SetOverlayVisible(false);
+	if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE && !StudioVirtualInputActive()) SetOverlayVisible(false);
 
 	if (gOverlay.open) {
 		if (msg == WM_SYSKEYDOWN && wParam == VK_MENU) return TRUE;	// Alt must not open the window's system menu
@@ -397,6 +402,7 @@ void ImGuiManager::Initialize() {
 }
 
 static void ReleaseDeviceResources(bool shutdown) {
+	LiveStudioBridge::OnDeviceLost();
 	if (!shutdown) {
 		DistantLandTerrain::OnDeviceLost();
 		DistantLandProto::ReleaseDefaultPool();
@@ -681,10 +687,268 @@ static bool FollowDeviceState() {
 	return state == D3D_OK;
 }
 
+#if NVR_TEST_TOOLS
+namespace StudioUi {
+	struct WidgetRec {
+		std::string label;
+		std::string kind;
+		std::string window;
+		float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+	};
+	struct WindowRec {
+		std::string name;
+		float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+		bool collapsed = false;
+	};
+	struct KeyEv {
+		int vk = 0;
+		bool down = false;
+	};
+	static std::mutex              gMutex;
+	static std::string             gPendingText;
+	static bool                    gPendingOverlayChange = false;
+	static bool                    gPendingOverlayOpen = false;
+	static std::string             gPendingPage;
+	static bool                    gRevealOnce = false;
+	static bool                    gPinnedOpen = false;
+	static bool                    gVirtualActive = false;
+	static bool                    gHasMousePos = false;
+	static float                   gMouseX = 0.0f, gMouseY = 0.0f;
+	static int                     gMouseButtons = 0;
+	static float                   gPendingWheel = 0.0f;
+	static std::vector<KeyEv>      gPendingKeys;
+	static std::vector<WidgetRec>  gFrameWidgets;
+	static std::vector<WidgetRec>  gLastWidgets;
+	static std::vector<WindowRec>  gLastWindows;
+	static bool                    gMenuVisible = false;
+	static float                   gDisplayW = 0.0f, gDisplayH = 0.0f;
+
+	static std::string EscJson(const std::string& s) {
+		std::string o;
+		o.reserve(s.size() + 8);
+		for (unsigned char c : s) {
+			if (c == '"') o += "\\\"";
+			else if (c == '\\') o += "\\\\";
+			else if (c == '\n') o += "\\n";
+			else if (c == '\r') o += "\\r";
+			else if (c == '\t') o += "\\t";
+			else if (c >= 32) o.push_back((char)c);
+		}
+		return o;
+	}
+
+	static void SnapshotAfterDraw() {
+		std::vector<WindowRec> wins;
+		if (ImGuiContext* ctx = ImGui::GetCurrentContext()) {
+			for (int i = 0; i < ctx->Windows.Size; ++i) {
+				ImGuiWindow* w = ctx->Windows[i];
+				if (!w || !w->Active || w->Hidden) continue;
+				if (w->Flags & ImGuiWindowFlags_Tooltip) continue;
+				if (w->Size.x <= 1.0f || w->Size.y <= 1.0f) continue;
+				wins.push_back({ w->Name ? w->Name : "", w->Pos.x, w->Pos.y, w->Size.x, w->Size.y, w->Collapsed });
+			}
+		}
+		const ImGuiIO& io = ImGui::GetIO();
+		std::lock_guard<std::mutex> lk(gMutex);
+		gLastWidgets = gFrameWidgets;
+		gLastWindows = std::move(wins);
+		gMenuVisible = ImGuiManager::IsVisible();
+		gDisplayW = io.DisplaySize.x;
+		gDisplayH = io.DisplaySize.y;
+	}
+}
+static bool StudioVirtualInputActive() {
+	std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+	return StudioUi::gVirtualActive || StudioUi::gPinnedOpen;
+}
+#else
+static bool StudioVirtualInputActive() { return false; }
+#endif
+
+void ImGuiManager::StudioSetOverlay(bool open, const char* page) {
+#if NVR_TEST_TOOLS
+	std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+	StudioUi::gPendingOverlayChange = true;
+	StudioUi::gPendingOverlayOpen = open;
+	StudioUi::gPendingPage = page ? page : "";
+	StudioUi::gPinnedOpen = open;
+#else
+	(void)open; (void)page;
+#endif
+}
+
+void ImGuiManager::StudioInjectText(const char* utf8) {
+#if NVR_TEST_TOOLS
+	if (!utf8 || !utf8[0]) return;
+	std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+	StudioUi::gPendingText += utf8;
+#else
+	(void)utf8;
+#endif
+}
+
+void ImGuiManager::StudioFeedMouse(float x, float y, int hasPos, int buttonMask, float wheelDelta, int active) {
+#if NVR_TEST_TOOLS
+	std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+	StudioUi::gVirtualActive = (active != 0);
+	if (hasPos) {
+		StudioUi::gHasMousePos = true;
+		StudioUi::gMouseX = x;
+		StudioUi::gMouseY = y;
+	}
+	if (buttonMask >= 0) StudioUi::gMouseButtons = buttonMask;
+	if (wheelDelta != 0.0f) StudioUi::gPendingWheel += wheelDelta;
+#else
+	(void)x; (void)y; (void)hasPos; (void)buttonMask; (void)wheelDelta; (void)active;
+#endif
+}
+
+void ImGuiManager::StudioFeedKey(int vk, int down) {
+#if NVR_TEST_TOOLS
+	if (vk <= 0 || vk >= 256) return;
+	std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+	StudioUi::gVirtualActive = true;
+	StudioUi::gPendingKeys.push_back({ vk, down != 0 });
+#else
+	(void)vk; (void)down;
+#endif
+}
+
+void ImGuiManager::StudioRecordWidgetRect(const char* label, const char* kind, float x, float y, float w, float h) {
+#if NVR_TEST_TOOLS
+	if (!label || !label[0] || w <= 0.5f || h <= 0.5f) return;
+	ImGuiWindow* win = ImGui::GetCurrentWindowRead();
+	std::string cleanLabel(label);
+	const size_t hashPos = cleanLabel.find("##");
+	if (hashPos != std::string::npos) cleanLabel.erase(hashPos);
+	if (cleanLabel.empty()) cleanLabel = label;
+	StudioUi::gFrameWidgets.push_back({
+		std::move(cleanLabel),
+		kind ? kind : "widget",
+		(win && win->Name) ? win->Name : "",
+		x, y, w, h
+	});
+#else
+	(void)label; (void)kind; (void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
+void ImGuiManager::StudioRecordWidget(const char* label, const char* kind) {
+#if NVR_TEST_TOOLS
+	if (!label || !label[0]) return;
+	const ImVec2 mn = ImGui::GetItemRectMin();
+	const ImVec2 mx = ImGui::GetItemRectMax();
+	StudioRecordWidgetRect(label, kind, mn.x, mn.y, mx.x - mn.x, mx.y - mn.y);
+#else
+	(void)label; (void)kind;
+#endif
+}
+
+void ImGuiManager::StudioGetUiTreeJson(char* out, size_t cap) {
+	if (!out || cap == 0) return;
+#if NVR_TEST_TOOLS
+	std::vector<StudioUi::WindowRec> wins;
+	std::vector<StudioUi::WidgetRec> widgets;
+	bool open = false;
+	float dw = 0.0f, dh = 0.0f;
+	{
+		std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+		wins = StudioUi::gLastWindows;
+		widgets = StudioUi::gLastWidgets;
+		open = StudioUi::gMenuVisible;
+		dw = StudioUi::gDisplayW;
+		dh = StudioUi::gDisplayH;
+	}
+	const size_t limit = cap > 96u ? (cap - 96u) : 0u;
+	bool truncated = false;
+	std::string j;
+	j.reserve((std::min)(cap, (size_t)8192));
+	char hdr[160];
+	snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"open\":%s,\"picking\":%s,\"display\":[%.0f,%.0f],\"windows\":[",
+		open ? "true" : "false", MaterialEditor::IsPicking() ? "true" : "false", dw, dh);
+	j += hdr;
+	for (size_t i = 0; i < wins.size(); ++i) {
+		char buf[160];
+		std::string item = "{\"name\":\"";
+		item += StudioUi::EscJson(wins[i].name);
+		item += "\",";
+		snprintf(buf, sizeof(buf), "\"rect\":[%.1f,%.1f,%.1f,%.1f],\"collapsed\":%s}",
+			wins[i].x, wins[i].y, wins[i].w, wins[i].h, wins[i].collapsed ? "true" : "false");
+		item += buf;
+		if (j.size() + item.size() + 32u > limit) { truncated = true; break; }
+		if (i) j += ',';
+		j += item;
+	}
+	j += "],\"widgets\":[";
+	for (size_t i = 0; i < widgets.size(); ++i) {
+		char buf[160];
+		std::string item = "{\"label\":\"";
+		item += StudioUi::EscJson(widgets[i].label);
+		item += "\",\"kind\":\""; item += StudioUi::EscJson(widgets[i].kind);
+		item += "\",\"window\":\""; item += StudioUi::EscJson(widgets[i].window); item += "\",";
+		snprintf(buf, sizeof(buf), "\"rect\":[%.1f,%.1f,%.1f,%.1f]}",
+			widgets[i].x, widgets[i].y, widgets[i].w, widgets[i].h);
+		item += buf;
+		if (j.size() + item.size() + 32u > limit) { truncated = true; break; }
+		if (i) j += ',';
+		j += item;
+	}
+	j += truncated ? "],\"truncated\":true}" : "],\"truncated\":false}";
+	const size_t n = (std::min)(j.size(), cap - 1u);
+	memcpy(out, j.data(), n);
+	out[n] = '\0';
+#else
+	snprintf(out, cap, "{\"open\":false,\"windows\":[],\"widgets\":[]}");
+#endif
+}
+
 void ImGuiManager::NewFrame() {
 	SessionLog::StageScope stage("the settings menu (input)");	// 2026-11-04 (CRASH lines)
 	if (!gOverlay.ready) Initialize();
 	if (!gOverlay.ready || !FollowDeviceState()) return;
+
+#if NVR_TEST_TOOLS
+	bool studioVActive = false, studioHasPos = false;
+	float studioMX = 0.0f, studioMY = 0.0f, studioWheel = 0.0f;
+	int studioButtons = 0;
+	std::vector<StudioUi::KeyEv> studioKeys;
+	{
+		bool doOverlay = false, wantOpen = false;
+		std::string wantPage, injectUtf8;
+		{
+			std::lock_guard<std::mutex> lk(StudioUi::gMutex);
+			if (StudioUi::gPendingOverlayChange) {
+				doOverlay = true;
+				wantOpen = StudioUi::gPendingOverlayOpen;
+				wantPage = std::move(StudioUi::gPendingPage);
+				StudioUi::gPendingOverlayChange = false;
+			}
+			if (!StudioUi::gPendingText.empty()) {
+				injectUtf8 = std::move(StudioUi::gPendingText);
+				StudioUi::gPendingText.clear();
+			}
+			studioVActive = StudioUi::gVirtualActive;
+			studioHasPos = StudioUi::gHasMousePos;
+			studioMX = StudioUi::gMouseX;
+			studioMY = StudioUi::gMouseY;
+			studioButtons = StudioUi::gMouseButtons;
+			studioWheel = StudioUi::gPendingWheel;
+			StudioUi::gPendingWheel = 0.0f;
+			studioKeys.swap(StudioUi::gPendingKeys);
+		}
+		if (doOverlay) {
+			SetOverlayVisible(wantOpen);
+			if (wantOpen && !wantPage.empty()) {
+				gMenu.page = wantPage;
+				gMenu.revealPage = true;
+				StudioUi::gRevealOnce = true;
+			}
+		}
+		if (!injectUtf8.empty() && gOverlay.open) {
+			ImGui::GetIO().AddInputCharactersUTF8(injectUtf8.c_str());
+		}
+	}
+#endif
 
 	// A game menu (inventory, Pip-Boy, ...) takes over from ours
 	if (gOverlay.open && !InterfaceManager->IsActive(Menu::MenuType::kMenuType_None)) SetOverlayVisible(false);
@@ -699,10 +963,29 @@ void ImGuiManager::NewFrame() {
 
 	ImGui_ImplDX9_NewFrame();
 	BackendNewFrame();
-	if (gOverlay.open) FeedCursorPosition();
+	if (gOverlay.open) {
+#if NVR_TEST_TOOLS
+		if (studioVActive) {
+			ImGuiIO& io = ImGui::GetIO();
+			io.AddFocusEvent(true);
+			if (studioHasPos) io.AddMousePosEvent(studioMX, studioMY);
+			for (int b = 0; b < 3; ++b) io.AddMouseButtonEvent(b, (studioButtons & (1 << b)) != 0);
+			if (studioWheel != 0.0f) io.AddMouseWheelEvent(0.0f, studioWheel);
+			for (const auto& ke : studioKeys) {
+				const ImGuiKey ik = ImGuiKeyFor(ke.vk);
+				if (ik != ImGuiKey_None) io.AddKeyEvent(ik, ke.down);
+			}
+		} else {
+			FeedCursorPosition();
+			FeedMouseAndStepKeys();
+		}
+#else
+		FeedCursorPosition();
+		FeedMouseAndStepKeys();
+#endif
+	}
 
 	ImGui::NewFrame();
-	if (gOverlay.open) FeedMouseAndStepKeys();
 }
 
 static void DrawMenuFrame();
@@ -746,7 +1029,13 @@ static bool LeanImGuiSkip(ImDrawData* drawData) {
 void ImGuiManager::Render() {
 	SessionLog::StageScope stage("the settings menu (drawing)");	// 2026-11-04 (CRASH lines)
 	if (!gOverlay.ready || gOverlay.deviceLost) return;
+#if NVR_TEST_TOOLS
+	StudioUi::gFrameWidgets.clear();
+#endif
 	DrawMenuFrame();
+#if NVR_TEST_TOOLS
+	StudioUi::SnapshotAfterDraw();
+#endif
 	ImGui::EndFrame();
 	ImGui::Render();
 	if (LeanHooks::On && LeanImGuiSkip(ImGui::GetDrawData())) return;	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): see above
@@ -943,6 +1232,7 @@ static void DrawSaveButton(bool unsaved) {
 		ImGui::PushStyleColor(ImGuiCol_ButtonActive, kWarnAmber);
 	}
 	if (ImGui::Button("Save##menubar")) SaveSettingsNow();
+	ImGuiManager::StudioRecordWidget("Save", "button");
 	if (unsaved) ImGui::PopStyleColor(3);
 	if (ImGui::IsItemHovered()) ImGui::SetTooltip(unsaved ? "Save the changed settings to VegasShaders.toml" : "Nothing changed since the last save");
 }

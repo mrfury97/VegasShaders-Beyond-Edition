@@ -19,4 +19,12 @@ public:
 	// with Developer options (test rules + [Main.Menu.Developer] DevOnly; not a row of a simple view, which every player sees), 2 Internal
 	// (its Internal list: never shown). Needs only the settings to be loaded, not the menu.
 	static int		SettingLevel(const char* section, const char* key, const char* description);
+	// UNOFFICIAL 2026-12-26 (FNV Live Engine Studio, TEST builds only; no-ops in Release builds):
+	static void		StudioSetOverlay(bool open, const char* page = nullptr);
+	static void		StudioInjectText(const char* utf8);
+	static void		StudioFeedMouse(float x, float y, int hasPos, int buttonMask, float wheelDelta, int active);
+	static void		StudioFeedKey(int vk, int down);
+	static void		StudioRecordWidget(const char* label, const char* kind);
+	static void		StudioRecordWidgetRect(const char* label, const char* kind, float x, float y, float w, float h);
+	static void		StudioGetUiTreeJson(char* out, size_t cap);
 };

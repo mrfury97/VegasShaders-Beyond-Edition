@@ -60,6 +60,42 @@ namespace MaterialEditor {
 	void DrawPanel();
 	void DrawOverlayAndFloating();
 	void DrawDebugLegend();
+	struct RaycastHit {
+		bool        hit = false;
+		std::string meshName;
+		bool        hasRealMeshName = false;
+		std::string normDiffuse;
+		float       dist = 0.0f;
+		float       hitPos[3] = {};
+		float       boundCenter[3] = {};
+		float       boundRadius = 0.0f;
+		uint32_t    refFormId = 0u;
+		MaterialEditorBridge::RuleMatchInfo ruleInfo;
+		bool        hasRmaos = false;
+		bool        hasSpecular = false;
+		bool        hasEnvMap = false;
+		float       envMapScale = 0.0f;
+		float       glossiness = 0.0f;
+	};
+
+	struct SceneObjectInfo {
+		uint32_t    refFormId = 0u;
+		std::string meshName;
+		std::string normDiffuse;
+		float       worldPos[3] = {};
+		float       radius = 0.0f;
+		float       dist = 0.0f;
+		bool        onscreen = false;
+		float       screenRect[4] = {};
+		std::string matClass;
+		std::string matWhy;
+		bool        hasRmaos = false;
+	};
+
+	bool RaycastScreen(float screenX, float screenY, RaycastHit& out);
+	std::vector<SceneObjectInfo> QuerySceneObjects(float maxRadius, const char* filter, bool onscreenOnly, int maxResults);
+	bool ComputeFramePose(const char* target, float distOverride, float yawDeg, float pitchDeg, float outCamPos[3], float outCamRotDeg[2], std::string& outMatchedName);
+
 	bool IsPicking();
 	bool IsDetached();
 	void OnOverlayClosed();

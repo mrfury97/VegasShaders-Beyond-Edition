@@ -1,6 +1,8 @@
 #include "MaterialEditor.h"
 #include "EyeMesh.h"
 #include "DdsTranscode.h"
+#include "GpuDrivenWorld.h"
+#include "ImGuiManager.h"
 #include "MenuWidgets.h"
 #include "Paths.h"
 #include "imgui.h"
@@ -1646,14 +1648,21 @@ void RaycastSceneNode(NiAVObject* obj, const NiPoint3& orig, const NiPoint3& dir
 	}
 }
 
-bool RaycastUnderCursor(NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& outDist, bool logPick) {
+bool RaycastAtScreenPos(float screenX, float screenY, NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& outDist, NiPoint3* outHitPos, bool logPick) {
 	outHitGeo = nullptr;
 	outWorldRoot = nullptr;
 	outDist = 0.0f;
 	NiCamera* cam = WorldSceneGraph ? WorldSceneGraph->camera : nullptr;
 	if (!cam) return false;
 	const ImGuiIO& io = ImGui::GetIO();
-	if (io.DisplaySize.x <= 1.0f || io.DisplaySize.y <= 1.0f) return false;
+	float dispW = io.DisplaySize.x, dispH = io.DisplaySize.y;
+	if ((dispW <= 1.0f || dispH <= 1.0f) && TheRenderManager && TheRenderManager->device) {
+		D3DVIEWPORT9 vp = {};
+		if (SUCCEEDED(TheRenderManager->device->GetViewport(&vp)) && vp.Width > 1 && vp.Height > 1) {
+			dispW = (float)vp.Width; dispH = (float)vp.Height;
+		}
+	}
+	if (dispW <= 1.0f || dispH <= 1.0f) return false;
 
 	const NiMatrix33& axes = cam->m_worldTransform.rot;
 	const NiPoint3 fwd  = { axes.data[0][0], axes.data[1][0], axes.data[2][0] };
@@ -1661,8 +1670,8 @@ bool RaycastUnderCursor(NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& ou
 	const NiPoint3 side = { axes.data[0][2], axes.data[1][2], axes.data[2][2] };
 	const NiPoint3 orig = cam->m_worldTransform.pos;
 
-	const float ndcX = 2.0f * (io.MousePos.x / io.DisplaySize.x) - 1.0f;
-	const float ndcY = 1.0f - 2.0f * (io.MousePos.y / io.DisplaySize.y);
+	const float ndcX = 2.0f * (screenX / dispW) - 1.0f;
+	const float ndcY = 1.0f - 2.0f * (screenY / dispH);
 	const float width = cam->Frustum.Right - cam->Frustum.Left;
 	const float height = cam->Frustum.Top - cam->Frustum.Bottom;
 	const float sumX = cam->Frustum.Right + cam->Frustum.Left;
@@ -1708,14 +1717,24 @@ bool RaycastUnderCursor(NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& ou
 					hitGeo->m_pcName ? hitGeo->m_pcName : "?", named.normDiffuse.c_str(), hitT);
 		} else {
 			Logger::Log("Material editor pick: nothing under the cursor at %.0f,%.0f of %.0fx%.0f; camera %.0f %.0f %.0f, ray %.2f %.2f %.2f, frustum %.3f %.3f %.3f %.3f",
-				io.MousePos.x, io.MousePos.y, io.DisplaySize.x, io.DisplaySize.y, orig.x, orig.y, orig.z, dir.x, dir.y, dir.z,
+				screenX, screenY, dispW, dispH, orig.x, orig.y, orig.z, dir.x, dir.y, dir.z,
 				cam->Frustum.Left, cam->Frustum.Right, cam->Frustum.Top, cam->Frustum.Bottom);
 		}
 	}
 	if (!hitGeo) return false;
 	outHitGeo = hitGeo;
 	outDist = hitT;
+	if (outHitPos) {
+		outHitPos->x = orig.x + dir.x * hitT;
+		outHitPos->y = orig.y + dir.y * hitT;
+		outHitPos->z = orig.z + dir.z * hitT;
+	}
 	return true;
+}
+
+bool RaycastUnderCursor(NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& outDist, bool logPick) {
+	const ImGuiIO& io = ImGui::GetIO();
+	return RaycastAtScreenPos(io.MousePos.x, io.MousePos.y, outHitGeo, outWorldRoot, outDist, nullptr, logPick);
 }
 
 void SelectObjectFromHitGeometry(NiGeometry* hitGeo, NiNode* worldRoot, const TargetPart& hitPart) {
@@ -2632,6 +2651,7 @@ void DrawEditorBody(bool insideFloating) {
 			RefreshEquippedWeapon(true);
 		}
 	}
+	ImGuiManager::StudioRecordWidget("Equipped Weapon", "checkbox");
 	ImGui::SameLine();
 	if (ImGui::Button("Pick Object##mated_pick")) {
 		S.useEquippedWeapon = false;
@@ -2640,10 +2660,12 @@ void DrawEditorBody(bool insideFloating) {
 		S.pickSkipFrames = 2;
 		S.menuHiddenForPick = true;
 	}
+	ImGuiManager::StudioRecordWidget("Pick Object", "button");
 	ImGui::SameLine();
 	if (ImGui::Button("Paint Mode##mated_paint")) {
 		EnterPaintMode();
 	}
+	ImGuiManager::StudioRecordWidget("Paint Mode", "button");
 	if (ImGui::IsItemHovered()) {
 		ImGui::SetTooltip("Enter interactive viewport brush mode: click meshes to assign material classes live,\nMiddle-click / Alt+Click for Eyedropper, Right-click / Ctrl+Z to Undo, V to toggle Material View.");
 	}
@@ -2653,11 +2675,13 @@ void DrawEditorBody(bool insideFloating) {
 	if (ImGui::SmallButton(dbgOn ? "Material View: ON##mated_dbg" : "Material View: OFF##mated_dbg")) {
 		SetMaterialDebugView(!dbgOn);
 	}
+	ImGuiManager::StudioRecordWidget(dbgOn ? "Material View: ON" : "Material View: OFF", "button");
 	if (dbgOn) ImGui::PopStyleColor();
 	ImGui::SameLine();
 	if (ImGui::SmallButton(insideFloating ? "Dock##mated_dock" : "Pop Out##mated_pop")) {
 		S.detachedWindow = !insideFloating;
 	}
+	ImGuiManager::StudioRecordWidget(insideFloating ? "Dock" : "Pop Out", "button");
 
 	if (S.parts.empty()) {
 		ImGui::Spacing();
@@ -2827,17 +2851,22 @@ void DrawPaintModeOverlay() {
 		snprintf(undoBtn, sizeof(undoBtn), "Undo (%zu)##p_undo", S.paintUndo.size());
 		snprintf(saveBtn, sizeof(saveBtn), "Save All (%zu)##p_save", S.stagedWrites.size());
 		if (ImGui::Button(undoBtn)) UndoLastPaintStroke();
+		ImGuiManager::StudioRecordWidget("Undo", "button");
 		ImGui::SameLine();
 		if (ImGui::Button(saveBtn)) SaveAllStagedWrites();
+		ImGuiManager::StudioRecordWidget("Save All", "button");
 		ImGui::SameLine();
 		if (ImGui::Button("Discard All##p_disc")) {
 			ClearAllTrackedLiveRules();
 			SetStatus("Discarded all staged paint changes.");
 		}
+		ImGuiManager::StudioRecordWidget("Discard All", "button");
 		ImGui::SameLine();
 		ImGui::Checkbox("Auto Material View##p_autodbg", &S.autoDebugViewOnPaint);
+		ImGuiManager::StudioRecordWidget("Auto Material View", "checkbox");
 		ImGui::SameLine();
 		if (ImGui::Button("Done (ESC)##p_done")) keepOpen = false;
+		ImGuiManager::StudioRecordWidget("Done (ESC)", "button");
 
 		ImGui::TextDisabled("LMB: Paint  |  MMB or Alt+LMB: Eyedropper  |  RMB or Ctrl+Z: Undo  |  V: Material View  |  ESC: Done");
 		if (!S.statusMsg.empty() && NowMs() < S.statusUntilMs) {
@@ -3022,6 +3051,199 @@ void DrawOverlayAndFloating() {
 	}
 
 	DrawOverwriteConfirmationModal();
+}
+
+bool RaycastScreen(float screenX, float screenY, RaycastHit& out) {
+	out = RaycastHit();
+	NiGeometry* hitGeo = nullptr;
+	NiNode* root = nullptr;
+	float hitDist = 0.0f;
+	NiPoint3 hitPos = {};
+	if (!RaycastAtScreenPos(screenX, screenY, hitGeo, root, hitDist, &hitPos, false) || !hitGeo)
+		return false;
+	TargetPart part;
+	if (!ExtractPartFromGeometry(hitGeo, part)) return false;
+
+	out.hit = true;
+	out.meshName = part.meshName;
+	out.hasRealMeshName = part.hasRealMeshName;
+	out.normDiffuse = part.normDiffuse;
+	out.dist = hitDist;
+	out.hitPos[0] = hitPos.x; out.hitPos[1] = hitPos.y; out.hitPos[2] = hitPos.z;
+	if (hitGeo->m_kWorldBound) {
+		out.boundCenter[0] = hitGeo->m_kWorldBound->Center.x;
+		out.boundCenter[1] = hitGeo->m_kWorldBound->Center.y;
+		out.boundCenter[2] = hitGeo->m_kWorldBound->Center.z;
+		out.boundRadius = hitGeo->m_kWorldBound->Radius;
+	}
+	out.refFormId = GpuDrivenWorld::ResolveGeometryRefFid(hitGeo);
+	const MaterialRules::MeshSignals sig = BuildSignalsForPart(part);
+	MaterialEditorBridge::QueryRuleDetailed(part.normDiffuse, part.hasRealMeshName ? part.meshName.c_str() : nullptr, out.ruleInfo, &sig);
+	const MaterialEditorBridge::RmaosStatus rm = MaterialEditorBridge::QueryRmaos(part.normDiffuse);
+	out.hasRmaos = rm.hasLoose || rm.hasBsa;
+	out.hasSpecular = part.hasSpecular;
+	out.hasEnvMap = part.hasEnvMap;
+	out.envMapScale = part.envMapScale;
+	out.glossiness = part.glossiness;
+	return true;
+}
+
+static bool ProjectWorldBound(const NiCamera* cam, const NiPoint3& center, float radius, float dispW, float dispH, float outRect[4]) {
+	const NiMatrix33& axes = cam->m_worldTransform.rot;
+	const NiPoint3 fwd  = { axes.data[0][0], axes.data[1][0], axes.data[2][0] };
+	const NiPoint3 up   = { axes.data[0][1], axes.data[1][1], axes.data[2][1] };
+	const NiPoint3 side = { axes.data[0][2], axes.data[1][2], axes.data[2][2] };
+	const NiPoint3 d = {
+		center.x - cam->m_worldTransform.pos.x,
+		center.y - cam->m_worldTransform.pos.y,
+		center.z - cam->m_worldTransform.pos.z
+	};
+	const float z = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+	if (z <= 1.0f) return false;
+	const float x = d.x * side.x + d.y * side.y + d.z * side.z;
+	const float y = d.x * up.x + d.y * up.y + d.z * up.z;
+	const float w = cam->Frustum.Right - cam->Frustum.Left;
+	const float h = cam->Frustum.Top - cam->Frustum.Bottom;
+	if (fabsf(w) < 1e-5f || fabsf(h) < 1e-5f) return false;
+	const float sumX = cam->Frustum.Right + cam->Frustum.Left;
+	const float sumY = cam->Frustum.Top + cam->Frustum.Bottom;
+	const float ndcX = (2.0f * (x / z) - sumX) / w;
+	const float ndcY = (2.0f * (y / z) - sumY) / h;
+	const float sx = (ndcX * 0.5f + 0.5f) * dispW;
+	const float sy = (0.5f - ndcY * 0.5f) * dispH;
+	const float rx = (radius / z) / w * dispW;
+	const float ry = (radius / z) / h * dispH;
+	outRect[0] = sx - rx;
+	outRect[1] = sy - ry;
+	outRect[2] = rx * 2.0f;
+	outRect[3] = ry * 2.0f;
+	return (sx + rx >= 0.0f && sx - rx <= dispW && sy + ry >= 0.0f && sy - ry <= dispH);
+}
+
+std::vector<SceneObjectInfo> QuerySceneObjects(float maxRadius, const char* filter, bool onscreenOnly, int maxResults) {
+	std::vector<SceneObjectInfo> results;
+	NiCamera* cam = WorldSceneGraph ? WorldSceneGraph->camera : nullptr;
+	if (!cam || !WorldSceneGraph) return results;
+	if (maxRadius <= 0.0f) maxRadius = 2500.0f;
+	if (maxResults <= 0) maxResults = 60;
+	if (maxResults > 256) maxResults = 256;
+
+	float dispW = ImGui::GetIO().DisplaySize.x, dispH = ImGui::GetIO().DisplaySize.y;
+	if ((dispW <= 1.0f || dispH <= 1.0f) && TheRenderManager && TheRenderManager->device) {
+		D3DVIEWPORT9 vp = {};
+		if (SUCCEEDED(TheRenderManager->device->GetViewport(&vp)) && vp.Width > 1 && vp.Height > 1) {
+			dispW = (float)vp.Width; dispH = (float)vp.Height;
+		}
+	}
+	const NiPoint3 camPos = cam->m_worldTransform.pos;
+	const NiAVObject* fpRoot = Player ? Player->firstPersonNiNode : nullptr;
+	std::unordered_set<const void*> visited;
+
+	struct WalkCtx {
+		const NiCamera* cam;
+		const NiAVObject* fpRoot;
+		NiPoint3 camPos;
+		float maxRadius;
+		float dispW, dispH;
+		const char* filter;
+		bool onscreenOnly;
+		std::unordered_set<const void*>& visited;
+		std::vector<SceneObjectInfo>& out;
+	} ctx = { cam, fpRoot, camPos, maxRadius, dispW, dispH, filter, onscreenOnly, visited, results };
+
+	auto walk = [&](auto&& self, NiAVObject* obj, int depth) -> void {
+		if (!obj || depth > 48 || !ctx.visited.insert(obj).second) return;
+		if (obj == ctx.fpRoot || (obj->m_flags & NiAVObject::NiFlags::APP_CULLED)) return;
+		if (obj->IsGeometry()) {
+			NiGeometry* g = (NiGeometry*)obj;
+			if (!g->m_kWorldBound || g->m_kWorldBound->Radius <= 0.01f) return;
+			const NiPoint3 c = g->m_kWorldBound->Center;
+			const float dx = c.x - ctx.camPos.x, dy = c.y - ctx.camPos.y, dz = c.z - ctx.camPos.z;
+			const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+			if (dist > ctx.maxRadius) return;
+			TargetPart part;
+			if (!ExtractPartFromGeometry(g, part) || IsLodPart(part)) return;
+			const uint32_t fid = GpuDrivenWorld::ResolveGeometryRefFid(g);
+			if (ctx.filter && ctx.filter[0]) {
+				char fidHex[16];
+				snprintf(fidHex, sizeof(fidHex), "%08x", fid);
+				if (!ContainsNoCase(part.meshName.c_str(), ctx.filter) &&
+					!ContainsNoCase(part.normDiffuse.c_str(), ctx.filter) &&
+					!ContainsNoCase(fidHex, ctx.filter)) {
+					return;
+				}
+			}
+			float srect[4] = {};
+			const bool onScreen = ProjectWorldBound(ctx.cam, c, g->m_kWorldBound->Radius, ctx.dispW, ctx.dispH, srect);
+			if (ctx.onscreenOnly && !onScreen) return;
+			const MaterialRules::MeshSignals sig = BuildSignalsForPart(part);
+			MaterialEditorBridge::RuleMatchInfo info;
+			MaterialEditorBridge::QueryRuleDetailed(part.normDiffuse, part.hasRealMeshName ? part.meshName.c_str() : nullptr, info, &sig);
+			const MaterialEditorBridge::RmaosStatus rm = MaterialEditorBridge::QueryRmaos(part.normDiffuse);
+			SceneObjectInfo so;
+			so.refFormId = fid;
+			so.meshName = part.meshName;
+			so.normDiffuse = part.normDiffuse;
+			so.worldPos[0] = c.x; so.worldPos[1] = c.y; so.worldPos[2] = c.z;
+			so.radius = g->m_kWorldBound->Radius;
+			so.dist = dist;
+			so.onscreen = onScreen;
+			memcpy(so.screenRect, srect, sizeof(srect));
+			so.matClass = info.rule.Name.empty() ? "default" : info.rule.Name;
+			so.matWhy = info.matchDesc;
+			so.hasRmaos = rm.hasLoose || rm.hasBsa;
+			ctx.out.push_back(std::move(so));
+			return;
+		}
+		if (NiNode* node = obj->IsNiNode()) {
+			if (node->IsKindOf(NiSwitchNode::ms_RTTI)) {
+				const NiSwitchNode* sw = (const NiSwitchNode*)node;
+				if (sw->m_iIndex >= 0 && sw->m_iIndex < (SInt32)node->m_children.end && node->m_children.data)
+					self(self, node->m_children.data[sw->m_iIndex], depth + 1);
+				return;
+			}
+			if (node->m_children.data && node->m_children.end > 0) {
+				for (UInt16 i = 0; i < node->m_children.end; ++i)
+					self(self, node->m_children.data[i], depth + 1);
+			}
+		}
+	};
+	walk(walk, WorldSceneGraph, 0);
+
+	std::sort(results.begin(), results.end(), [](const SceneObjectInfo& a, const SceneObjectInfo& b) {
+		return a.dist < b.dist;
+	});
+	if ((int)results.size() > maxResults) results.resize((size_t)maxResults);
+	return results;
+}
+
+bool ComputeFramePose(const char* target, float distOverride, float yawDeg, float pitchDeg, float outCamPos[3], float outCamRotDeg[2], std::string& outMatchedName) {
+	if (!target || !target[0]) return false;
+	float tx = 0.0f, ty = 0.0f, tz = 0.0f, rad = 40.0f;
+	// Support literal "x,y,z" coordinate target
+	if (sscanf(target, "%f,%f,%f", &tx, &ty, &tz) == 3) {
+		outMatchedName = target;
+	} else {
+		const auto hits = QuerySceneObjects(12000.0f, target, false, 16);
+		if (hits.empty()) return false;
+		tx = hits[0].worldPos[0]; ty = hits[0].worldPos[1]; tz = hits[0].worldPos[2];
+		rad = (std::max)(hits[0].radius, 16.0f);
+		outMatchedName = hits[0].meshName;
+	}
+	const float dist = (distOverride > 1.0f) ? distOverride : std::clamp(rad * 2.4f, 90.0f, 900.0f);
+	const float yawRad = yawDeg * 0.0174532925f;
+	const float pitchRad = std::clamp(pitchDeg, -75.0f, 75.0f) * 0.0174532925f;
+	// FNV yaw (Z angle, degrees): 0 = +Y (North), 90 = +X (East). Place camera at -dir from target.
+	const float cosP = cosf(pitchRad);
+	const float dirX = sinf(yawRad) * cosP;
+	const float dirY = cosf(yawRad) * cosP;
+	const float dirZ = -sinf(pitchRad);
+	outCamPos[0] = tx - dirX * dist;
+	outCamPos[1] = ty - dirY * dist;
+	outCamPos[2] = tz - dirZ * dist;
+	outCamRotDeg[0] = pitchDeg; // X angle (pitch, positive = look down in FNV)
+	outCamRotDeg[1] = yawDeg;   // Z angle (yaw)
+	return true;
 }
 
 bool IsPicking() {

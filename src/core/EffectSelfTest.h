@@ -32,6 +32,7 @@
 #include <atomic>
 #include "EffectSelfTestCore.h"
 #include "SettingShots.h"	// UNOFFICIAL, TEST ONLY: the auto-test's A/B shots, started through the same link
+#include "LiveStudioBridge.h"	// UNOFFICIAL 2026-12-26: FNV Live Engine Studio cross-DLL bridge (TEST ONLY)
 
 namespace EffectSelfTest {
 
@@ -213,6 +214,10 @@ namespace EffectSelfTest {
 			// A shot list from the launcher (run_autotest.py --shots): the A/B shots instead of the neon self-test.
 			if (SettingShots::Requested()) { SettingShots::Request(LinkMessaging, LinkHandle); Logger::Log("SETTING SHOTS: the auto-test plugin asks for the shot list"); return; }
 			RemoteStart = true; Logger::Log("NEON SELF TEST: the auto-test plugin asks for a run"); return;
+		}
+		if (msg->type == LiveStudio::kLinkLiveStudio) {
+			LiveStudioBridge::HandleHandshake(msg->data, msg->dataLen);
+			return;
 		}
 		if (msg->type != kLinkSpot || msg->dataLen != sizeof(SpotInfo) || !msg->data) return;
 		SpotInfo* s = (SpotInfo*)msg->data;

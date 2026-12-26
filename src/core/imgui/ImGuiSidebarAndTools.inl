@@ -67,6 +67,7 @@ static void DrawLeafSection(const std::string& path, const std::string& name) {
 	ImGui::PushStyleColor(ImGuiCol_Text, shown ? ImGui::GetStyleColorVec4(ImGuiCol_Text) : MenuWidgets::MutedText(0.35f));
 	const std::string label = MenuSectionLabel(path, name);
 	if (ImGui::Selectable(label.c_str(), shown)) gMenu.page = path;
+	ImGuiManager::StudioRecordWidget(label.c_str(), "sidebar");
 	MenuWidgets::MarkLastItem(label.c_str(), SidebarMarked(path));	// 2026-11-25 (unsaved marks)
 	NoteRowRightClick(path);
 	if (shown && gMenu.revealPage) ImGui::SetScrollHereY(0.5f);	// test shots: the page's row in view
@@ -380,6 +381,7 @@ static bool DrawEffectGroupRow(const MenuLayout::Folder& folder, const std::vect
 	const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding;
 	const std::string label = folder.name + "###effectgroup" + folder.name;
 	const bool open = ImGui::TreeNodeEx(label.c_str(), flags);
+	ImGuiManager::StudioRecordWidget(folder.name.c_str(), "folder");
 	MenuWidgets::MarkLastItem(label.c_str(), marked);
 	if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) s_ctxFolder = folder.name;
 	if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
@@ -825,6 +827,12 @@ static void RenderSidebar() {
 	}
 	ImGui::PopStyleVar();
 	LayoutMenu();	// 2026-11-10: the right-click menu that rearranges the effects list
+#if NVR_TEST_TOOLS
+	if (StudioUi::gRevealOnce) {
+		gMenu.revealPage = false;
+		StudioUi::gRevealOnce = false;
+	}
+#endif
 }
 
 // ---- Drawn without the menu ----------------------------------------------------------------------------------------------

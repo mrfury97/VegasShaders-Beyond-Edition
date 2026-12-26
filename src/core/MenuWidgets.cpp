@@ -1,4 +1,5 @@
 #include "MenuWidgets.h"
+#include "ImGuiManager.h"
 #include "imgui_internal.h"	// ImLerp, RenderArrow, RenderTextEllipsis, FindRenderedTextEnd
 
 namespace MenuWidgets {
@@ -66,6 +67,7 @@ bool Toggle(const char* id, bool* on) {
 	const ImVec2 origin = ImGui::GetCursorScreenPos();
 
 	const bool clicked = ImGui::InvisibleButton(id, ImVec2(trackW, lineH));
+	ImGuiManager::StudioRecordWidget(id, "toggle");
 	if (clicked) *on = !*on;
 	const bool hot = ImGui::IsItemHovered();
 
@@ -113,6 +115,7 @@ bool GroupLabel(const char* text, bool forceOpen, bool marked) {
 		open = !open;
 		storage->SetInt(key, open ? 1 : 0);
 	}
+	ImGuiManager::StudioRecordWidget(text, "group");
 	ImGui::PopID();
 	const bool hot = ImGui::IsItemHovered();
 	const ImU32 col = ImGui::GetColorU32(hot ? ImGuiCol_Text : ImGuiCol_TextDisabled);
@@ -131,6 +134,7 @@ bool SubHeader(const char* label, bool defaultOpen, bool marked) {
 	if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
 	const bool open = ImGui::TreeNodeEx(label, flags);
+	ImGuiManager::StudioRecordWidget(label, "subheader");
 	MarkLastItem(label, marked);	// 2026-11-25 (unsaved marks)
 	ImGui::PopStyleColor();
 
@@ -192,7 +196,10 @@ float RowBegin(const char* name, float trailing, bool marked) {
 
 	ImGui::SameLine(0.0f, 0.0f);
 	ImGui::SetCursorPosX(startX + nameW);
-	return ImMax(ImGui::GetFontSize() * 4.0f, avail - nameW - trailing);
+	const float ctrlW = ImMax(ImGui::GetFontSize() * 4.0f, avail - nameW - trailing);
+	const ImVec2 ctrlAt = ImGui::GetCursorScreenPos();
+	ImGuiManager::StudioRecordWidgetRect(name, "setting_row", ctrlAt.x, ctrlAt.y, ctrlW, lineH);
+	return ctrlW;
 }
 
 bool RowLabelHovered() { return Row.nameHovered; }

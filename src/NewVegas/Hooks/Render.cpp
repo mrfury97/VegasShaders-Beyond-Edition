@@ -8389,6 +8389,7 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		SettingShots::Land::OnPicture(device, outputSurface);	// UNOFFICIAL 2026-10-30, test only: 'landflicker' (before Capture, which may end the shot)
 		ParityTest::Capture(ParityTest::Final, outputSurface);	// UNOFFICIAL 2026-11-14, test only: the parity self-test's 'final' point
 		SettingShots::Capture(outputSurface);	// UNOFFICIAL, test only
+		LiveStudioBridge::TickPreHud(device, outputSurface);	// UNOFFICIAL 2026-12-26: Live Engine Studio pre-HUD/G-buffer capture & anomaly watch
 #endif
 		ReShadeIntegration::RenderEffects(outputSurface);	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
 		if (HdrOutput::S.Active) {
@@ -8474,6 +8475,7 @@ void __fastcall RenderInterfaceHook(void* apThis, void*, void* apCuller, bool ab
 	ImGuiManager::Render();
 #if NVR_TEST_TOOLS
 	SettingShots::CaptureMenu();	// UNOFFICIAL 2026-10-19, test only: 'menu' shots (the menu drawn on the picture)
+	LiveStudioBridge::TickPostImGui(dev);	// UNOFFICIAL 2026-12-26: Live Engine Studio post-ImGui final capture
 #endif
 }
 
