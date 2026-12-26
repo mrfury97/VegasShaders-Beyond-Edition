@@ -1428,6 +1428,76 @@ void ClearAllTrackedLiveRules() {
 	S.loadedPartKey.clear();
 }
 
+void ResetEntireDialog() {
+	// Revert all unsaved material rule overrides, staged paint writes, and undo history.
+	ClearAllTrackedLiveRules();
+
+	// Revert all unsaved _rmaos.dds GPU previews and release their D3D9 textures cleanly.
+	MaterialEditorBridge::ClearAllLiveRmaosPreviews();
+	for (auto& kv : S.previewGpuByPath) {
+		if (kv.second.tex) kv.second.tex->Release();
+	}
+	S.previewGpuByPath.clear();
+	S.livePreviewPaths.clear();
+	S.rmaosPreviewActive = false;
+	S.rmaosParams = RmaosParams();
+	S.rmaosStatus = MaterialEditorBridge::RmaosStatus();
+	S.loadedRmaosPath.clear();
+	S.baseFull = CpuRgbaImage();
+	S.basePreview = CpuRgbaImage();
+
+	// Exit Paint/Pick modes and turn off Material Debug View.
+	S.paintMode = false;
+	S.picking = false;
+	S.pickSkipFrames = 0;
+	S.pickFailMsgUntilMs = 0.0;
+	S.menuHiddenForPick = false;
+	S.paintRestoresDebugView = false;
+	S.debugViewBeforePaint = false;
+	S.autoDebugViewOnPaint = true;
+	if (IsMaterialDebugViewOn()) SetMaterialDebugView(false);
+
+	// Release picked object/part textures and restore all dialog controls/filters to defaults.
+	for (TargetPart& tp : S.parts) tp.ReleaseTex();
+	S.parts.clear();
+	S.useEquippedWeapon = false;
+	S.origin = TargetOrigin::None;
+	S.objectLabel.clear();
+	S.selectedPartIdx = 0;
+	S.applyAllParts = false;
+	S.lastWeaponPollMs = 0.0;
+	S.lastWeaponFormId = 0;
+
+	S.brushClassName = "metal";
+	S.assignScope = AssignScope::Texture;
+	S.paintScope = AssignScope::Texture;
+	S.classFilter[0] = '\0';
+	S.customClassName[0] = '\0';
+	S.userRuleFilter[0] = '\0';
+	snprintf(S.exportOverrideName, sizeof(S.exportOverrideName), "MyMod_Materials");
+
+	S.hover = HoverInfo();
+	S.lastHoverMs = 0.0;
+	S.lastHoverMouseX = -1.0f;
+	S.lastHoverMouseY = -1.0f;
+	S.lastHoverGeo = nullptr;
+	S.lastHoverRev = 0u;
+
+	S.editRule = MaterialRules::Rule();
+	S.matchInfo = MaterialEditorBridge::RuleMatchInfo();
+	S.ruleIsFile = false;
+	S.ruleLivePreview = true;
+	S.modal = ModalState();
+	S.requestSelectRmaosTab = false;
+
+	S.userRulesLoaded = false;
+	S.overrideFilesRevision = 0u;
+	S.legendRevision = 0u;
+	S.classesRevision = 0u;
+
+	SetStatus("Cancelled all unsaved changes and reset the Material Editor dialog.");
+}
+
 bool UndoLastPaintStroke() {
 	if (S.paintUndo.empty()) return false;
 	const PaintStroke stroke = std::move(S.paintUndo.back());
@@ -2918,7 +2988,7 @@ void DrawEditorBody(bool insideFloating) {
 	if (ImGui::IsItemHovered()) {
 		ImGui::SetTooltip("Enter interactive viewport brush mode: click meshes to assign material classes live,\nMiddle-click / Alt+Click for Eyedropper, Right-click / Ctrl+Z to Undo, V to toggle Material View.");
 	}
-	ImGui::SameLine();
+	// Row 2: View / Window / Full Dialog Reset (kept on its own row so nothing clips in the docked PBR pane)
 	const bool dbgOn = IsMaterialDebugViewOn();
 	if (dbgOn) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.34f, 1.0f));
 	if (ImGui::SmallButton(dbgOn ? "Material View: ON##mated_dbg" : "Material View: OFF##mated_dbg")) {
@@ -2931,12 +3001,26 @@ void DrawEditorBody(bool insideFloating) {
 		S.detachedWindow = !insideFloating;
 	}
 	ImGuiManager::StudioRecordWidget(insideFloating ? "Dock" : "Pop Out", "button");
+	ImGui::SameLine();
+	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.18f, 0.18f, 1.0f));
+	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f, 0.22f, 0.22f, 1.0f));
+	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.14f, 0.14f, 1.0f));
+	if (ImGui::SmallButton("Cancel & Reset##mated_reset_all")) {
+		ResetEntireDialog();
+	}
+	ImGui::PopStyleColor(3);
+	ImGuiManager::StudioRecordWidget("Cancel & Reset", "button");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("Cancel everything you just did: discard all unsaved material rules & _rmaos previews,\nturn off Material View, clear the picked object, and reset the entire dialog.");
+	}
 
 	if (S.parts.empty()) {
 		ImGui::Spacing();
+		ImGui::PushTextWrapPos(0.0f);
 		ImGui::TextDisabled("%s", S.useEquippedWeapon
 			? "No equipped first-person weapon geometry found. Draw a weapon, click 'Pick Object', or open 'Paint Mode'."
 			: "Check 'Equipped Weapon', click 'Pick Object', or use 'Paint Mode' to assign & edit PBR materials.");
+		ImGui::PopTextWrapPos();
 		if (!S.stagedWrites.empty()) {
 			ImGui::Spacing();
 			ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%zu staged paint assignment%s live:", S.stagedWrites.size(), S.stagedWrites.size() == 1 ? "" : "s");
@@ -3067,11 +3151,12 @@ void DrawPaintModeOverlay() {
 	ImDrawList* dl = ImGui::GetForegroundDrawList();
 
 	// Floating bottom-center Paint Mode toolbar (never overlaps top-left Debug Key; real ImGui window so io.WantCaptureMouse blocks painting behind it)
-	const float barW = 780.0f;
+	const float barW = 880.0f;
 	ImGui::SetNextWindowPos(ImVec2((std::max)(14.0f, (io.DisplaySize.x - barW) * 0.5f), (std::max)(14.0f, io.DisplaySize.y - 122.0f)), ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowBgAlpha(0.90f);
 	const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
 	bool keepOpen = true;
+	bool cancelAllRequested = false;
 	if (ImGui::Begin("Material Paint & Inspect Mode###NVR_MatPaintBar", &keepOpen, flags)) {
 		ImGui::TextUnformatted("Brush:");
 		ImGui::SameLine();
@@ -3096,7 +3181,7 @@ void DrawPaintModeOverlay() {
 		}
 		if (dbgOn) ImGui::PopStyleColor();
 
-		// Row 2: Undo / Save / Discard / Done
+		// Row 2: Undo / Save / Discard / Auto View / Done / Cancel & Reset
 		char undoBtn[48], saveBtn[64];
 		snprintf(undoBtn, sizeof(undoBtn), "Undo (%zu)##p_undo", S.paintUndo.size());
 		snprintf(saveBtn, sizeof(saveBtn), "Save All (%zu)##p_save", S.stagedWrites.size());
@@ -3117,6 +3202,16 @@ void DrawPaintModeOverlay() {
 		ImGui::SameLine();
 		if (ImGui::Button("Done (ESC)##p_done")) keepOpen = false;
 		ImGuiManager::StudioRecordWidget("Done (ESC)", "button");
+		ImGui::SameLine();
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.18f, 0.18f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f, 0.22f, 0.22f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.14f, 0.14f, 1.0f));
+		if (ImGui::Button("Cancel & Reset##p_cancel_all")) cancelAllRequested = true;
+		ImGui::PopStyleColor(3);
+		ImGuiManager::StudioRecordWidget("Cancel & Reset", "button");
+		if (ImGui::IsItemHovered()) {
+			ImGui::SetTooltip("Cancel everything you just did: discard all unsaved paint & preview changes,\nturn off Material View, exit Paint Mode, and reset the entire Material Editor dialog.");
+		}
 
 		ImGui::TextDisabled("LMB: Paint  |  MMB or Alt+LMB: Eyedropper  |  RMB or Ctrl+Z: Undo  |  V: Material View  |  ESC: Done");
 		if (!S.statusMsg.empty() && NowMs() < S.statusUntilMs) {
@@ -3125,6 +3220,11 @@ void DrawPaintModeOverlay() {
 		}
 	}
 	ImGui::End();
+
+	if (cancelAllRequested) {
+		ResetEntireDialog();
+		return;
+	}
 
 	DWORD fgPid = 0;
 	if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
