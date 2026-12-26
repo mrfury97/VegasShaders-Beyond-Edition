@@ -323,15 +323,21 @@ struct EditorState {
 	bool                    prevKeyZ = false;
 	bool                    prevKeyEsc = false;
 
-	// Cached Debug Legend (rebuilt only when MaterialRevision changes)
+	// Cached Debug Legend & Class List (rebuilt only when MaterialRevision changes)
 	struct LegendEntry { std::string label; ImU32 color; };
-	uint32_t                 legendRevision = 0u;
-	std::vector<LegendEntry> legendItems;
+	uint32_t                          legendRevision = 0u;
+	std::vector<LegendEntry>          legendItems;
+	uint32_t                          classesRevision = 0u;
+	std::vector<MaterialRules::Rule>  cachedClasses;
 
-	// Throttled hover inspector
+	// Throttled hover inspector (zero work when cursor & camera are stationary)
 	double                  lastHoverMs = 0.0;
 	float                   lastHoverMouseX = -1.0f;
 	float                   lastHoverMouseY = -1.0f;
+	NiPoint3                lastHoverCamPos = {};
+	NiPoint3                lastHoverCamFwd = {};
+	uint32_t                lastHoverRev = 0u;
+	const void*             lastHoverGeo = nullptr;
 	HoverInfo               hover;
 
 	// Managed user rules cache
@@ -1576,77 +1582,67 @@ bool TestGeometryExact(NiGeometry* g, const NiPoint3& rayOrig, const NiPoint3& r
 	return hit;
 }
 
-// UNOFFICIAL 2026-12-08: counts for the log line a failed pick writes, and whether grouping nodes' bounding spheres may prune
-// (the second pass ignores them, in case the game left a parent's bound stale; owner: no object could be picked, in or out).
+// UNOFFICIAL 2026-12-26: Fast zero-allocation filter & exact world bound for viewport raycasting.
+// Previously RaycastSceneNode had `if (!isGeom || sPickPruneNodes) return;` with sPickPruneNodes=false,
+// which skipped sphere pruning for EVERY NiGeometry in the 5x5 exterior grid and ran ExtractPartFromGeometry
+// (5 std::string allocs + 3 D3D AddRef/Release) + full CPU triangle tests on thousands of off-ray meshes (~130 ms / 7 FPS).
+bool IsLodRawPath(const char* p) {
+	if (!p || !p[0]) return false;
+	for (const char* s = p; *s; ++s) {
+		if ((*s == '\\' || *s == '/') &&
+		    (s[1] == 'l' || s[1] == 'L') &&
+		    (s[2] == 'o' || s[2] == 'O') &&
+		    (s[3] == 'd' || s[3] == 'D') &&
+		    (s[4] == '\\' || s[4] == '/')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool IsEditableGeometryFast(NiGeometry* g) {
+	if (!g || (g->m_flags & NiAVObject::NiFlags::APP_CULLED)) return false;
+	BSShaderProperty* prop = (BSShaderProperty*)g->GetProperty(NiProperty::PropertyType::kType_Shade);
+	if (!prop) return false;
+	const UInt32 vtable = *(UInt32*)prop;
+	if (vtable != 0x10AE0D0 && vtable != 0x10B9910) return false;
+	if (prop->ulFlags[0] & BSShaderProperty::Landscape) return false;
+	BSShaderPPLightingProperty* lighting = (BSShaderPPLightingProperty*)prop;
+	NiSourceTexture* diff = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+	if (!diff || !diff->ddsPath1 || !diff->ddsPath1[0]) return false;
+	if (IsLodRawPath(diff->ddsPath1)) return false;
+	return true;
+}
+
+bool ComputeGeometryWorldBound(NiGeometry* g, NiPoint3& outCenter, float& outRadius) {
+	// Non-skinned geometry: transform local NiGeometryData::m_kBound by m_worldTransform so stale m_kWorldBound can never cause a false miss.
+	if (!g->skinInstance && g->geomData && g->geomData->m_kBound.Radius > 0.01f) {
+		const float sc = fabsf(g->m_worldTransform.scale) > 1e-6f ? fabsf(g->m_worldTransform.scale) : 1.0f;
+		const NiPoint3 rc = g->m_worldTransform.rot * g->geomData->m_kBound.Center;
+		outCenter.x = g->m_worldTransform.pos.x + rc.x * sc;
+		outCenter.y = g->m_worldTransform.pos.y + rc.y * sc;
+		outCenter.z = g->m_worldTransform.pos.z + rc.z * sc;
+		outRadius = g->geomData->m_kBound.Radius * sc;
+		return outRadius > 0.01f;
+	}
+	if (g->m_kWorldBound && g->m_kWorldBound->Radius > 0.01f) {
+		outCenter = g->m_kWorldBound->Center;
+		outRadius = g->m_kWorldBound->Radius;
+		return true;
+	}
+	return false;
+}
+
 struct PickStats { UInt32 nodes = 0, pruned = 0, culled = 0, geoms = 0, editable = 0, exact = 0, sphere = 0; };
 static PickStats sPick;
-static bool sPickPruneNodes = true;
 
-void RaycastSceneNode(NiAVObject* obj, const NiPoint3& orig, const NiPoint3& dir, const NiAVObject* fpRoot,
-                      std::unordered_set<const void*>& visited, NiGeometry*& bestExact, float& bestExactT,
-                      NiGeometry*& bestSphere, float& bestSphereT, int depth) {
-	if (!obj || depth > 48 || !visited.insert(obj).second) return;
-	sPick.nodes++;
-	if (obj == fpRoot || (obj->m_flags & NiAVObject::NiFlags::APP_CULLED)) { sPick.culled++; return; }
-
-	const bool isGeom = obj->IsGeometry();
-	if ((sPickPruneNodes || isGeom) && obj->m_kWorldBound && obj->m_kWorldBound->Radius > 0.01f) {
-		float sphereT = 0.0f;
-		if (!RaySphereHit(orig, dir, obj->m_kWorldBound->Center, obj->m_kWorldBound->Radius, sphereT) || sphereT >= bestExactT) {
-			sPick.pruned++;
-			// a geometry's own sphere may be stale too: on the second pass it still gets the triangle test below
-			if (!isGeom || sPickPruneNodes) return;
-		}
-	}
-
-	if (isGeom) {
-		NiGeometry* g = (NiGeometry*)obj;
-		sPick.geoms++;
-		TargetPart probe;
-		if (ExtractPartFromGeometry(g, probe) && !IsLodPart(probe)) {
-			sPick.editable++;
-			float t = 0.0f;
-			// UNOFFICIAL 2026-12-08: geometry with CPU triangles is judged by its triangles only (a miss is a miss). Only skinned or
-			// triangle-less geometry falls back to its bounding sphere, ranked by the ray's closest approach to the centre, so a big
-			// sphere the camera stands inside (entry distance 0) no longer beats everything (owner: every click picked one LOD piece).
-			if (!g->skinInstance && CanTestExact(g)) {
-				if (TestGeometryExact(g, orig, dir, bestExactT, t)) {
-					sPick.exact++;
-					bestExact = g;
-					bestExactT = t;
-				}
-			} else if (g->m_kWorldBound && g->m_kWorldBound->Radius > 0.01f) {
-				const NiBound* b = g->m_kWorldBound;
-				float sphereEntryT = 0.0f;
-				if (RaySphereHit(orig, dir, b->Center, b->Radius, sphereEntryT)) {
-					const float along = (b->Center.x - orig.x) * dir.x + (b->Center.y - orig.y) * dir.y + (b->Center.z - orig.z) * dir.z;
-					// (2026-12-09 audit) centre behind the camera: rank by where the ray leaves the sphere, not 0, so it cannot beat real hits
-					const float rankT = (along >= 0.0f) ? (std::max)(sphereEntryT, along) : along + b->Radius;
-					if (rankT < bestSphereT) {
-						sPick.sphere++;
-						bestSphere = g;
-						bestSphereT = rankT;
-					}
-				}
-			}
-		}
-		return;
-	}
-
-	if (NiNode* node = obj->IsNiNode()) {
-		if (node->IsKindOf(NiSwitchNode::ms_RTTI)) {
-			const NiSwitchNode* sw = (const NiSwitchNode*)node;
-			if (sw->m_iIndex >= 0 && sw->m_iIndex < (SInt32)node->m_children.end && node->m_children.data)
-				RaycastSceneNode(node->m_children.data[sw->m_iIndex], orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, depth + 1);
-			return;
-		}
-		if (node->m_children.data && node->m_children.end > 0) {
-			const UInt16 n = node->m_children.end;
-			for (UInt16 i = 0; i < n; ++i)
-				RaycastSceneNode(node->m_children.data[i], orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, depth + 1);
-		}
-	}
-}
+struct PickCandidate {
+	NiGeometry* g = nullptr;
+	NiPoint3    center = {};
+	float       radius = 0.0f;
+	float       sphereT = 0.0f;
+	bool        canExact = false;
+};
 
 bool RaycastAtScreenPos(float screenX, float screenY, NiGeometry*& outHitGeo, NiNode*& outWorldRoot, float& outDist, NiPoint3* outHitPos, bool logPick) {
 	outHitGeo = nullptr;
@@ -1692,24 +1688,101 @@ bool RaycastAtScreenPos(float screenX, float screenY, NiGeometry*& outHitGeo, Ni
 	outWorldRoot = root;
 
 	const NiAVObject* fpRoot = Player ? Player->firstPersonNiNode : nullptr;
+	constexpr float kMaxPickDist = 16000.0f;
+	sPick = PickStats();
+
+	// Reusable scratch buffers (zero heap allocations per hover tick)
+	static std::vector<std::pair<NiAVObject*, int>> walkStack;
+	static std::vector<PickCandidate> candidates;
+	walkStack.clear();
+	candidates.clear();
+	if (walkStack.capacity() < 512) walkStack.reserve(512);
+	if (candidates.capacity() < 64) candidates.reserve(64);
+
+	NiNode* walkRoot = WorldSceneGraph ? WorldSceneGraph : root;
+	walkStack.push_back({ walkRoot, 0 });
+	while (!walkStack.empty()) {
+		NiAVObject* obj = walkStack.back().first;
+		const int depth = walkStack.back().second;
+		walkStack.pop_back();
+		if (!obj || depth > 48) continue;
+		sPick.nodes++;
+		if (obj == fpRoot || (obj->m_flags & NiAVObject::NiFlags::APP_CULLED)) { sPick.culled++; continue; }
+
+		if (obj->IsGeometry()) {
+			NiGeometry* g = (NiGeometry*)obj;
+			sPick.geoms++;
+			NiPoint3 bCenter = {};
+			float bRadius = 0.0f;
+			if (!ComputeGeometryWorldBound(g, bCenter, bRadius)) { sPick.pruned++; continue; }
+			float sphereT = 0.0f;
+			if (!RaySphereHit(orig, dir, bCenter, bRadius, sphereT) || sphereT >= kMaxPickDist) {
+				sPick.pruned++;
+				continue;
+			}
+			if (!IsEditableGeometryFast(g)) continue;
+			bool dup = false;
+			for (const PickCandidate& c : candidates) {
+				if (c.g == g) { dup = true; break; }
+			}
+			if (dup) continue;
+			sPick.editable++;
+			candidates.push_back({ g, bCenter, bRadius, sphereT, !g->skinInstance && CanTestExact(g) });
+			continue;
+		}
+
+		if (NiNode* node = obj->IsNiNode()) {
+			if (node->IsKindOf(NiSwitchNode::ms_RTTI)) {
+				const NiSwitchNode* sw = (const NiSwitchNode*)node;
+				if (sw->m_iIndex >= 0 && sw->m_iIndex < (SInt32)node->m_children.end && node->m_children.data)
+					walkStack.push_back({ node->m_children.data[sw->m_iIndex], depth + 1 });
+				continue;
+			}
+			if (node->m_children.data && node->m_children.end > 0) {
+				const UInt16 n = node->m_children.end;
+				for (UInt16 i = 0; i < n; ++i) {
+					if (NiAVObject* ch = node->m_children.data[i])
+						walkStack.push_back({ ch, depth + 1 });
+				}
+			}
+		}
+	}
+
+	// Sort ray-hit bounding spheres front-to-back so triangle tests early-out after the closest 1-3 meshes
+	std::sort(candidates.begin(), candidates.end(), [](const PickCandidate& a, const PickCandidate& b) {
+		return a.sphereT < b.sphereT;
+	});
+
 	NiGeometry* bestExact = nullptr;
 	NiGeometry* bestSphere = nullptr;
-	float bestExactT = 16000.0f;
-	float bestSphereT = 16000.0f;
-	// UNOFFICIAL 2026-12-08: one full walk of the scene graph (WorldSceneGraph: the world's ShadowSceneNode is below it) that trusts
-	// no grouping node's bounding sphere (the world node's own bound can be stale).
-	sPick = PickStats();
-	sPickPruneNodes = false;
-	NiNode* walkRoot = WorldSceneGraph ? WorldSceneGraph : root;
-	std::unordered_set<const void*> visited;
-	RaycastSceneNode(walkRoot, orig, dir, fpRoot, visited, bestExact, bestExactT, bestSphere, bestSphereT, 0);
-	sPickPruneNodes = true;
+	float bestExactT = kMaxPickDist;
+	float bestSphereT = kMaxPickDist;
+
+	for (const PickCandidate& c : candidates) {
+		if (c.sphereT >= bestExactT) break;
+		if (c.canExact) {
+			float t = 0.0f;
+			if (TestGeometryExact(c.g, orig, dir, bestExactT, t)) {
+				sPick.exact++;
+				bestExact = c.g;
+				bestExactT = t;
+			}
+		} else {
+			const float along = (c.center.x - orig.x) * dir.x + (c.center.y - orig.y) * dir.y + (c.center.z - orig.z) * dir.z;
+			const float rankT = (along >= 0.0f) ? (std::max)(c.sphereT, along) : along + c.radius;
+			if (rankT < bestSphereT) {
+				sPick.sphere++;
+				bestSphere = c.g;
+				bestSphereT = rankT;
+			}
+		}
+	}
 
 	NiGeometry* hitGeo = (bestSphere && (!bestExact || bestSphereT < bestExactT)) ? bestSphere : bestExact;
 	const float hitT = hitGeo == bestExact ? bestExactT : bestSphereT;
 	if (logPick) {
-		Logger::Log("Material editor pick: %s (%u nodes, %u culled, %u geometries, %u editable, %u triangle hits, %u bound-only hits)",
-			hitGeo ? "found one" : "found nothing", sPick.nodes, sPick.culled, sPick.geoms, sPick.editable, sPick.exact, sPick.sphere);
+		Logger::Log("Material editor pick: %s (%u nodes, %u culled, %u geometries, %u pruned, %u ray-hit editable, %u triangle hits, %u bound-only hits)",
+			hitGeo ? "found one" : "found nothing", sPick.nodes, sPick.culled, sPick.geoms, sPick.pruned, sPick.editable, sPick.exact, sPick.sphere);
 		if (hitGeo) {
 			TargetPart named;
 			if (ExtractPartFromGeometry(hitGeo, named))
@@ -1783,27 +1856,55 @@ void UpdateHoverInspector(bool force) {
 	const ImGuiIO& io = ImGui::GetIO();
 	if (io.WantCaptureMouse) {
 		S.hover.valid = false;
+		S.lastHoverGeo = nullptr;
 		return;
 	}
 	const double now = NowMs();
+	const uint32_t rev = MaterialRules::MaterialRevision();
 	const float dx = fabsf(io.MousePos.x - S.lastHoverMouseX);
 	const float dy = fabsf(io.MousePos.y - S.lastHoverMouseY);
-	const bool moved = (dx >= 4.0f || dy >= 4.0f);
-	if (!force && (now - S.lastHoverMs) < (moved ? 85.0 : 200.0)) return;
+	const bool moved = (dx >= 2.0f || dy >= 2.0f);
+	bool camMoved = false;
+	NiPoint3 camPos = {}, camFwd = {};
+	if (NiCamera* cam = WorldSceneGraph ? WorldSceneGraph->camera : nullptr) {
+		camPos = cam->m_worldTransform.pos;
+		const NiMatrix33& ax = cam->m_worldTransform.rot;
+		camFwd = { ax.data[0][0], ax.data[1][0], ax.data[2][0] };
+		camMoved = (fabsf(camPos.x - S.lastHoverCamPos.x) > 0.5f ||
+		            fabsf(camPos.y - S.lastHoverCamPos.y) > 0.5f ||
+		            fabsf(camPos.z - S.lastHoverCamPos.z) > 0.5f ||
+		            fabsf(camFwd.x - S.lastHoverCamFwd.x) > 0.002f ||
+		            fabsf(camFwd.y - S.lastHoverCamFwd.y) > 0.002f ||
+		            fabsf(camFwd.z - S.lastHoverCamFwd.z) > 0.002f);
+	}
+	const bool revChanged = (rev != S.lastHoverRev);
+	if (!force && !moved && !camMoved && !revChanged) return;
+	if (!force && !revChanged && (now - S.lastHoverMs) < 25.0) return;
+
 	S.lastHoverMs = now;
 	S.lastHoverMouseX = io.MousePos.x;
 	S.lastHoverMouseY = io.MousePos.y;
+	S.lastHoverCamPos = camPos;
+	S.lastHoverCamFwd = camFwd;
 
 	NiGeometry* hitGeo = nullptr;
 	NiNode* root = nullptr;
 	float hitDist = 0.0f;
 	if (!RaycastUnderCursor(hitGeo, root, hitDist, false)) {
 		S.hover.valid = false;
+		S.lastHoverGeo = nullptr;
+		S.lastHoverRev = rev;
+		return;
+	}
+	if (!force && !revChanged && S.hover.valid && S.lastHoverGeo == (const void*)hitGeo) {
+		S.hover.hitDist = hitDist;
 		return;
 	}
 	TargetPart hitPart;
 	if (!ExtractPartFromGeometry(hitGeo, hitPart)) {
 		S.hover.valid = false;
+		S.lastHoverGeo = nullptr;
+		S.lastHoverRev = rev;
 		return;
 	}
 	const MaterialRules::MeshSignals sig = BuildSignalsForPart(hitPart);
@@ -1822,6 +1923,8 @@ void UpdateHoverInspector(bool force) {
 	S.hover.matchInfo = std::move(info);
 	S.hover.hasRmaos = hasRmaos;
 	S.hover.hitDist = hitDist;
+	S.lastHoverGeo = (const void*)hitGeo;
+	S.lastHoverRev = rev;
 }
 
 bool PaintObjectUnderCursor() {
@@ -2030,12 +2133,29 @@ void DrawColorSwatchInline(ImU32 col, float size = 12.0f) {
 	}
 }
 
-bool DrawClassCombo(const char* comboId, std::string& selectedClass, float width) {
-	const std::vector<MaterialRules::Rule> classes = MaterialEditorBridge::ListMaterialClasses();
-	MaterialRules::Rule curRule;
-	if (!MaterialEditorBridge::FindClassRule(selectedClass, curRule)) {
-		curRule.Name = selectedClass.empty() ? "default" : selectedClass;
+const std::vector<MaterialRules::Rule>& CachedMaterialClasses() {
+	const uint32_t rev = MaterialRules::MaterialRevision();
+	if (S.classesRevision != rev || S.cachedClasses.empty()) {
+		S.classesRevision = rev;
+		S.cachedClasses = MaterialEditorBridge::ListMaterialClasses();
 	}
+	return S.cachedClasses;
+}
+
+const MaterialRules::Rule* FindCachedClassRule(const std::string& name) {
+	const auto& classes = CachedMaterialClasses();
+	for (const auto& c : classes) {
+		if (_stricmp(c.Name.c_str(), name.c_str()) == 0) return &c;
+	}
+	return nullptr;
+}
+
+bool DrawClassCombo(const char* comboId, std::string& selectedClass, float width) {
+	const std::vector<MaterialRules::Rule>& classes = CachedMaterialClasses();
+	const MaterialRules::Rule* curPtr = FindCachedClassRule(selectedClass);
+	MaterialRules::Rule fallbackRule;
+	if (!curPtr) fallbackRule.Name = selectedClass.empty() ? "default" : selectedClass;
+	const MaterialRules::Rule& curRule = curPtr ? *curPtr : fallbackRule;
 
 	bool changed = false;
 	DrawColorSwatchInline(RuleSwatchU32(curRule), 13.0f);
@@ -2089,7 +2209,10 @@ void EnterPaintMode() {
 	S.pickSkipFrames = 2;
 	S.menuHiddenForPick = true;
 	S.hover.valid = false;
+	S.lastHoverGeo = nullptr;
 	S.lastHoverMs = 0.0;
+	S.lastHoverMouseX = -1.0f;
+	S.lastHoverMouseY = -1.0f;
 	S.prevKeyV = (GetAsyncKeyState('V') & 0x8000) != 0;
 	S.prevKeyZ = (GetAsyncKeyState('Z') & 0x8000) != 0;
 	S.prevKeyEsc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
@@ -2906,9 +3029,8 @@ void DrawPaintModeOverlay() {
 
 	// Crosshair ring tinted with the active brush class color
 	if (dl && !io.WantCaptureMouse) {
-		MaterialRules::Rule brushRule;
-		MaterialEditorBridge::FindClassRule(S.brushClassName, brushRule);
-		const ImU32 ringCol = RuleSwatchU32(brushRule);
+		const MaterialRules::Rule* brushPtr = FindCachedClassRule(S.brushClassName);
+		const ImU32 ringCol = brushPtr ? RuleSwatchU32(*brushPtr) : IM_COL32(80, 80, 86, 255);
 		dl->AddCircle(io.MousePos, 10.0f, IM_COL32(12, 14, 18, 230), 24, 3.0f);
 		dl->AddCircle(io.MousePos, 10.0f, ringCol, 24, 1.8f);
 	}
