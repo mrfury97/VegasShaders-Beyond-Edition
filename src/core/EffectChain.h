@@ -51,6 +51,7 @@ struct ChainContext {
 	bool					lightGrid = false;			// VolumetricLightGrid -> VolumetricFog, VolumetricLight
 
 	// post-tonemap
+	bool					menuSafe = false;			// UNOFFICIAL 2026-12-27: paused menu / MenuSceneGuard — run only color/UI-safe post passes (plus PipBoyBlur DoF when Pip-Boy is open)
 	bool					colorLUT = false;			// FusedPassPlan -> FinalEffect, ColoringLUT
 	bool					cinemaDither = false;		// FusedPassPlan -> FinalEffect, Cinema, SkyDither
 	GpuTimer*				imageAdjustTimer = nullptr;	// "Image adjust + debug": one timer, two steps (ImageAdjust, Debug)

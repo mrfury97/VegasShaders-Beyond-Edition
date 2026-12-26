@@ -1004,12 +1004,15 @@ void ShaderManager::UpdateConstants() {
 	// Menus and overlays.
 	auto* const ui = InterfaceManager;
 	GameState.PipBoyIsOn = ui->IsPipBoyOpen();
+	GameState.PipBoyActive = ui->IsPipBoyActive();
 	GameState.VATSIsOn = ui->IsOpen(Menu::kMenuType_VATS);
 	// UNOFFICIAL 2026-11-09 (GameShadersInMenus)
 	GameState.FaceMenuIsOn = ui->IsOpen(Menu::kMenuType_RaceSex) || ui->IsOpen(Menu::kMenuType_CharGen) || ui->IsOpen(Menu::kMenuType_Surgery);
 
 	// A game menu counts as open when it is on the stack and, if the live menu API is there, paused.
 	const bool hasLiveMenus = TheGameMenuManager->IsLiveMenu != nullptr;
+	GameState.PipBoyLive = GameState.PipBoyActive && hasLiveMenus &&
+		TheGameMenuManager->IsLiveMenu(Menu::kMenuType_BigFour, false, false) == GameMenuManager::MenuPauseState::MENU_LIVE;
 	auto menuPaused = [&](auto menuType) {
 		return !hasLiveMenus || TheGameMenuManager->IsLiveMenu(menuType, false, false) == GameMenuManager::MENU_PAUSED;
 	};
@@ -3127,6 +3130,7 @@ bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 		renders(Effects.Bodycam))
 		return true;
 	if (renders(Effects.Sharpening) && Effects.Sharpening->Constants.Data.z > 0.0f) return true;
+	if (renders(Effects.Cinema) && fabsf(Effects.Cinema->Constants.Data.x - 1.0f) > 1e-4f) return true;
 	if (renders(Effects.SkyDither) && Effects.SkyDither->Constants.Data.y > 0.0f) return true;
 	if (renders(Effects.SMAA) && Effects.SMAA->Settings.Main.EdgeDetection >= SMAAEffect::INPUT_DEPTH) {
 		bool runsWithTaa = !Effects.TAA || !Effects.TAA->Enabled;
@@ -3370,6 +3374,53 @@ void ShaderManager::RenderEffects(IDirect3DSurface9* RenderTarget) {
 	FrameWarp::Render(TheRenderManager->device, RenderTarget);
 
 	chainClock.LogTime("ShaderManager::RenderEffects");
+}
+
+// UNOFFICIAL 2026-12-27: Paused Pip-Boy / MenuSceneGuard menu-safe post-tonemap chain.
+// Pre-tonemap effects are already baked into the game's frozen menu background (captured with DestinationTarget != nullptr),
+// whereas post-tonemap passes (Coloring, post-LUT, Modern DoF PipBoyBlur, DitherBuster, Sharpening, Cinema, ImageAdjust, SkyDither)
+// never ran on that snapshot. Running the menu-safe subset here prevents color/contrast/DoF snaps without touching world-dependent passes.
+void ShaderManager::RenderMenuSafePostEffects(IDirect3DSurface9* RenderTarget) {
+	if (!RenderTarget || !TheRenderManager || !TheRenderManager->device || !TheTextureManager) return;
+	SharedDrawState::OwnPass ownPass;
+	SkyProjection::Join();
+	SessionLog::OnFrame();
+	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || GameState.OverlayIsOn) return;
+
+	IDirect3DDevice9* const device = TheRenderManager->device;
+	NiDX9RenderState* const renderState = TheRenderManager->renderState;
+	TheRenderManager->UpdateSceneCameraData();
+	TheRenderManager->SetupSceneCamera();
+
+	// Ensure clean full-screen quad render states after the game's menu image-space pass.
+	if (renderState) {
+		static const struct { D3DRENDERSTATETYPE state; UInt32 value; } menuStates[] = {
+			{ D3DRS_ZENABLE, D3DZB_FALSE }, { D3DRS_ZWRITEENABLE, D3DZB_FALSE }, { D3DRS_STENCILENABLE, D3DZB_FALSE },
+			{ D3DRS_COLORWRITEENABLE, 15 }, { D3DRS_ALPHATESTENABLE, D3DZB_FALSE }, { D3DRS_ALPHABLENDENABLE, D3DZB_FALSE },
+		};
+		for (const auto& entry : menuStates) renderState->SetRenderState(entry.state, entry.value, RenderStateArgs);
+	}
+
+	// While the Pip-Boy is open, refresh CombinedDepthTexture from the frozen world DepthTexture + this frame's live
+	// 1st-person Pip-Boy DepthTextureViewModel so PipBoyBlur DoF, Sharpening depth falloff, and SkyDither see the arm accurately.
+	if (GameState.PipBoyIsOn && Effects.CombineDepth && Effects.CombineDepth->Enabled && Effects.CombineDepth->Effect &&
+		Effects.CombineDepth->Textures.CombinedDepthSurface &&
+		TheTextureManager->DepthTexture && TheTextureManager->DepthTextureViewModel) {
+		RenderDepthAndNormals(RenderTarget, false);
+	}
+
+	static GpuTimer menuImageAdjustTimer("Image adjust + debug (menu)");
+	{
+		ChainContext ctx;
+		ctx.Manager = this;
+		ctx.Device = device;
+		ctx.RenderTarget = RenderTarget;
+		ctx.SourceSurface = TheTextureManager->SourceSurface;
+		ctx.RenderedSurface = TheTextureManager->RenderedSurface;
+		ctx.menuSafe = true;
+		ctx.imageAdjustTimer = &menuImageAdjustTimer;
+		EffectChain::Run(this, EffectChain::PostTonemap, ctx);
+	}
 }
 
 // The registered effect / family of that name, null when there is none.

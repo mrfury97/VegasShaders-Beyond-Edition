@@ -141,7 +141,8 @@ void DepthOfFieldEffect::UpdateSettings() {
 }
 
 bool DepthOfFieldEffect::PipBoyDofActive() const {
-	if (!Modern.Enabled || pbrFailed || Modern.PipBoyBlur <= 0.001f) return false;
+	if (!Modern.Enabled || pbrFailed || Modern.PipBoyBlur <= 0.001f ||
+		!DxvkCompute::Available() || DxvkCompute::KeptOnD3D9(Name)) return false;
 	const bool pipOpen = TheShaderManager->GameState.PipBoyIsOn || (InterfaceManager && InterfaceManager->IsPipBoyOpen());
 	return pipOpen || pbrPipBoyBlend > 0.005f;
 }
@@ -568,7 +569,7 @@ bool DepthOfFieldEffect::RenderModernPbr(IDirect3DDevice9* Device, IDirect3DSurf
 
 	const D3DXVECTOR3 curCamPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
 	const D3DXVECTOR3 camDelta = pbrPrevCamValid ? (curCamPos - pbrPrevCamPos) : D3DXVECTOR3(0.0f, 0.0f, 0.0f);
-	const bool objMotionOn = ObjectMotion::Ready();
+	const bool objMotionOn = ObjectMotion::Ready() && !(pipOpen && !TheShaderManager->GameState.PipBoyLive);
 	IDirect3DBaseTexture9* objMotionTex = objMotionOn ? static_cast<IDirect3DBaseTexture9*>(ObjectMotion::Texture) : combinedDepth;
 
 	const bool distantOn = Constants.Blur.x > 0.001f;
@@ -825,6 +826,7 @@ void DepthOfFieldEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			Device->SetRenderTarget(0, RenderTarget);
 			return;
 		}
+		if (!Constants.Enabled && !Constants.Blur.x) return;	// PipBoyBlur-only frame: never fall back to legacy 6-pass DoF
 	}
 	if (techniqueIndex == 0 && BokehWanted() && !ExtFailed && !DxvkCompute::PassesOn() && DxvkCompute::Available() &&
 		Enabled && Effect && ShouldRender() && ExtRender(Device, RenderTarget, RenderedSurface, techniqueIndex, ClearRenderTarget, SourceBuffer)) {

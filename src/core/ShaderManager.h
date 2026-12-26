@@ -142,6 +142,7 @@ public:
 	float					GetTransitionValue(float dayValue, float nightValue, float interiorValue);
 	bool					ShouldRenderShadowMaps();	// whether the shadow pass runs this frame
 	void					RenderEffects(IDirect3DSurface9* renderTarget);
+	void					RenderMenuSafePostEffects(IDirect3DSurface9* renderTarget);	// UNOFFICIAL 2026-12-27: paused Pip-Boy / menu color + PipBoyBlur post chain under MenuSceneGuard
 	void					RenderEffectsPreTonemapping(IDirect3DSurface9* renderTarget);
 	void					RenderEffectToRT(IDirect3DSurface9* renderTarget, EffectRecord* effect, bool clearRenderTarget, UINT techniqueIndex = 0);
 	void					SwitchShaderStatus(const char* shaderName);
@@ -297,7 +298,7 @@ public:
 		float					transitionCurve, dayLight;
 		bool					isExterior, isUnderwater, isDialog, isPersuasion, isCellChanged;
 		bool					isCameraCut;	// UNOFFICIAL 2026-10-27: the cell changed by a jump (a door, fast travel), not by walking over a border
-		bool					VATSIsOn, PipBoyIsOn, OverlayIsOn;
+		bool					VATSIsOn, PipBoyIsOn, PipBoyActive, PipBoyLive, OverlayIsOn;
 		bool					FaceMenuIsOn;	// UNOFFICIAL 2026-11-09: the character creation / face menu is open (it draws its own 3D head; GameShadersInMenus)
 		bool					isRainy, isSnow, isCloudy;
 	};

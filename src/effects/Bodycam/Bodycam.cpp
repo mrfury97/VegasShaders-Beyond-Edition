@@ -589,7 +589,7 @@ bool BodycamEffect::ShouldHideDefaultHud(bool abPipboyVisible) {
 	if (abPipboyVisible || InterfaceManager->pipBoyMode != 0) return false;
 	if (InterfaceManager->currentMode != 1 || InterfaceManager->menuStack[0] != Menu::kMenuType_None) return false;
 	const auto& gs = TheShaderManager->GameState;
-	if (gs.VATSIsOn || gs.PipBoyIsOn || gs.isDialog || gs.isPersuasion || gs.FaceMenuIsOn) return false;
+	if (gs.VATSIsOn || gs.PipBoyActive || gs.isDialog || gs.isPersuasion || gs.FaceMenuIsOn) return false;
 	return true;
 }
 

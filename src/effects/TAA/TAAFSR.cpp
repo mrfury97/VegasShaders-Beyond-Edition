@@ -743,7 +743,7 @@ bool TAAEffect::RRFrameChecks(bool frameStart) {
 	if (!TheSettingManager->SettingsMain.Main.RenderPreTonemapping)
 		return no(32, "[Main.Main.Main] RenderPreTonemapping is off (the effects run after the tonemap): no Ray Reconstruction");
 	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || TheShaderManager->GameState.OverlayIsOn ||
-		InterfaceManager->IsPipBoyOpen())
+		(InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyLive))
 		return no(64, "not a world frame (a menu, a terminal, the Pip-Boy): those frames go to DLSS SR");
 	const bool chainOn = frameStart ? !TheSettingManager->SettingsMain.Main.DisableFrameChain : TheShaderManager->Chain.IsActive();
 	if (!chainOn) return no(128, "the frame chain is off ([Main.Main.Performance] FrameChain): no Ray Reconstruction");

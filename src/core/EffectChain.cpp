@@ -1310,10 +1310,12 @@ void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
 	// UNOFFICIAL 2026-10-14: neighbouring per-pixel passes in one. Coloring then the LUT (Coloring.fx.hlsl's ColoringLUT), and Cinema
 	// then the sky dither (Cinema.fx.hlsl's CinemaSkyDither) when nothing renders between them (image adjust idle, no body camera).
 	// Same maths; the colour is just not rounded to the buffer's precision in between.
-	const bool colorLUT = renders(Effects.Coloring) && !Effects.LUT->Settings.PreTonemapping && renders(Effects.LUT) &&
+	const bool colorLUT = renders(Effects.Coloring) && renders(Effects.LUT) && !Effects.LUT->Settings.PreTonemapping &&
 		Effects.Coloring->Effect->GetTechniqueByName("ColoringLUT");
+	const bool bodycamRuns = !ctx.menuSafe && renders(Effects.Bodycam);
+	const bool dreamRuns = !ctx.menuSafe && renders(Effects.Dream);
 	const bool cinemaDither = renders(Effects.Cinema) && renders(Effects.SkyDither) && !renders(Effects.ImageAdjust) &&
-		!renders(Effects.Bodycam) && !renders(Effects.Dream) && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
+		!bodycamRuns && !dreamRuns && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
 	ctx.colorLUT = colorLUT;
 	ctx.cinemaDither = cinemaDither;
 }
@@ -1321,6 +1323,15 @@ void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
 void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	const bool colorLUT = ctx.colorLUT;
 	const bool cinemaDither = ctx.cinemaDither;
+	const bool menuSafe = ctx.menuSafe;
+	const bool pipboyDofAllowed = !menuSafe || (GameState.PipBoyIsOn && Effects.DepthOfField && Effects.DepthOfField->PipBoyDofActive());
+	const bool smaaDepthBlocked = menuSafe && Effects.SMAA && Effects.SMAA->Settings.Main.EdgeDetection >= SMAAEffect::INPUT_DEPTH;
+	const bool taaBlocksPostAA = Effects.TAA && Effects.TAA->Enabled;
+	bool smaaAllowed = !smaaDepthBlocked;
+	if (smaaAllowed && taaBlocksPostAA) {
+		SettingManager::Configuration::ConfigNode node;
+		smaaAllowed = TheSettingManager->Config.FillNode(&node, "Shaders.SMAA.Main", "WithTAA") && node.BoolValue;
+	}
 	// Name the effect that will render last so its final pass writes the game target directly and
 	// the chain ends without a copy (FrameChain::SetFinalEffect). Same order as the calls below; the
 	// tests are the ones EffectRecord::Render applies. A wrong guess is repaired in FrameChain::Owns.
@@ -1331,15 +1342,29 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust, Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
 		EffectRecord* last = nullptr;
-		for (EffectRecord* effect : order)
-			if (effect && effect->Enabled && effect->Effect && effect->ShouldRender() &&
-				!(colorLUT && effect == Effects.LUT) && !(cinemaDither && effect == Effects.SkyDither)) last = effect;
-		if (Effects.Debug->ClipViewActive()) last = Effects.Debug; // UNOFFICIAL: the clipping view draws after everything
+		for (EffectRecord* effect : order) {
+			if (!effect || !effect->Enabled || !effect->Effect || !effect->ShouldRender()) continue;
+			if (colorLUT && effect == Effects.LUT) continue;
+			if (cinemaDither && effect == Effects.SkyDither) continue;
+			if (effect == Effects.LUT && Effects.LUT->Settings.PreTonemapping) continue;
+			if (effect == Effects.SMAA && !smaaAllowed) continue;
+			if (effect == Effects.FXAA && taaBlocksPostAA) continue;
+			if (menuSafe) {
+				if (effect == Effects.Rain || effect == Effects.Snow || effect == Effects.BloomLegacy ||
+					effect == Effects.HeatHaze || effect == Effects.MotionBlur || effect == Effects.WaterLens ||
+					effect == Effects.LowHF || effect == Effects.Bodycam || effect == Effects.Dream ||
+					effect == TheCoverMap) continue;
+				if (effect == Effects.DepthOfField && !pipboyDofAllowed) continue;
+			}
+			last = effect;
+		}
+		if (Effects.Debug && Effects.Debug->ClipViewActive()) last = Effects.Debug; // UNOFFICIAL: the clipping view draws after everything
 		Chain.SetFinalEffect(last);
 	}
 }
 
 void ShaderManager::PostStep_TAA(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer taaTimer("TAA");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1355,6 +1380,7 @@ void ShaderManager::PostStep_TAA(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_WeatherAndLegacyBloom(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer weatherTimer("Weather + legacy bloom");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1374,6 +1400,7 @@ void ShaderManager::PostStep_WeatherAndLegacyBloom(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_HeatHaze(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer heatHazeTimer("Heat haze");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1402,6 +1429,7 @@ void ShaderManager::PostStep_ColoringLUT(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_DepthOfField(ChainContext& ctx) {
+	if (ctx.menuSafe && (!GameState.PipBoyIsOn || !Effects.DepthOfField || !Effects.DepthOfField->PipBoyDofActive())) return;
 	static GpuTimer dofTimer("Depth of field");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1417,6 +1445,7 @@ void ShaderManager::PostStep_DepthOfField(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_MotionBlur(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer motionBlurTimer("Motion blur");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1428,6 +1457,7 @@ void ShaderManager::PostStep_MotionBlur(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_BloodJets(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* image = (Chain.IsActive() && !Chain.FinalIsWritten() && TheTextureManager->RenderedSurface)
@@ -1439,6 +1469,7 @@ void ShaderManager::PostStep_BloodJets(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_LensOverlays(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer lensTimer("Lens overlays");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1463,6 +1494,7 @@ void ShaderManager::PostStep_DitherBuster(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_SMAA(ChainContext& ctx) {
+	if (ctx.menuSafe && Effects.SMAA && Effects.SMAA->Settings.Main.EdgeDetection >= SMAAEffect::INPUT_DEPTH) return;
 	static GpuTimer smaaTimer("SMAA");
 	// UNOFFICIAL 2026-11-12 [Shaders.SMAA.Main] WithTAA (off): TAA is on by default now (FSR 3.1 at native size under the DXVK build, its own
 	// resolve on plain Direct3D 9). SMAA stays enabled as the fallback and stands aside while TAA runs: one anti-aliasing at a time.
@@ -1534,6 +1566,7 @@ void ShaderManager::PostStep_ImageAdjust(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_Bodycam(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer bodycamTimer("Bodycam");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1546,6 +1579,7 @@ void ShaderManager::PostStep_Bodycam(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_Dream(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	static GpuTimer dreamTimer("Dream");
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
@@ -1573,6 +1607,7 @@ void ShaderManager::PostStep_SkyDither(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_SunDepthFitView(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	// UNOFFICIAL 2026-10-27 FitToDepthDebug ([Shaders.ShadowsExteriors.Main], core\SunDepthFit.h): the sun cascades coloured, or the
@@ -1581,6 +1616,7 @@ void ShaderManager::PostStep_SunDepthFitView(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_RtSunDebug(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	RtSunShadows::RenderDebug(Device, RenderTarget);	// UNOFFICIAL 2026-10-28 [Shaders.ShadowsExteriors.RT] DebugView 4 (nothing otherwise)
@@ -1601,6 +1637,7 @@ void ShaderManager::PostStep_Debug(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_CoverMapDebug(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
@@ -1608,6 +1645,7 @@ void ShaderManager::PostStep_CoverMapDebug(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_FlickerWatch(ChainContext& ctx) {
+	if (ctx.menuSafe) return;
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	if ((Effects.SunFar->Settings.FlickerWatch && GameState.isExterior) || FlickerWatch::Forced)	// UNOFFICIAL 2026-10-23 test only (core\FlickerWatch.h); Forced: shot list 'flickerwatch' (2026-10-25)

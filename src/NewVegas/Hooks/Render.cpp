@@ -878,6 +878,8 @@ namespace TerrainProbe {
 // records what happened on the first frames after each cell change, and lets ProcessImageSpaceShadersHook
 // skip NVR's effects while the world scene keeps going missing (the WorldSceneGuard switch).
 static bool WorldRenderedThisFrame = false;
+static bool FramePreTonemapRan = false;
+static bool FramePostTonemapRan = false;
 static unsigned WorldMissStreak = 0;        // consecutive earlier frames without a world scene render
 static unsigned FrameWorldCalls = 0, FrameFirstPersonCalls = 0, FrameImageSpaceCalls = 0;
 static bool FrameWorldArgsKnown = false;
@@ -1084,6 +1086,8 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	PreSceneTimerActive = PreSceneTimer.Begin(TheRenderManager->device);
 	if (GpuTimer::MarkerHook) { GpuTimer::MarkerHook(PreSceneTimer.GetName(), true); PreSceneMarker = true; }	// UNOFFICIAL, test only
 	WorldRenderedThisFrame = false;
+	FramePreTonemapRan = false;
+	FramePostTonemapRan = false;
 	FrameWorldCalls = FrameFirstPersonCalls = FrameImageSpaceCalls = 0;
 	TerrainProbe::NewFrame();	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 	FrameWorldArgsKnown = false;
@@ -7879,7 +7883,10 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 	const bool depthFresh = FrameWorldCalls == 1 && DeferredDepth::SharedWithWorld && DeferredDepth::Ready() &&
 		CapturedNormals::Hooked && !SharedDrawState::DepthWrittenSinceCopy && !TAAEffect::UpscaledBeforeEffects();
 	SharedDrawState::WatchingDepth = false;
-	if (!pipboyOpen || pipboyLive) {
+	// On frame 0 of a paused Pip-Boy (Main_RenderMenuBackground), RenderWorldSceneGraph renders the frozen world at native
+	// resolution with IsFirstPerson == 0; resolving DepthTexture there ensures it matches the frozen background 1:1 even when
+	// RenderScale < 1.0 was active during the raising animation.
+	if (!pipboyOpen || pipboyLive || (IsFirstPerson == 0 && FrameWorldCalls == 1)) {
 		// UNOFFICIAL 2026-11-04 SkyCoverage (core/SkyCoverage.h): with the game's MSAA, each pixel's sky share from the world's depth samples,
 		// after every world draw (the distant land and objects come after the main list) and before the resolve below.
 		if (FrameWorldCalls == 1) SkyCoverage::Draw(TheRenderManager->device);
@@ -8267,7 +8274,6 @@ bool __fastcall IsWaterNodeVisibleHook(void* This, UInt32 edx, void* Ref, void* 
 
 }
 
-bool renderedSkipToggle = false;
 bool lockpickSkipToggle = false;
 
 // UNOFFICIAL 2026-11-23 RenderScaleGuard: external post-process plugins (such as DoF-Fix.dll) can invoke ImageSpaceManager::RenderEffect
@@ -8319,13 +8325,24 @@ ProcessImageSpaceShadersMethod ProcessImageSpaceShaders = reinterpret_cast<Proce
 void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTexture* SourceTarget, BSRenderedTexture* DestinationTarget) {
 	SessionLog::StageScope stage("effects");
 	if (TheShaderManager->Effects.SkinScattering) TheShaderManager->Effects.SkinScattering->Unbind();	// UNOFFICIAL the skin blur
-	bool liveRendered = false;	// FORenderedMenu, FOPipBoyManager
+
+	// UNOFFICIAL 2026-12-27: an offscreen render target whose dimensions do not match the screen (e.g. a rendered-menu /
+	// Pip-Boy UI texture pass) is never the world HDR scene; run vanilla image space directly without touching RenderScale
+	// or this frame's Pre/Post-tonemap tracking.
+	if (SourceTarget && TheRenderManager) {
+		IDirect3DTexture9* stex = SourceTarget->GetD3DTexture(0);
+		D3DSURFACE_DESC sdesc = {};
+		if (stex && SUCCEEDED(stex->GetLevelDesc(0, &sdesc)) &&
+			(sdesc.Width != TheRenderManager->width || sdesc.Height != TheRenderManager->height)) {
+			ImageSpaceScope isScope;
+			ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
+			return;
+		}
+	}
+
 	bool live3D = false;	// normal menus, but 3D (lockpick etc)
 	if (TESMain::IsMenuBackgroundReady() && TheGameMenuManager->IsLiveMenu && InterfaceManager->currentMode != 1) {
 		const bool lockpickLive = LockPickMenu::GetSingleton() && TheGameMenuManager->IsLiveMenu(Menu::kMenuType_LockPick, false, false) == GameMenuManager::MENU_LIVE;
-		const bool pipboyLive = InterfaceManager->IsPipBoyOpen() && TheGameMenuManager->IsLiveMenu(Menu::kMenuType_BigFour, false, false) == GameMenuManager::MenuPauseState::MENU_LIVE;
-		const bool renderedLive = InterfaceManager->pRenderedMenu && TheGameMenuManager->IsLiveMenu(InterfaceManager->menuStack[0], false, false) == GameMenuManager::MenuPauseState::MENU_LIVE;
-		liveRendered = pipboyLive || renderedLive;
 		live3D = lockpickLive;
 	}
 
@@ -8356,26 +8373,17 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 	else
 		lockpickSkipToggle = false;
 
-	// The same for a live rendered menu (the Pip-Boy and the like).
-	if (liveRendered) {
-		if (!renderedSkipToggle) {
-			renderedSkipToggle = true;
-			gameImageSpaceOnly();
-			return;
-		}
-		renderedSkipToggle = false;
-	}
-	else
-		renderedSkipToggle = false;
 	FrameImageSpaceCalls++;
 	if (WorldSceneGuardActive()) {
-		// No world scene has been rendered for several frames, so the depth buffers NVR's effects need are
-		// stale and they would darken the image. Let the game's own image space run on its own.
+		// No world scene has been rendered for several frames (or MenuSceneGuard caught a paused menu background such as
+		// the Pip-Boy): skip pre-tonemap effects (already baked into the frozen background) and run menu-safe post-tonemap
+		// passes (Coloring, post-LUT, PipBoyBlur DoF, Sharpening, Cinema, ImageAdjust, SkyDither) so visuals don't snap.
 		static bool announced = false;
-		if (!announced) { Logger::Log("UNOFFICIAL world scene guard: no world scene render for %u frames, Vegas Shaders effects skipped until it returns.", WorldMissStreak); announced = true; }
+		if (!announced) { Logger::Log("UNOFFICIAL world scene guard: no world scene render for %u frames, Vegas Shaders pre-tonemap effects skipped until it returns.", WorldMissStreak); announced = true; }
 #if NVR_TEST_TOOLS
 		SettingShots::BeginFrame();	// UNOFFICIAL 2026-10-20, test only: the shots go on over a menu's still background (Pip-Boy pictures)
 #endif
+		PrepareSceneCameras();
 		// UNOFFICIAL 2026-10-20 MenuSceneGuard: NVR's bloom is not drawn in these frames, so the HDR blend (ISHDRBLENDINSHADERCIN) took
 		// the last one it made, frozen (in the Pip-Boy: of the world before it opened, or of the Pip-Boy part way through opening). It
 		// takes the game's own bloom of this frame instead, as with NVR's bloom off; NVR's flag comes back with its next frame.
@@ -8388,9 +8396,81 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 			ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
 		}
 		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
+		if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup) {
+			IDirect3DSurface9* outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
+			if (outputSurface) {
+				TheShaderManager->RenderMenuSafePostEffects(outputSurface);
+				FramePostTonemapRan = true;
+				PixelInspector::CaptureIf("Final (before the HUD)", outputSurface);
+				PixelInspector::EndFrame();
 #if NVR_TEST_TOOLS
-		if (!DestinationTarget && TheRenderManager->currentRTGroup) SettingShots::Capture(TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface);
+				SettingShots::Capture(outputSurface);
+				LiveStudioBridge::TickPreHud(TheRenderManager->device, outputSurface);
 #endif
+				TheRenderManager->CheckAndTakeScreenShot(outputSurface, TheSettingManager->SettingsMain.Main.HDRScreenshot);
+			}
+		}
+		return;
+	}
+
+	// UNOFFICIAL 2026-12-27: deterministic live-menu / two-pass handling (replaces cross-frame renderedSkipToggle).
+	// When PreTonemap already ran on this frame's world HDR pass (e.g. Call 1 captured world -> DestinationTarget != nullptr,
+	// Call 2 presents background + 3D Pip-Boy -> DestinationTarget == nullptr), skip PreTonemap on Call 2 and run PostTonemap once.
+	if (FramePreTonemapRan) {
+		if (DestinationTarget != nullptr || FramePostTonemapRan) {
+			gameImageSpaceOnly();
+			return;
+		}
+		PrepareSceneCameras();
+		BloomEffect* bloom = TheShaderManager->Effects.Bloom;
+		const float bloomFlag = bloom ? bloom->Constants.ExtraData.x : 0.0f;
+		if (bloom) bloom->Constants.ExtraData.x = 0.0f;
+		FlushRenderScale(SourceTarget);
+		{
+			ImageSpaceScope isScope;
+			ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
+		}
+		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
+		if (TheRenderManager->currentRTGroup) {
+			IDirect3DSurface9* outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
+			if (outputSurface) {
+				IDirect3DDevice9* device = TheRenderManager->device;
+				const bool pausedMenuCall2 = !TheShaderManager->GameState.PipBoyLive &&
+					(TheShaderManager->GameState.PipBoyIsOn || (TESMain::IsMenuBackgroundReady() && InterfaceManager && InterfaceManager->currentMode != 1));
+				if (pausedMenuCall2) {
+					TheShaderManager->RenderMenuSafePostEffects(outputSurface);
+					FramePostTonemapRan = true;
+					PixelInspector::CaptureIf("Final (before the HUD)", outputSurface);
+					PixelInspector::EndFrame();
+#if NVR_TEST_TOOLS
+					SettingShots::Capture(outputSurface);
+					LiveStudioBridge::TickPreHud(device, outputSurface);
+#endif
+					TheRenderManager->CheckAndTakeScreenShot(outputSurface, TheSettingManager->SettingsMain.Main.HDRScreenshot);
+				}
+				else {
+					if (FrameFirstPersonCalls > 0 && TheShaderManager->Effects.CombineDepth &&
+						TheShaderManager->Effects.CombineDepth->Enabled && TheShaderManager->Effects.CombineDepth->Effect &&
+						TheShaderManager->Effects.CombineDepth->Textures.CombinedDepthSurface &&
+						TheTextureManager && TheTextureManager->DepthTexture && TheTextureManager->DepthTextureViewModel) {
+						TheShaderManager->RenderDepthAndNormals(outputSurface, false);
+					}
+					TheShaderManager->RenderEffects(outputSurface);
+					FramePostTonemapRan = true;
+					PixelInspector::CaptureIf("Final (before the HUD)", outputSurface);
+					PixelInspector::EndFrame();
+#if NVR_TEST_TOOLS
+					EffectSelfTest::Capture(EffectSelfTest::Final, outputSurface);
+					SettingShots::Capture(outputSurface);
+					LiveStudioBridge::TickPreHud(device, outputSurface);
+#endif
+					ReShadeIntegration::RenderEffects(outputSurface);
+					TheRenderManager->CheckAndTakeScreenShot(outputSurface, TheSettingManager->SettingsMain.Main.HDRScreenshot);
+					Diagnostics::OnFinalPicture(device, outputSurface);
+					ReflectionProbe::EndFrame();
+				}
+			}
+		}
 		return;
 	}
 
@@ -8433,6 +8513,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		// UNOFFICIAL 2026-10-27 RenderScale v2 (TAAUpscale.cpp): in a frame drawn small, NVR's effects run in its rect.
 		if (TheShaderManager->Effects.TAA) TheShaderManager->Effects.TAA->UpscaleBeginEffects();
 		TheShaderManager->RenderEffectsPreTonemapping(gameSurface);
+		if (mainSettings.RenderEffects && Player && Player->parentCell && !(TheShaderManager->GameState.OverlayIsOn && TESMain::IsMenuBackgroundReady()))
+			FramePreTonemapRan = true;
 
 	}
 	// UNOFFICIAL 2026-10-27 RenderScale v2: the upscale after them (also when the chain did not run); a no-op unless the frame waits for it.
@@ -8460,7 +8542,11 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 
 	if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup) {
 		outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
-		if (!mainSettings.RenderPreTonemapping) TheShaderManager->RenderEffectsPreTonemapping(outputSurface);
+		if (!mainSettings.RenderPreTonemapping) {
+			TheShaderManager->RenderEffectsPreTonemapping(outputSurface);
+			if (mainSettings.RenderEffects && Player && Player->parentCell && !(TheShaderManager->GameState.OverlayIsOn && TESMain::IsMenuBackgroundReady()))
+				FramePreTonemapRan = true;
+		}
 		// UNOFFICIAL 2026-10-26 HDR output (core\HdrOutput.h; off by default, needs NVR DXVK): settings, then the highlight gain from
 		// the scene before tonemapping and the tonemapper's SDR result (outputSurface still holds it here).
 		HdrOutput::BeginFrame(device, SourceTarget ? SourceTarget->GetD3DTexture(0) : nullptr);
@@ -8470,6 +8556,7 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 			HdrOutput::RenderGain(device, outputSurface);
 		}
 		TheShaderManager->RenderEffects(outputSurface);
+		FramePostTonemapRan = true;
 		// UNOFFICIAL 2026-10-26 pixel inspector ([Main.Develop.PixelInspector], off by default, needs NVR DXVK 1.5-debug): the final
 		// picture before the HUD, then this frame's records go to the non-waiting readback and the settings are read for the next one.
 		PixelInspector::CaptureIf("Final (before the HUD)", outputSurface);

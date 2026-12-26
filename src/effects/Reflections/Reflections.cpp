@@ -1729,6 +1729,12 @@ void ReflectionsEffect::CubeStep(IDirect3DDevice9* Device) {
 	TESObjectCELL* parentCell = Player ? Player->parentCell : nullptr;
 	void* cell = !parentCell ? nullptr : parentCell->IsInterior() ? (void*)parentCell : (void*)Player->GetWorldSpace();
 	const bool jumped = dx * dx + dy * dy + dz * dz > 1000.0 * 1000.0;
+	// UNOFFICIAL 2026-12-27 (Option C): freeze screen-space cubemap capture while the Pip-Boy is raising, open, or lowering
+	// (as long as we didn't change cell or teleport) so the glowing Pip-Boy screen/arm is never baked into Cubes.Env.
+	if (cubeValid && cell == cubeCell && !jumped && TheShaderManager->GameState.PipBoyActive) {
+		cubeStepFrame = TheFrameRateManager->FrameNumber;
+		return;
+	}
 	// UNOFFICIAL 2026-10-18: FrameNumber, not UpdateConstants calls: with those (two a frame) 'cubeFrame + 1 != frame' was true every
 	// frame, so the cube was emptied every frame and never built up what was seen around.
 	const UINT now = TheFrameRateManager->FrameNumber;

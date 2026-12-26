@@ -389,8 +389,8 @@ namespace GunFX {
 	}
 
 	inline bool IsMenuOpen() {
-		return (InterfaceManager && InterfaceManager->IsPipBoyOpen()) ||
-			(TheShaderManager && (TheShaderManager->GameState.PipBoyIsOn || TheShaderManager->GameState.VATSIsOn));
+		return (InterfaceManager && InterfaceManager->IsPipBoyActive()) ||
+			(TheShaderManager && (TheShaderManager->GameState.PipBoyActive || TheShaderManager->GameState.VATSIsOn));
 	}
 
 	inline bool IsPlayerWeaponDrawn() {

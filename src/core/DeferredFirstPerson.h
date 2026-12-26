@@ -221,7 +221,11 @@ namespace DeferredFirstPerson {
 		// or sun this frame to light the arm from (bench 20261125-085930-slotA: with this check off, first person fell back on "the world's
 		// G-buffer was not captured this frame"); VATS targeting and its kill camera draw no view model at all (20261125-090315-slotA: no
 		// view-model span after VATS opened), so there is nothing for the deferred passes to light)
-		if (!why && (InterfaceManager->IsPipBoyOpen() || gs.PipBoyIsOn)) why = "the Pip-Boy is open";
+		// (2026-12-27 Pip-Boy pipeline fix): in paused Pip-Boy mode there is no world G-buffer/lamp/sun pass once open, so
+		// switch cleanly to forward as soon as the raise animation begins (IsPipBoyActive) instead of snapping mid-screen at
+		// pipBoyMode 2->3. Under live-menu Pip-Boy mods (gs.PipBoyLive), keep DeferredFirstPerson active when the world's
+		// G-buffer was captured this frame (automatically guarded by the CapturedNormals check below).
+		if (!why && (((InterfaceManager && InterfaceManager->IsPipBoyActive()) || gs.PipBoyActive) && !gs.PipBoyLive)) why = "the Pip-Boy is open";
 		else if (gs.VATSIsOn) why = "VATS";
 		// (2026-11-24 fd-complete batch 2: Bodycam no longer sends first person forward: it only widens the world camera's field of view, which
 		// FrustumWhy / MakeFrame's tangent rescale already handle; [Main.Main.Quality] DeferredFirstPersonBodycam false = forward under it, as before)

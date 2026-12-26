@@ -975,7 +975,10 @@ public:
 	}
 	// Corner notification, 2 seconds (0x7052F0).
 	void ShowMessage(const char* Message) { CdeclCall<bool>(0x007052F0, Message, (UInt32)0, (const char*)nullptr, (const char*)nullptr, 2.0f, false); }
-	UInt8 IsPipBoyOpen() { return pipBoyMode == 3; }
+	UInt8 IsPipBoyOpen() const { return pipBoyMode == 3; }
+	// pipBoyMode (InterfaceManager +0x4BC, 0x0070EE80): 0=closed, 1=opening/wait, 2=raising, 3=open, 4=closing, 5=lowering
+	bool IsPipBoyActive() const { return pipBoyMode != 0; }
+	bool IsPipBoyTransitioning() const { return pipBoyMode != 0 && pipBoyMode != 3; }
 };
 
 class TimeGlobals {	// 0x18 bytes

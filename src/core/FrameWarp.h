@@ -107,7 +107,7 @@ namespace FrameWarp {
 		const bool inMenuOrCut =
 			!Player || !Player->parentCell ||
 			!ui || ui->currentMode != 1 || ui->IsActive(Menu::kMenuType_Loading) ||
-			gs.PipBoyIsOn || gs.VATSIsOn || gs.OverlayIsOn || gs.isDialog || gs.isPersuasion || gs.FaceMenuIsOn || gs.isCameraCut ||
+			gs.PipBoyActive || gs.VATSIsOn || gs.OverlayIsOn || gs.isDialog || gs.isPersuasion || gs.FaceMenuIsOn || gs.isCameraCut ||
 			ImGuiManager::IsVisible();
 
 		// Extract current camera axes (InvViewMatrix rows: row0=Right, row1=Up, row2=Forward in Gamebryo Z-up world).

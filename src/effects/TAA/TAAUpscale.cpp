@@ -479,8 +479,9 @@ void TAAEffect::NoteGpuWorldDraw() {
 }
 
 bool TAAEffect::RenderScaleTempSkipped() const {
+	const bool pipboyPaused = InterfaceManager && InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyLive;
 	return FSRSettings.RenderScale < 0.999f && !Up.Failed && !GuardNativeOnly &&
-		(Up.SkippedTempThisFrame || (InterfaceManager && InterfaceManager->IsPipBoyOpen()) ||
+		(Up.SkippedTempThisFrame || pipboyPaused ||
 		TheShaderManager->GameState.OverlayIsOn || !Player || !Player->parentCell);
 }
 
@@ -573,7 +574,7 @@ bool TAAEffect::UpscaleBegin(bool firstWorld) {
 	if (Up.Failed) return skip(SkipFailed);
 	if (!FSRWanted()) return skip(SkipExtension);
 	if (!TheRenderManager->RESZ) return skip(SkipResz);
-	if (InterfaceManager->IsPipBoyOpen()) return skip(SkipPipBoy);
+	if (InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyLive) return skip(SkipPipBoy);
 	NiCamera* camera = WorldSceneGraph ? WorldSceneGraph->camera : nullptr;
 	if (!camera || camera->Frustum.Ortho) return skip(SkipCamera);
 	const NiViewport& port = camera->ViewPort;
@@ -1234,8 +1235,9 @@ void TAAEffect::UpscaleAfterEffects(IDirect3DSurface9* GameSurface) {
 	const bool needNormals = TheShaderManager->PostTonemapNeedsNormals();
 	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth();
 	const bool needDepth = TheShaderManager->PostUpscaleNeedsDepth(false);
-	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade;
-	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade;
+	const bool pipboyLive = TheShaderManager->GameState.PipBoyLive;
+	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade || pipboyLive;
+	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade && !pipboyLive;
 
 	bool upscaledDepthDone = !needAnyDepth;
 	if (!upscaledDepthDone && onlyCombinedDepth && TheShaderManager->Effects.CombineDepth) {
@@ -1309,8 +1311,9 @@ void TAAEffect::UpscaleAfterRayReconstruction(IDirect3DDevice9* Device, IDirect3
 	const bool needNormals = TheShaderManager->PostTonemapNeedsNormals();
 	const bool needVmDirect = TheShaderManager->PostTonemapNeedsViewModelDepth();
 	const bool needDepth = TheShaderManager->PostUpscaleNeedsDepth(true);
-	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade;
-	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade;
+	const bool pipboyLive = TheShaderManager->GameState.PipBoyLive;
+	const bool needAnyDepth = needDepth || needNormals || needVmDirect || reshade || pipboyLive;
+	const bool onlyCombinedDepth = needDepth && !needNormals && !needVmDirect && !reshade && !pipboyLive;
 
 	bool upscaledDepthDone = !needAnyDepth;
 	if (!upscaledDepthDone && onlyCombinedDepth && TheShaderManager->Effects.CombineDepth) {

@@ -325,8 +325,10 @@ namespace ViewModelMotion {
 		if (SceneTarget) { SceneTarget->Release(); SceneTarget = nullptr; }
 		if (ProjTarget) { ProjTarget->Release(); ProjTarget = nullptr; }
 
+		const bool pipboySkip = ((InterfaceManager && InterfaceManager->IsPipBoyActive()) || (TheShaderManager && TheShaderManager->GameState.PipBoyActive)) &&
+			!(TheShaderManager && TheShaderManager->GameState.PipBoyLive);
 		if (HooksInstalled && d && TheRenderManager && Player && Player->IsDrawnFirstPerson() &&
-			!InterfaceManager->IsPipBoyOpen() && !TheShaderManager->GameState.PipBoyIsOn && !TheShaderManager->GameState.OverlayIsOn) {
+			!pipboySkip && !TheShaderManager->GameState.OverlayIsOn) {
 			SavedWorldInvProj = TheRenderManager->InvProjMatrix;
 			SavedWorldInvView = TheRenderManager->InvViewMatrix;
 			if (SUCCEEDED(d->GetRenderTarget(0, &ProjTarget)) && ProjTarget) {
@@ -342,7 +344,7 @@ namespace ViewModelMotion {
 
 		if (Failed || !HooksInstalled || !d || !wantCapture || nativeLayer) return;
 		if (!Player || !Player->IsDrawnFirstPerson() || !Player->firstPersonNiNode) return;
-		if (InterfaceManager->IsPipBoyOpen() || TheShaderManager->GameState.PipBoyIsOn || TheShaderManager->GameState.OverlayIsOn) return;
+		if (pipboySkip || TheShaderManager->GameState.OverlayIsOn) return;
 
 		IDirect3DSurface9* rt = nullptr;
 		IDirect3DSurface9* ds = nullptr;
