@@ -46,6 +46,7 @@
 #include "Bodycam/Bodycam.h"
 #include "Dream/Dream.h"	// "fun" trip look, off by default (from the author's DreamSim)
 #include "Reflections/Reflections.h"
+#include "Aurora/Aurora.h"
 #include "VolumetricClouds/VolumetricClouds.h"
 #include "DitherBuster/DitherBuster.h"
 #include "SMAA/SMAA.h"

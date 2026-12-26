@@ -1,0 +1,25 @@
+[_Shaders.Aurora.Main]
+Preset = 0
+Schedule = 0
+Intensity = 1.25
+CurtainHeight = 1.05
+Scale = 1.0
+Speed = 1.0
+Striation = 0.82
+RibbonMix = 0.52
+Steps = 20
+AmbientStrength = 0.35
+WaterReflections = 1.0
+CloudAttenuation = 0.55
+BottomColorR = 0.95
+BottomColorG = 0.22
+BottomColorB = 0.88
+MidColorR = 0.10
+MidColorG = 0.95
+MidColorB = 0.74
+TopColorR = 0.34
+TopColorG = 0.18
+TopColorB = 0.92
+
+[_Shaders.Aurora.Status]
+Enabled = false

@@ -961,6 +961,10 @@ void VolumetricCloudsEffect::DrawIntoReflection(IDirect3DDevice9* Device) {
 	if (!reflectTarget) return;
 	IDirect3DSurface9* target = reflectTarget; IDirect3DSurface9* depth = reflectDepth;
 	reflectTarget = nullptr; reflectDepth = nullptr;
+	// Draw aurora into the water reflection right before clouds so clouds silhouette in front of reflected aurora too.
+	if (AuroraEffect* aurora = TheShaderManager ? TheShaderManager->Effects.Aurora : nullptr) {
+		aurora->DrawIntoReflectionSurface(Device, target, depth, reflectView, reflectProj);
+	}
 	D3DSURFACE_DESC desc;
 	if (ReflectionWanted() && SUCCEEDED(target->GetDesc(&desc)) && (reflectState || SUCCEEDED(Device->CreateStateBlock(D3DSBT_ALL, &reflectState)))) {
 		const bool reversed = TheRenderManager->IsReversedDepth();

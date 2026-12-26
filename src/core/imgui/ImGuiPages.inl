@@ -210,6 +210,20 @@ static const MenuGroup kMenuGroups[] = {
 	{ "Shaders.Cloth.Main", "Test tools", "LogAuto, LogMatches, TimeOffset",
 		FogType::None, false, nullptr, nullptr },
 
+	// Shaders.Aurora.Main
+	{ "Shaders.Aurora.Main", "Look and schedule",
+		"Preset, Schedule, Intensity, CloudAttenuation",
+		FogType::None, true, "Choose an aurora colour mood, when it appears at night, and overall brightness.", nullptr },
+	{ "Shaders.Aurora.Main", "Curtain shape and motion",
+		"CurtainHeight, Scale, Speed, Striation, RibbonMix, Steps",
+		FogType::None, false, "Adjust vertical ray striations, sweeping overhead ribbons, animation speed, and raymarch quality.", nullptr },
+	{ "Shaders.Aurora.Main", "World and water integration",
+		"AmbientStrength, WaterReflections",
+		FogType::None, false, "Subtle cool night ambient glow on snow and terrain, plus reflections in Lake Mead and rivers.", nullptr },
+	{ "Shaders.Aurora.Main", "Custom palette (Preset = Custom)",
+		"BottomColorR, BottomColorG, BottomColorB, MidColorR, MidColorG, MidColorB, TopColorR, TopColorG, TopColorB",
+		FogType::None, false, "Lower curtain rim, glowing core, and upper veil colours used when Preset is set to Custom.", nullptr },
+
 	// Shaders.VolumetricClouds.Main
 	{ "Shaders.VolumetricClouds.Main", "Cover and weather",
 		"CoveragePleasant, CoverageCloudy, CoverageRainy, CoverageSnow, WeatherSize, FromWeatherTextures, WeatherTint",
@@ -3154,6 +3168,7 @@ static void RenderCatSky() {
 	if (BeginCategoryColumns()) {
 		ImGui::TableNextColumn();
 		DrawSimpleEffectCard("Sky", "Sky & realistic atmosphere", { "Main", "Physical", "Clouds" }, "Sky tinting, stars, moon, and physically simulated sky.");
+		DrawSimpleEffectCard("Aurora", "Aurora borealis", { "Main" }, "Multi-layer 3D volumetric northern lights at night with water reflections and night sky tint.");
 		DrawSimpleEffectCard("VolumetricClouds", "Volumetric clouds", { "Main" }, "3D drifting volumetric clouds and cloud shadows.");
 		DrawSimpleEffectCard("VolumetricFog", "Volumetric fog", { "Main", "Night", "Interiors" }, "Atmospheric distance haze and indoor fog.");
 

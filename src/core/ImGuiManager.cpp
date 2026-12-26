@@ -428,6 +428,7 @@ static void ReleaseDeviceResources(bool shutdown) {
 	RtDenoise::ReleaseResources();
 	if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 	if (TheShaderManager) {
+		if (TheShaderManager->Effects.Aurora) TheShaderManager->Effects.Aurora->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.VolumetricFog) TheShaderManager->Effects.VolumetricFog->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.DepthOfField) TheShaderManager->Effects.DepthOfField->OnDeviceLost();

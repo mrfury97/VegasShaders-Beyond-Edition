@@ -597,6 +597,19 @@ void ShaderManager::PreStep_SkyViewTable(ChainContext& ctx) {
 	}
 }
 
+void ShaderManager::PreStep_Aurora(ChainContext& ctx) {
+	static GpuTimer auroraTimer("Aurora borealis");
+	IDirect3DDevice9* Device = ctx.Device;
+	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
+	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
+	// UNOFFICIAL, optional: multi-layer 3D volumetric northern lights (Aurora.h). Runs right before VolumetricClouds so
+	// clouds naturally silhouette in front when the pre-particles WorldSky pass didn't already draw it.
+	if (wouldRender(Effects.Aurora)) {
+		GpuProfileScope gpu(auroraTimer, Device);
+		Effects.Aurora->RenderAurora(Device, RenderTarget, TheTextureManager->RenderedSurface, SourceSurface);
+	}
+}
+
 void ShaderManager::PreStep_VolumetricClouds(ChainContext& ctx) {
 	static GpuTimer cloudsTimer("Volumetric clouds");
 	IDirect3DDevice9* Device = ctx.Device;
@@ -1623,6 +1636,7 @@ static const EffectChain::Step PreTonemapSteps[] = {
 	{ "MaterialCapture", EffectChain::PreTonemap, &ShaderManager::PreStep_MaterialCapture },
 	{ "SkinScattering", EffectChain::PreTonemap, &ShaderManager::PreStep_SkinScattering },
 	{ "SkyViewTable", EffectChain::PreTonemap, &ShaderManager::PreStep_SkyViewTable },
+	{ "Aurora", EffectChain::PreTonemap, &ShaderManager::PreStep_Aurora },
 	{ "VolumetricClouds", EffectChain::PreTonemap, &ShaderManager::PreStep_VolumetricClouds },
 	{ "AmbientLightTakeover", EffectChain::PreTonemap, &ShaderManager::PreStep_AmbientLightTakeover },
 	{ "CompositePlan", EffectChain::PreTonemap, &ShaderManager::PreStep_CompositePlan },

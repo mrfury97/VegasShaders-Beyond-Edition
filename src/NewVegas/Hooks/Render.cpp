@@ -5294,6 +5294,10 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 		clouds->Constants.Hide.x = reflections ? clouds->HideGameCloudsInReflection : scopeClouds ? 0.0f : clouds->HideGameClouds;
 		if (reflections && clouds->HideGameCloudsInReflection > 0.0f) clouds->CaptureReflection(TheRenderManager->device);
 	}
+	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections) {
+		if (AuroraEffect* aurora = TheShaderManager->Effects.Aurora)
+			aurora->CaptureReflection(TheRenderManager->device);
+	}
 
 	// 2026-11-03: only shaders NVR made are set up (ShaderRecord.h ShaderOwnership: Real Time Reflections' own env shaders stay its own)
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the two answers kept for GameShaderPairs::BeforeBind below, which asked them again
@@ -7358,6 +7362,8 @@ void __fastcall RenderBlendedHook(void* This, UInt32 edx, UInt32 Arg) {
 	BlendedLayerFix::Scope layerFix(This, Arg, SandstormGlass::InWorldScene);	// UNOFFICIAL 2026-11-23: draw surface-hugging AO/decals before smoke/particles and keep their z-write off across RenderBlended
 	if (SandstormGlass::InWorldScene && ShaderSplit::CurrentContext == ShaderSplit::World && Arg == 0 &&
 		TheSettingManager->SettingsMain.Main.RenderEffects) {
+		if (AuroraEffect* aurora = TheShaderManager->Effects.Aurora)
+			aurora->CompositeIntoWorldSky(TheRenderManager->device);
 		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds)
 			clouds->CompositeIntoWorldSky(TheRenderManager->device);
 	}
@@ -7769,6 +7775,8 @@ void __fastcall RenderWorldSceneGraphHook(Main* This, UInt32 edx, Sun* SkySun, U
 	// UNOFFICIAL 2026-10-27 RenderScale ([Shaders.TAA.FSR], TAAUpscale.cpp): also sets the world camera's viewport to the lower internal
 	// resolution when that is on (the frame's first world scene only). A no-op otherwise.
 	if (FrameWorldCalls == 1 && TheSettingManager->SettingsMain.Main.RenderEffects) {
+		if (AuroraEffect* aurora = TheShaderManager->Effects.Aurora)
+			aurora->RenderBuffersForWorld(TheRenderManager->device);
 		if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds)
 			clouds->RenderBuffersForWorld(TheRenderManager->device);
 	}
@@ -8160,6 +8168,7 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 		RenderReflections(This, Camera, SceneNode);
 		ShaderSplit::EndContext();
 		if (!skipPlanar) {
+			if (AuroraEffect* aurora = TheShaderManager->Effects.Aurora) aurora->EndReflectionPass(TheRenderManager->device);
 			if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
 		}
 		return;
@@ -8188,6 +8197,7 @@ void __fastcall RenderReflectionsHook(WaterManager* This, UInt32 edx, NiCamera* 
 		RenderReflections(This, Camera, SceneNode);
 		ShaderSplit::EndContext();
 		if (!skipPlanar) {
+			if (AuroraEffect* aurora = TheShaderManager->Effects.Aurora) aurora->EndReflectionPass(TheRenderManager->device);
 			if (VolumetricCloudsEffect* clouds = TheShaderManager->Effects.VolumetricClouds) clouds->EndReflectionPass(TheRenderManager->device);	// UNOFFICIAL
 		}
 	}

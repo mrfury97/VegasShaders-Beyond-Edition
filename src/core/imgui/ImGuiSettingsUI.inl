@@ -1073,6 +1073,19 @@ static const char* const kModifiers[] = { "0 - Off", "1 - Ctrl", "2 - Alt", "3 -
 static const char* const kRtSunModes[] = { "0 - Combine with cascades", "1 - Replace cascades" };
 static const char* const kCharMapFits[] = { "0 - Head & upper body", "1 - Whole actor" };
 static const char* const kSkyDitherPatterns[] = { "0 - Dynamic per-frame noise", "1 - Fixed screen pattern" };
+static const char* const kAuroraPresets[] = {
+	"0 - Dynamic Night Cycle",
+	"1 - Skyrim Violet-Aqua",
+	"2 - Emerald Ribbon",
+	"3 - Nordic Teal",
+	"4 - Custom Colours"
+};
+static const char* const kAuroraSchedules[] = {
+	"0 - Every Clear Night",
+	"1 - Rare Nightly Cycle",
+	"2 - Snow / Cold Weather Only",
+	"3 - Always On (Preview)"
+};
 static const char* const kFootprintShapes[] = { "0 - Oval", "1 - Boot" };
 static const char* const kPtLampFalloffs[] = { "0 - Game", "1 - Inverse-square" };
 static const char* const kSmokeTests[] = {
@@ -1107,6 +1120,8 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Shaders.ShadowsExteriors.RT.Mode", NAMES(kRtSunModes) },
 		{ "Shaders.ShadowsExteriors.ShadowMaps.CharacterShadowMapFit", NAMES(kCharMapFits) },
 		{ "Shaders.SkyDither.Main.Pattern", NAMES(kSkyDitherPatterns) },
+		{ "Shaders.Aurora.Main.Preset", NAMES(kAuroraPresets) },
+		{ "Shaders.Aurora.Main.Schedule", NAMES(kAuroraSchedules) },
 		{ "Shaders.SnowAccumulation.Main.PersistentFootprintShape", NAMES(kFootprintShapes) },
 		{ "Main.Main.RayTracing.PTLampFalloff", NAMES(kPtLampFalloffs) },
 	};
@@ -1696,6 +1711,22 @@ static const SimpleRow kSimpleRows[] = {
 	// Sky (Clouds)
 	{ "Shaders.Sky.Clouds", "Transparency", "Flat cloud transparency", nullptr, "How see-through the game's flat clouds are." },
 	{ "Shaders.Sky.Clouds", "Brightness", "Flat cloud brightness", nullptr, "How bright the game's flat clouds are." },
+	// Aurora (Main)
+	{ "Shaders.Aurora.Main", "Preset", "Aurora palette", nullptr, "Dynamic Night Cycle morphs smoothly between Emerald, Violet-Aqua, and Nordic Teal over the night." },
+	{ "Shaders.Aurora.Main", "Schedule", "When aurora appears", nullptr, "Every Clear Night, Rare Nightly Cycle (~38% of nights), Snow/Cold Weather & alpine peaks only, or Always On for live preview." },
+	{ "Shaders.Aurora.Main", "Intensity", "Brightness", nullptr, "Overall brightness of the aurora curtains in the night sky." },
+	{ "Shaders.Aurora.Main", "CurtainHeight", "Curtain height", nullptr, "How tall the glowing vertical curtains reach up across the sky dome." },
+	{ "Shaders.Aurora.Main", "Scale", "Pattern scale", nullptr, "Horizontal scale of the folding aurora arcs and ribbons." },
+	{ "Shaders.Aurora.Main", "Speed", "Animation speed", nullptr, "How fast the aurora curtains drift, fold, and shimmer." },
+	{ "Shaders.Aurora.Main", "Striation", "Vertical ray striations", nullptr, "Sharpness of the tall vertical magnetic-field light shafts inside the curtains." },
+	{ "Shaders.Aurora.Main", "RibbonMix", "Broad ribbons vs tall curtains", nullptr, "Lower emphasizes tall vertical cathedral curtains; higher emphasizes wide sweeping overhead ribbons." },
+	{ "Shaders.Aurora.Main", "Steps", "Raymarch steps", nullptr, "Half-resolution volumetric steps (24 is smooth and fast; higher adds finer vertical detail)." },
+	{ "Shaders.Aurora.Main", "AmbientStrength", "Night sky ambient wash", nullptr, "Subtle cool cyan/emerald night skylight cast onto snow and terrain when the aurora is bright." },
+	{ "Shaders.Aurora.Main", "WaterReflections", "Water reflection strength", nullptr, "How brightly the aurora reflects in Lake Mead, rivers, and planar water surfaces." },
+	{ "Shaders.Aurora.Main", "CloudAttenuation", "Dimming in overcast weather", nullptr, "How strongly heavy cloud cover and storms dim the aurora." },
+	{ "Shaders.Aurora.Main", "BottomColorR", "Lower rim colour", nullptr, "Lower edge colour of the curtains when Preset is Custom." },
+	{ "Shaders.Aurora.Main", "MidColorR", "Core colour", nullptr, "Main glowing body colour when Preset is Custom." },
+	{ "Shaders.Aurora.Main", "TopColorR", "Upper veil colour", nullptr, "High-altitude upper fade colour when Preset is Custom." },
 	// VolumetricClouds (Main)
 	{ "Shaders.VolumetricClouds.Main", nullptr, "Cloud quality",
 		"Low: Resolution=0 Steps=32 | Medium: Resolution=0 Steps=48 | High: Resolution=1 Steps=64 | Very high: Resolution=2 Steps=64",

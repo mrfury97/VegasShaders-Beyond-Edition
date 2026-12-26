@@ -488,6 +488,14 @@ void PBRShaders::UpdateConstants() {
 		powf((std::max)(cellAmb.y, 0.0f), ambG),
 		powf((std::max)(cellAmb.z, 0.0f), ambG)
 	};
+	if (TheShaderManager->GameState.isExterior && TheShaderManager->Effects.Aurora) {
+		D3DXVECTOR3 auroraAmb(0.0f, 0.0f, 0.0f);
+		if (TheShaderManager->Effects.Aurora->CurrentAmbientTint(auroraAmb)) {
+			ambLin[0] += auroraAmb.x;
+			ambLin[1] += auroraAmb.y;
+			ambLin[2] += auroraAmb.z;
+		}
+	}
 	IblAmbient = D3DXVECTOR4(
 		ambLin[0] * ambScale,
 		ambLin[1] * ambScale,

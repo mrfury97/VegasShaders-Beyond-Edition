@@ -225,6 +225,7 @@
     <ClCompile Include="..\src\effects\Bodycam\Bodycam.cpp" />
     <ClCompile Include="..\src\effects\Dream\Dream.cpp" />
     <ClCompile Include="..\src\effects\Reflections\Reflections.cpp" />
+    <ClCompile Include="..\src\effects\Aurora\Aurora.cpp" />
     <ClCompile Include="..\src\effects\VolumetricClouds\VolumetricClouds.cpp" />
     <ClCompile Include="..\src\effects\BounceLight\BounceLight.cpp" />
     <ClCompile Include="..\src\effects\Skin\Skin.cpp" />
@@ -411,6 +412,7 @@
     <ClInclude Include="..\src\effects\Bodycam\BodycamAudio.h" />
     <ClInclude Include="..\src\effects\Dream\Dream.h" />
     <ClInclude Include="..\src\effects\Reflections\Reflections.h" />
+    <ClInclude Include="..\src\effects\Aurora\Aurora.h" />
     <ClInclude Include="..\src\effects\VolumetricClouds\VolumetricClouds.h" />
     <ClInclude Include="..\src\effects\BounceLight\BounceLight.h" />
     <ClInclude Include="..\src\effects\BounceLight\BounceLightMath.h" />

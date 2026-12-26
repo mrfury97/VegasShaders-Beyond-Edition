@@ -164,6 +164,7 @@ public:
 	void					PreStep_MaterialCapture(ChainContext& ctx);
 	void					PreStep_SkinScattering(ChainContext& ctx);
 	void					PreStep_SkyViewTable(ChainContext& ctx);
+	void					PreStep_Aurora(ChainContext& ctx);
 	void					PreStep_VolumetricClouds(ChainContext& ctx);
 	void					PreStep_AmbientLightTakeover(ChainContext& ctx);
 	void					PreStep_CompositePlan(ChainContext& ctx);
@@ -267,6 +268,7 @@ public:
 		BodycamEffect*			Bodycam;			// UNOFFICIAL, testbed: police body-camera look
 		DreamEffect*			Dream;				// "fun" trip look (from the author's DreamSim), off by default
 		SkyDitherEffect*		SkyDither;			// UNOFFICIAL: breaks up the sky's banding before the 8-bit screen
+		AuroraEffect*			Aurora;				// UNOFFICIAL: multi-layer 3D volumetric northern lights (Aurora.h)
 		VolumetricCloudsEffect*	VolumetricClouds;	// UNOFFICIAL: 3D clouds in place of the game's cloud layers
 		DitherBusterEffect*		DitherBuster;
 		SMAAEffect*				SMAA;

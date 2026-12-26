@@ -232,7 +232,7 @@ static const EffectGroup kEffectGroups[] = {
 	{ "Lighting", "@IndirectLighting, AmbientLight, AmbientOcclusion, BounceLight, Specular, PBR, Reflections, Flashlight" },
 	{ "Shadows", "ShadowsExteriors, ShadowsInteriors" },
 	{ "Ray tracing", nullptr },
-	{ "Sky and atmosphere", "Sky, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze" },
+	{ "Sky and atmosphere", "Sky, Aurora, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze" },
 	{ "Weather and water", "Precipitations, Snow, SnowAccumulation, WetnessEffects, Puddles, Water, Underwater, WaterLens" },
 	{ "Ground and plants", "Terrain, POM, Grass, Plants" },
 	{ "Characters", "Skin, Cloth, PipboyFit, HandBlood" },

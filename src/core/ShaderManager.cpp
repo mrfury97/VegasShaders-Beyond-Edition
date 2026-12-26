@@ -363,6 +363,7 @@ void ShaderManager::Initialize() {
 	EnrollEffect<ReflectionsEffect>(sm, sm->Effects.Reflections);
 	EnrollEffect<WetnessReflectionsEffect>(sm, sm->Effects.WetnessReflections);	// UNOFFICIAL 2026-11-04 Wetness Effects
 	EnrollEffect<HudRaindropsEffect>(sm, sm->Effects.HudRaindrops);
+	EnrollEffect<AuroraEffect>(sm, sm->Effects.Aurora);
 	EnrollEffect<VolumetricCloudsEffect>(sm, sm->Effects.VolumetricClouds);
 	EnrollEffect<DitherBusterEffect>(sm, sm->Effects.DitherBuster);
 	EnrollEffect<SMAAEffect>(sm, sm->Effects.SMAA);

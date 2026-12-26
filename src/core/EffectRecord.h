@@ -108,7 +108,7 @@ public:
 			"BloomLegacy", "Coloring", "LUT", "Cinema", "DepthOfField", "Debug", "GodRays",
 			"ImageAdjust", "Lens", "SunGlare", "LowHF", "MotionBlur", "Precipitations",
 			"Sharpening", "BounceLight", "PointShadows2", "Specular", "Snow", "WaterLens",
-			"HeatHaze", "Sandstorm", "VolumetricLight", "SkyDither", "Bodycam", "Dream",
+			"HeatHaze", "Sandstorm", "VolumetricLight", "SkyDither", "Aurora", "Bodycam", "Dream",
 			"DitherBuster", "SMAA", "FXAA", "DustMotes"
 		};
 		for (const char* k : kEligible) if (strcmp(name, k) == 0) return true;

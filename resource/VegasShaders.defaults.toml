@@ -2531,6 +2531,31 @@ Pattern = 0                           # 0 = a new noise pattern every frame (the
 [_Shaders.SkyDither.Status]
 Enabled = true                         # Sky dither: hides the banding in the sky's gradients. Very cheap.
 
+[_Shaders.Aurora.Main]
+Preset = 0
+Schedule = 0
+Intensity = 1.25
+CurtainHeight = 1.05
+Scale = 1.0
+Speed = 1.0
+Striation = 0.82
+RibbonMix = 0.52
+Steps = 20
+AmbientStrength = 0.35
+WaterReflections = 1.0
+CloudAttenuation = 0.55
+BottomColorR = 0.95
+BottomColorG = 0.22
+BottomColorB = 0.88
+MidColorR = 0.10
+MidColorG = 0.95
+MidColorB = 0.74
+TopColorR = 0.34
+TopColorG = 0.18
+TopColorB = 0.92
+
+[_Shaders.Aurora.Status]
+Enabled = false
 [_Shaders.VolumetricClouds.Main]
 CloudBase = 1500.0                     # [200-8000] Height of the bottom of the cloud layer, in metres (70 game units each).
 Thickness = 1800.0                     # [100-6000] How deep the cloud layer is, in metres. Deeper: taller heaped clouds, darker undersides.

@@ -1,0 +1,5 @@
+Effects\Aurora.fx.hlsl
+Compute\AuroraMarch.frag
+Compute\AuroraMarch.spv
+Compute\AuroraComposite.frag
+Compute\AuroraComposite.spv
