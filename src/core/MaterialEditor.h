@@ -34,6 +34,13 @@ namespace MaterialEditorBridge {
 		bool                     hasLiveOverride = false;
 	};
 
+	struct LoadedOverrideFile {
+		std::string label;
+		std::string fullPath;
+		int         ruleCount = 0;
+		int         errorCount = 0;
+	};
+
 	bool        QueryRule(const std::string& normPath, const char* meshName, MaterialRules::Rule& outRule, bool& outIsFileRule, bool& outHasLiveOverride, const MaterialRules::MeshSignals* signals = nullptr);
 	bool        QueryRuleDetailed(const std::string& normPath, const char* meshName, RuleMatchInfo& outInfo, const MaterialRules::MeshSignals* signals = nullptr);
 	std::vector<MaterialRules::Rule> ListMaterialClasses();
@@ -53,6 +60,8 @@ namespace MaterialEditorBridge {
 
 	std::string MaterialsFilePath();
 	std::string UserMaterialsFilePath();
+	std::string OverridesDirPath();
+	std::vector<LoadedOverrideFile> ListLoadedOverrideFiles();
 	bool        IsRmaosCompiled();
 }
 

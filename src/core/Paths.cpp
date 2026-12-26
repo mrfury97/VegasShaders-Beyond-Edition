@@ -85,6 +85,8 @@ const std::string& GameRoot() {
 }
 
 std::string PluginsDir() { return GameRoot() + "\\Data\\NVSE\\Plugins\\"; }
+std::string OverridesDir() { return GameRoot() + "\\" + DataRoot() + "Overrides\\"; }
+std::string GameOverridesDir() { return GameRoot() + "\\VegasShaders\\Overrides\\"; }
 
 std::string ModuleDir() {
 	HMODULE self = nullptr;

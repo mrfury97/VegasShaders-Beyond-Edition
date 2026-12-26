@@ -315,6 +315,7 @@ struct EditorState {
 	char                    classFilter[64] = {};
 	char                    customClassName[64] = {};
 	char                    userRuleFilter[64] = {};
+	char                    exportOverrideName[64] = "MyMod_Materials";
 	std::unordered_map<std::string, MaterialRules::Rule> liveTexMap;
 	std::unordered_map<std::string, MaterialRules::Rule> liveMeshMap;
 	std::vector<PendingRuleWrite> stagedWrites;
@@ -340,9 +341,11 @@ struct EditorState {
 	const void*             lastHoverGeo = nullptr;
 	HoverInfo               hover;
 
-	// Managed user rules cache
+	// Managed user rules & loaded override files caches
 	std::vector<UserRuleEntry> userRules;
 	bool                       userRulesLoaded = false;
+	uint32_t                   overrideFilesRevision = 0u;
+	std::vector<MaterialEditorBridge::LoadedOverrideFile> loadedOverrideFiles;
 
 	bool                    detachedWindow = false;
 	int                     editorTab = 0; // 0 = _rmaos.dds Map Tuner, 1 = Material Rules
@@ -2456,6 +2459,128 @@ void DrawRmaosTunerTab(const TargetPart& part) {
 	}
 }
 
+std::string SanitizeOverrideFilename(const char* raw) {
+	if (!raw) return {};
+	std::string out;
+	for (const char* p = raw; *p && out.size() < 56; ++p) {
+		const unsigned char c = (unsigned char)*p;
+		if (isalnum(c) || c == '_' || c == '-' || c == '.') out.push_back((char)c);
+		else if (c == ' ') out.push_back('_');
+	}
+	while (!out.empty() && (out.front() == '.' || out.front() == '_')) out.erase(out.begin());
+	if (out.size() >= 4 && _stricmp(out.c_str() + out.size() - 4, ".txt") == 0) out.resize(out.size() - 4);
+	while (!out.empty() && out.back() == '.') out.pop_back();
+	if (out.empty()) return {};
+	return out + ".txt";
+}
+
+bool ExportUserRulesToOverrideFile(const char* rawName) {
+	const std::string fn = SanitizeOverrideFilename(rawName);
+	if (fn.empty()) {
+		SetStatus("Enter a valid override filename (letters, digits, _ or -).", true);
+		return false;
+	}
+	if (_stricmp(fn.c_str(), "VegasShaders.materials.txt") == 0 ||
+	    _stricmp(fn.c_str(), "VegasShaders.materials.user.txt") == 0) {
+		SetStatus("Reserved filename; pick a mod-specific name like MyMod_Materials.", true);
+		return false;
+	}
+	const std::string userPath = MaterialEditorBridge::UserMaterialsFilePath();
+	std::ifstream in(userPath, std::ios::binary);
+	if (!in) {
+		SetStatus("No saved rules in VegasShaders.materials.user.txt to export (click Save All first).", true);
+		return false;
+	}
+	std::stringstream ss;
+	ss << in.rdbuf();
+	const std::string content = ss.str();
+	if (content.empty()) {
+		SetStatus("VegasShaders.materials.user.txt is empty.", true);
+		return false;
+	}
+	const std::string dir = MaterialEditorBridge::OverridesDirPath();
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	const std::string outPath = dir + fn;
+	if (!WriteBytesAtomic(outPath, content.data(), content.size())) {
+		SetStatus("Failed to write override file: " + outPath, true);
+		return false;
+	}
+	MaterialEditorBridge::ReloadMaterialRulesFromDisk();
+	S.overrideFilesRevision = 0u;
+	S.loadedPartKey.clear();
+	SetStatus("Exported override file: Data\\VegasShaders\\Overrides\\" + fn);
+	return true;
+}
+
+void DrawLoadedOverridesSection() {
+	const uint32_t rev = MaterialRules::MaterialRevision();
+	if (S.overrideFilesRevision != rev) {
+		S.overrideFilesRevision = rev;
+		S.loadedOverrideFiles = MaterialEditorBridge::ListLoadedOverrideFiles();
+	}
+	char hdr[112];
+	snprintf(hdr, sizeof(hdr), "Loaded Override Files (%zu) - Data\\VegasShaders\\Overrides###mr_ovrmgr", S.loadedOverrideFiles.size());
+	const bool openOvr = ImGui::CollapsingHeader(hdr);
+	ImGuiManager::StudioRecordWidget("Loaded Override Files", "subheader");
+	if (!openOvr) return;
+
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextDisabled("Folder: %s (load order: A -> Z; user.txt wins last)", MaterialEditorBridge::OverridesDirPath().c_str());
+	ImGui::PopTextWrapPos();
+	if (ImGui::SmallButton("Reload All##ovr_rel")) {
+		MaterialEditorBridge::ReloadMaterialRulesFromDisk();
+		RefreshUserRulesCache();
+		S.overrideFilesRevision = 0u;
+		S.loadedPartKey.clear();
+		SetStatus("Reloaded base rules + Overrides\\*.txt + user overrides.");
+	}
+	ImGuiManager::StudioRecordWidget("Reload All", "button");
+
+	if (S.loadedOverrideFiles.empty()) {
+		ImGui::TextDisabled("No *.txt override files found in Data\\VegasShaders\\Overrides\\ or <game>\\VegasShaders\\Overrides\\.");
+	} else {
+		const float tableH = (std::min)(165.0f, 30.0f + (float)S.loadedOverrideFiles.size() * 22.0f);
+		if (ImGui::BeginTable("##ovr_files_tbl", 4,
+			ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+			ImVec2(0.0f, tableH))) {
+			ImGui::TableSetupScrollFreeze(0, 1);
+			ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 24.0f);
+			ImGui::TableSetupColumn("File (A -> Z)", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+			ImGui::TableSetupColumn("Rules", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+			ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+			ImGui::TableHeadersRow();
+			for (size_t i = 0; i < S.loadedOverrideFiles.size(); ++i) {
+				const auto& f = S.loadedOverrideFiles[i];
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				ImGui::Text("%zu", i + 1);
+				ImGui::TableSetColumnIndex(1);
+				ImGui::TextUnformatted(f.label.c_str());
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.fullPath.c_str());
+				ImGui::TableSetColumnIndex(2);
+				ImGui::Text("%d", f.ruleCount);
+				ImGui::TableSetColumnIndex(3);
+				if (f.errorCount > 0) ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f), "%d warn", f.errorCount);
+				else ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.55f, 1.0f), "OK");
+			}
+			ImGui::EndTable();
+		}
+	}
+
+	ImGui::Spacing();
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextDisabled("Mod author export (copies Saved User Overrides to Data\\VegasShaders\\Overrides\\<name>.txt):");
+	ImGui::PopTextWrapPos();
+	ImGui::SetNextItemWidth(200.0f);
+	ImGui::InputTextWithHint("##ovr_exp_name", "MyMod_Materials", S.exportOverrideName, sizeof(S.exportOverrideName));
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Export to Overrides\\##ovr_exp_btn")) {
+		ExportUserRulesToOverrideFile(S.exportOverrideName);
+	}
+	ImGuiManager::StudioRecordWidget("Export to Overrides\\", "button");
+}
+
 void DrawManagedUserRulesSection() {
 	if (!S.userRulesLoaded) RefreshUserRulesCache();
 	char hdr[96];
@@ -2760,6 +2885,7 @@ void DrawMaterialRulesTab(const TargetPart& part) {
 	// 4. Managed User Overrides List
 	ImGui::Spacing();
 	DrawManagedUserRulesSection();
+	DrawLoadedOverridesSection();
 }
 
 void DrawEditorBody(bool insideFloating) {
@@ -2821,6 +2947,7 @@ void DrawEditorBody(bool insideFloating) {
 		}
 		ImGui::Spacing();
 		DrawManagedUserRulesSection();
+		DrawLoadedOverridesSection();
 		if (!S.statusMsg.empty() && NowMs() < S.statusUntilMs) {
 			ImGui::Spacing();
 			ImGui::TextColored(S.statusIsError ? ImVec4(1.0f, 0.4f, 0.35f, 1.0f) : ImVec4(0.45f, 0.92f, 0.55f, 1.0f),
@@ -2897,7 +3024,7 @@ void DrawHoverInspectorCard(ImDrawList* dl, const ImGuiIO& io) {
 	if (!dl || !S.hover.valid || io.WantCaptureMouse) return;
 
 	const std::string cls = S.hover.matchInfo.rule.Name.empty() ? "default" : S.hover.matchInfo.rule.Name;
-	char line1[256], line2[256], line3[320], line4[256];
+	char line1[256], line2[256], line3[320], line4[320];
 	snprintf(line1, sizeof(line1), "Class: %s   (%.0f u)", cls.c_str(), S.hover.hitDist);
 	snprintf(line2, sizeof(line2), "Mesh:  %s", S.hover.hasRealMeshName ? S.hover.meshName.c_str() : "(unnamed)");
 	snprintf(line3, sizeof(line3), "Tex:   %s", S.hover.normDiffuse.c_str());

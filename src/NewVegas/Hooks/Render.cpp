@@ -1940,17 +1940,88 @@ namespace MaterialRulesDraw {
 		GpuDrivenWorld::InvalidateMaterialCache();
 	}
 
-	static void LoadUserOverlay() {
+	static std::vector<MaterialEditorBridge::LoadedOverrideFile> LoadedOverrides;
+
+	static int CountErrorLines(const std::string& errs) {
+		int n = 0;
+		for (char c : errs) if (c == '\n') ++n;
+		return n;
+	}
+
+	static void LoadOverrideDirectory(const std::string& dirPath, const char* labelPrefix) {
+		WIN32_FIND_DATAA fd = {};
+		const HANDLE h = FindFirstFileA((dirPath + "*").c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE) return;
+		std::vector<std::string> names;
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+			const std::string fn = fd.cFileName;
+			if (fn.size() < 5 || _stricmp(fn.c_str() + fn.size() - 4, ".txt") != 0) continue;
+			// Never accidentally re-load base/user master filenames if someone copied them into Overrides.
+			if (_stricmp(fn.c_str(), "VegasShaders.materials.txt") == 0 ||
+			    _stricmp(fn.c_str(), "VegasShaders.materials.user.txt") == 0 ||
+			    _stricmp(fn.c_str(), "NewVegasReloaded.dll.materials.txt") == 0 ||
+			    _stricmp(fn.c_str(), "NewVegasReloaded.dll.materials.user.txt") == 0) {
+				continue;
+			}
+			names.push_back(fn);
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+		if (names.empty()) return;
+
+		// Deterministic A -> Z case-insensitive sort so Z... always overrides A... regardless of NTFS/USVFS order.
+		std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+			return _stricmp(a.c_str(), b.c_str()) < 0;
+		});
+
+		for (const std::string& fn : names) {
+			const std::string full = dirPath + fn;
+			std::ifstream in(full, std::ios::binary);
+			if (!in) continue;
+			std::stringstream ss;
+			ss << in.rdbuf();
+			std::string errs;
+			int added = 0;
+			const std::string label = std::string(labelPrefix) + fn;
+			if (!Table.Append(ss.str(), errs, label, &added)) {
+				Logger::Log("MaterialRules: lines skipped in %s:\n%s", full.c_str(), errs.c_str());
+			}
+			LoadedOverrides.push_back({ label, full, added, CountErrorLines(errs) });
+		}
+	}
+
+	static void LoadOverlaysAndUser() {
+		LoadedOverrides.clear();
+		// Priority order (least -> most):
+		//   1. VegasShaders.materials.txt (base, already loaded)
+		//   2. Data\VegasShaders\Overrides\*.txt (A -> Z, MO2/Vortex virtualized mod overrides)
+		//   3. <GameRoot>\VegasShaders\Overrides\*.txt (A -> Z, optional non-MO2 drop-ins)
+		//   4. VegasShaders.materials.user.txt (player's in-game Material Editor / Paint Mode saves)
+		LoadOverrideDirectory(Paths::OverridesDir(), "Overrides\\");
+		const std::string gameOvr = Paths::GameOverridesDir();
+		if (_stricmp(gameOvr.c_str(), Paths::OverridesDir().c_str()) != 0) {
+			LoadOverrideDirectory(gameOvr, "GameOverrides\\");
+		}
+		if (!LoadedOverrides.empty()) {
+			std::string summary;
+			for (size_t i = 0; i < LoadedOverrides.size(); ++i) {
+				if (i) summary += ", ";
+				summary += LoadedOverrides[i].label + "(" + std::to_string(LoadedOverrides[i].ruleCount) + ")";
+			}
+			Logger::Log("MaterialRules: applied %zu override file(s) [A->Z]: %s", LoadedOverrides.size(), summary.c_str());
+		}
+
 		const std::string userPath = Paths::ReadPath(Paths::ModuleDir(), Paths::File::MaterialsUser);
 		std::ifstream userFile(userPath, std::ios::binary);
 		if (!userFile) return;
 		std::stringstream userText;
 		userText << userFile.rdbuf();
 		std::string userErrors;
-		if (!Table.Append(userText.str(), userErrors))
+		int userAdded = 0;
+		if (!Table.Append(userText.str(), userErrors, "VegasShaders.materials.user.txt", &userAdded))
 			Logger::Log("MaterialRules: lines skipped in %s:\n%s", userPath.c_str(), userErrors.c_str());
-		Logger::Log("MaterialRules: applied user overrides from %s (%d total classes, %zu mesh rules).",
-			userPath.c_str(), Table.Count() - 1, Table.MeshRuleCount());
+		Logger::Log("MaterialRules: applied user overrides from %s (%d rules; %d total classes, %zu mesh rules).",
+			userPath.c_str(), userAdded, Table.Count() - 1, Table.MeshRuleCount());
 	}
 
 	static void ReloadFromDisk() {
@@ -1960,18 +2031,18 @@ namespace MaterialRulesDraw {
 		std::ifstream file(path, std::ios::binary);
 		if (!file) {
 			Table = MaterialRules::Table();
-			LoadUserOverlay();
+			LoadOverlaysAndUser();
 			InvalidateCaches();
-			Logger::Log("MaterialRules: %s not found on reload, rules cleared.", path);
+			Logger::Log("MaterialRules: %s not found on reload, base rules cleared.", path);
 			return;
 		}
 		std::stringstream text;
 		text << file.rdbuf();
 		std::string errors;
-		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
-		LoadUserOverlay();
+		if (!Table.Load(text.str(), errors, "VegasShaders.materials.txt")) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		LoadOverlaysAndUser();
 		InvalidateCaches();
-		Logger::Log("MaterialRules: reloaded %d classes from %s.", Table.Count() - 1, path);
+		Logger::Log("MaterialRules: reloaded %d classes from %s (+ %zu override file(s)).", Table.Count() - 1, path, LoadedOverrides.size());
 	}
 
 	static void Load() {
@@ -1984,15 +2055,15 @@ namespace MaterialRulesDraw {
 		std::ifstream file(path, std::ios::binary);
 		if (!file) {
 			Logger::Log("MaterialRules: %s not found, no base rules.", path);
-			LoadUserOverlay();
+			LoadOverlaysAndUser();
 			return;
 		}
 		std::stringstream text;
 		text << file.rdbuf();
 		std::string errors;
-		if (!Table.Load(text.str(), errors)) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
+		if (!Table.Load(text.str(), errors, "VegasShaders.materials.txt")) Logger::Log("MaterialRules: lines skipped in %s:\n%s", path, errors.c_str());
 		Logger::Log("MaterialRules: %d classes read from %s.", Table.Count() - 1, path);
-		LoadUserOverlay();
+		LoadOverlaysAndUser();
 	}
 
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): lean = the key looked up through MeshNameProbe, a string kept for it (assign
@@ -3629,6 +3700,15 @@ namespace MaterialEditorBridge {
 
 	std::string UserMaterialsFilePath() {
 		return Paths::WritePath(Paths::ModuleDir(), Paths::File::MaterialsUser);
+	}
+
+	std::string OverridesDirPath() {
+		return Paths::OverridesDir();
+	}
+
+	std::vector<LoadedOverrideFile> ListLoadedOverrideFiles() {
+		if (!MaterialRulesDraw::Loaded) MaterialRulesDraw::Load();
+		return MaterialRulesDraw::LoadedOverrides;
 	}
 
 	bool IsRmaosCompiled() {

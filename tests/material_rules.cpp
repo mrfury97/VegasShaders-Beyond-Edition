@@ -272,6 +272,93 @@ int main(int argc, char** argv) {
 		}
 	}
 
+	// Phase 1 modular Overrides tests: A -> Z precedence, partial class merge, keyword layer priority, default reset, UTF-8 BOM, source provenance.
+	{
+		MaterialRules::Table mod = table;
+		std::string errs;
+		int addedA = 0, addedZ = 0, addedU = 0;
+		const MaterialRules::Rule origMetal = mod.Get(mod.FindClass("metal"));
+
+		// A_pack.txt (with UTF-8 BOM on line 1!)
+		const std::string aTxt =
+			"\xEF\xBB\xBF"
+			"class metal rough=0.40-0.60\n"
+			"file textures\\weapons\\2handrifle\\huntingrifle.dds wood\n"
+			"folder textures\\modpack\\alpha\\ clothing final\n"
+			"keyword redwood wood\n"
+			"mesh \"OverrideMesh:0\" textures\\clutter\\box01.dds wood\n";
+		if (!mod.Append(aTxt, errs, "Overrides\\A_pack.txt", &addedA) || addedA != 5) {
+			printf("FAIL A_pack Append: added=%d errs=%s\n", addedA, errs.c_str());
+			++failures;
+		}
+		// Partial class merge preserved metal=origMetal.Metal, Strength, Reflections, Tint while updating RoughMin/Max!
+		const MaterialRules::Rule afterA = mod.Get(mod.FindClass("metal"));
+		if (afterA.Metal != origMetal.Metal || fabs(afterA.Strength - origMetal.Strength) > 1e-4f ||
+		    fabs(afterA.RoughMin - 0.40f) > 1e-4f || fabs(afterA.RoughMax - 0.60f) > 1e-4f) {
+			printf("FAIL partial class merge A: metal=%d/%d str=%.2f/%.2f rough=%.2f-%.2f\n",
+				afterA.Metal, origMetal.Metal, afterA.Strength, origMetal.Strength, afterA.RoughMin, afterA.RoughMax);
+			++failures;
+		}
+		Expect(mod, "textures\\weapons\\2handrifle\\huntingrifle.dds", "wood");
+		Expect(mod, "textures\\modpack\\alpha\\piece.dds", "clothing");
+		// Narrower keyword "redwood" in A_pack beats base's broader "wood"!
+		Expect(mod, "textures\\clutter\\redwood_plank.dds", "wood");
+
+		// Z_override.txt overrides A_pack.txt across class, file, folder, keyword, and mesh, plus resets a base file to default!
+		const std::string zTxt =
+			"class metal rough=0.12-0.24\n"
+			"file textures\\weapons\\2handrifle\\huntingrifle.dds chrome\n"
+			"file textures\\architecture\\strip\\stripchrome01.dds default\n"
+			"folder textures\\modpack\\alpha\\ chrome final\n"
+			"keyword redwood polishedwood\n"
+			"mesh \"OverrideMesh:0\" textures\\clutter\\box01.dds chrome\n";
+		if (!mod.Append(zTxt, errs, "Overrides\\Z_override.txt", &addedZ) || addedZ != 6) {
+			printf("FAIL Z_override Append: added=%d errs=%s\n", addedZ, errs.c_str());
+			++failures;
+		}
+		const MaterialRules::Rule afterZ = mod.Get(mod.FindClass("metal"));
+		if (afterZ.Metal != origMetal.Metal || fabs(afterZ.RoughMin - 0.12f) > 1e-4f || fabs(afterZ.RoughMax - 0.24f) > 1e-4f) {
+			printf("FAIL partial class merge Z: metal=%d rough=%.2f-%.2f\n", afterZ.Metal, afterZ.RoughMin, afterZ.RoughMax);
+			++failures;
+		}
+		Expect(mod, "textures\\weapons\\2handrifle\\huntingrifle.dds", "chrome");
+		Expect(mod, "textures\\architecture\\strip\\stripchrome01.dds", "default");
+		Expect(mod, "textures\\modpack\\alpha\\piece.dds", "chrome");
+		Expect(mod, "textures\\clutter\\redwood_plank.dds", "polishedwood");
+		MaterialRules::MeshSignals sig;
+		sig.MeshName = "OverrideMesh:0";
+		ExpectResolved(mod, "textures\\clutter\\box01.dds", sig, "chrome", "z-overrides-a-mesh");
+
+		// Provenance check: DescribeMatch names Overrides\Z_override.txt
+		const std::string zDesc = mod.DescribeMatch("textures\\clutter\\box01.dds", sig);
+		if (zDesc.find("Overrides\\Z_override.txt") == std::string::npos) {
+			printf("FAIL provenance Z mesh: got '%s'\n", zDesc.c_str());
+			++failures;
+		}
+		MaterialRules::MeshSignals plainSig;
+		const std::string kwDesc = mod.DescribeMatch("textures\\clutter\\redwood_plank.dds", plainSig);
+		if (kwDesc.find("Overrides\\Z_override.txt") == std::string::npos) {
+			printf("FAIL provenance Z keyword: got '%s'\n", kwDesc.c_str());
+			++failures;
+		}
+
+		// VegasShaders.materials.user.txt (highest layer) beats Z_override.txt!
+		const std::string uTxt =
+			"file textures\\weapons\\2handrifle\\huntingrifle.dds glass\n"
+			"mesh \"OverrideMesh:0\" textures\\clutter\\box01.dds metal\n";
+		if (!mod.Append(uTxt, errs, "VegasShaders.materials.user.txt", &addedU) || addedU != 2) {
+			printf("FAIL user.txt Append: added=%d errs=%s\n", addedU, errs.c_str());
+			++failures;
+		}
+		Expect(mod, "textures\\weapons\\2handrifle\\huntingrifle.dds", "glass");
+		ExpectResolved(mod, "textures\\clutter\\box01.dds", sig, "metal", "user-beats-z-mesh");
+		const std::string uDesc = mod.DescribeMatch("textures\\clutter\\box01.dds", sig);
+		if (uDesc.find("VegasShaders.materials.user.txt") == std::string::npos || uDesc.find("Overrides\\Z_override.txt") == std::string::npos) {
+			printf("FAIL provenance user+class: got '%s'\n", uDesc.c_str());
+			++failures;
+		}
+	}
+
 	if (argc >= 3) {
 		std::ifstream list(argv[2]);
 		std::map<std::string, std::vector<std::string>> byClass;
