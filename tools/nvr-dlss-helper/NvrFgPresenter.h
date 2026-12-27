@@ -459,25 +459,36 @@ namespace NvrFgPresenter {
 
 	// Reserve the oldest non-active bundle slot BEFORE RecordFg so DLSS-G can write generated frames directly into it!
 	inline uint32_t ReserveBundleSlot(State& s) {
-		const LONG active = InterlockedCompareExchange(&s.activeSlot, -1, -1);
-		const LONG vkActive = s.shared ? (LONG)s.shared->fgVkActiveSlot : -1;
 		uint32_t slot = 0;
-		uint64_t bestSeq = UINT64_MAX;
 		EnterCriticalSection(&s.handoffLock);
-		for (uint32_t i = 0; i < kBundleSlots; ++i) {
-			if ((LONG)i == active || (LONG)i == vkActive) continue;
-			const uint64_t sq = s.bundles[i].seq;
-			if (sq < bestSeq) {
-				bestSeq = sq;
-				slot = i;
+		const LONG active = InterlockedCompareExchange(&s.activeSlot, -1, -1);
+		LONG excludeVk = s.shared ? (LONG)s.shared->fgVkActiveSlot : -1;
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			uint64_t bestSeq = UINT64_MAX;
+			slot = 0;
+			for (uint32_t i = 0; i < kBundleSlots; ++i) {
+				if ((LONG)i == active || (LONG)i == excludeVk) continue;
+				const uint64_t sq = s.bundles[i].seq;
+				if (sq < bestSeq) {
+					bestSeq = sq;
+					slot = i;
+				}
 			}
-		}
-		s.bundles[slot].seq = 0;
-		s.bundles[slot].frameCount = 0;
-		if (s.shared) {
-			s.shared->fgVkSlots[slot].seq = 0;
-			s.shared->fgVkSlots[slot].frameCount = 0;
-			MemoryBarrier();
+			s.bundles[slot].seq = 0;
+			s.bundles[slot].frameCount = 0;
+			if (s.shared) {
+				s.shared->fgVkSlots[slot].seq = 0;
+				s.shared->fgVkSlots[slot].frameCount = 0;
+				MemoryBarrier();
+				// Dekker check: if 32-bit PacerThreadProc claimed this slot right before our seq=0 store,
+				// leave seq=0 (pacer already latched curSlot/curCount locally) and pick the next oldest slot.
+				const LONG vkNow = (LONG)s.shared->fgVkActiveSlot;
+				if (vkNow == (LONG)slot && attempt == 0) {
+					excludeVk = vkNow;
+					continue;
+				}
+			}
+			break;
 		}
 		LeaveCriticalSection(&s.handoffLock);
 		s.writeCursor++;

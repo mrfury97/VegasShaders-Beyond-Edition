@@ -228,7 +228,8 @@ static bool StudioVirtualInputActive();
 // usable mouse position from its first frame. Skipped when Live Studio virtual input is active so we never jerk the desktop mouse.
 static void BringCursorIntoWindow() {
 	if (StudioVirtualInputActive()) return;
-	const HWND window = TheRenderManager->m_kWndFocus;
+	const HWND window = TheRenderManager ? TheRenderManager->m_kWndFocus : nullptr;
+	if (!window || !::IsWindow(window) || ::GetForegroundWindow() != window) return;
 	RECT client;
 	POINT screen;
 	if (!::GetCursorPos(&screen) || !::GetClientRect(window, &client)) return;

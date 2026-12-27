@@ -567,7 +567,8 @@ namespace NvrVkSwapProxy {
 				NvrDlssShared* sh = sShared;
 				ID3D9NvrExtSharedFence* fence = sOutputFence;
 				if (!sh || sh->quit || !fence || !InterlockedCompareExchange(&sBundlesReady, 0, 0) ||
-					!InterlockedCompareExchange(&sSwapActive, 0, 0) || (!sPresentQueue && !sGraphicsQueue)) {
+					!InterlockedCompareExchange(&sSwapActive, 0, 0) || InterlockedCompareExchange(&sSwapError, 0, 0) < 0 ||
+					(!sPresentQueue && !sGraphicsQueue)) {
 					releaseOwnership();
 					Sleep(8);
 					continue;
