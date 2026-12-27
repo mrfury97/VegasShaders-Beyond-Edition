@@ -8,9 +8,11 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "RtCore.h"
+#include "MaterialRules.h"
 #include "GrassCardLod.h"
 #include "TestTools.h"	// NVR_TEST_TOOLS (the helper's --dev)
 #include "RtPathTrace.h"	// UNOFFICIAL 2026-11-11: ReferenceOn (ReferencePT as honoured)
@@ -40,7 +42,8 @@ static void LogLeftOut(const NiGeometry* geo, const char* why, int shaderType) {
 	static std::vector<std::string> told;
 	static std::unordered_map<const void*, bool> seen;	// geometries met this cell (cheap: this runs for every left-out mesh every frame)
 	static const void* toldCell = nullptr;
-	if (Player && Player->parentCell != toldCell) { toldCell = Player->parentCell; told.clear(); seen.clear(); }
+	const void* curCell = Player ? (const void*)Player->parentCell : nullptr;
+	if (curCell != toldCell) { toldCell = curCell; told.clear(); seen.clear(); }
 	if (told.size() >= 64 || seen.size() > 4096 || !seen.emplace(geo, true).second) return;
 	char what[192];
 	_snprintf_s(what, _TRUNCATE, "'%s' %s%s", geo && geo->m_pcName ? geo->m_pcName : "", why, shaderType >= 0 ? " (shader type " : "");
@@ -61,7 +64,8 @@ static void LogAlphaTaken(const NiGeometry* geo, int slot, unsigned ref, bool bl
 	static std::unordered_map<std::string, bool> names;	// (2026-11-06 b) one line a mesh name + slot: a room's 40 copies of one wall filled the cap
 	static const void* toldCell = nullptr;
 	static int told = 0;
-	if (Player && Player->parentCell != toldCell) { toldCell = Player->parentCell; seen.clear(); names.clear(); told = 0; }
+	const void* curCell = Player ? (const void*)Player->parentCell : nullptr;
+	if (curCell != toldCell) { toldCell = curCell; seen.clear(); names.clear(); told = 0; }
 	if (told >= 64 || seen.size() > 8192 || !seen.emplace(geo, true).second) return;
 	if (!names.emplace(std::string(geo && geo->m_pcName ? geo->m_pcName : "") + "#" + std::to_string(slot), true).second) return;
 	told++;
@@ -88,13 +92,15 @@ static void LogAlphaTaken(const NiGeometry* geo, int slot, unsigned ref, bool bl
 static void LogBigTaken(const NiGeometry* geo) {
 	static UInt32 sessionLines = 0;	// (SceneLogCap)
 	if (gSceneLogCap && sessionLines >= gSceneLogCap) return;
-	const NiBound* b = geo ? geo->m_kWorldBound : nullptr;
-	if (!b || b->Radius < 300.0f) return;
 	static std::unordered_map<const void*, bool> seen;
 	static const void* toldCell = nullptr;
 	static int told = 0;
-	if (Player && Player->parentCell != toldCell) { toldCell = Player->parentCell; seen.clear(); told = 0; }
-	if (told >= 256 || !seen.emplace(geo, true).second) return;
+	const void* curCell = Player ? (const void*)Player->parentCell : nullptr;
+	if (curCell != toldCell) { toldCell = curCell; seen.clear(); told = 0; }
+	if (told >= 256) return;
+	const NiBound* b = geo ? geo->m_kWorldBound : nullptr;
+	if (!b || b->Radius < 300.0f) return;
+	if (!seen.emplace(geo, true).second) return;
 	told++;
 	sessionLines++;
 	const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
@@ -795,6 +801,61 @@ namespace {
 		void		ProbeTree(TESObjectREFR* ref);
 		void		Release(UInt32 id) { pendingReleases.push_back(id); released++; }
 		std::vector<NiAVObject*> stack;
+
+		// UNOFFICIAL 2026-12-23 (Refrain 2 RT CPU opt): static exterior scene cache + per-geometry material-rule cache.
+		// Static exterior geometry (land, Stat, StaticCollection without PlantWind sway, FarLandLOD, FarObjectLOD) stores pure POD
+		// NvrRtInstance / NvrRtInstanceRecord / GlowLight values (zero cached game pointers). Steady frames copy the flat array and
+		// subtract deltaCamera from the 3 translation floats (~0.02 ms), while actors, doors, activators, trees, swaying plants, and
+		// grass continue to walk live every frame. Keyed on SettingsRevision AND MaterialRules::MaterialRevision() so live Material
+		// Paint Mode / Editor edits invalidate immediately.
+		struct CachedMatRule {
+			const void* shaderProp = nullptr;
+			bool hasRule = false;
+			float rough = -1.0f;
+			float metal = -1.0f;
+			bool hasClass = false;
+			bool isPlant = false;
+			bool isGlass = false;
+		};
+		std::unordered_map<const void*, CachedMatRule> matRuleCache;
+		UInt32 matRuleRev = 0;
+		UInt32 matRuleMatRev = 0;
+
+		struct CachedStaticItem {
+			NvrRtInstance instance;
+			NvrRtInstanceRecord record;
+			UInt32 geometryId = 0;
+			bool hasGlow = false;
+			RtCore::GlowLight glow = {};
+		};
+		struct StaticCache {
+			bool valid = false;
+			bool reusing = false;
+			bool capturing = false;
+			bool hasPendingDisp = false;
+			UInt32 rev = 0;
+			UInt32 matRev = 0;
+			UInt32 stateFlags = 0;
+			const void* worldSpace = nullptr;
+			std::vector<const void*> cells;
+			D3DXVECTOR3 camPos = { 0.0f, 0.0f, 0.0f };
+			UInt32 builtFrame = 0;
+			bool currentRefSwayed = false;
+			bool currentRefHadDynamic = false;
+			std::vector<CachedStaticItem> items;
+			std::unordered_set<const void*> swayRefs;
+			std::unordered_set<UInt32> geoIds;
+			UInt32 hits = 0, misses = 0;
+			void Clear() {
+				valid = false; reusing = false; capturing = false; hasPendingDisp = false;
+				rev = 0; matRev = 0; stateFlags = 0; worldSpace = nullptr;
+				cells.clear(); items.clear(); swayRefs.clear(); geoIds.clear();
+				currentRefSwayed = false; currentRefHadDynamic = false;
+			}
+		};
+		StaticCache staticCache;
+		double gatherMsSum = 0.0;
+		UInt32 gatherMsCount = 0;
 
 		void		TurnOff(const char* why);
 		bool		Start();
@@ -1691,7 +1752,9 @@ namespace {
 		}
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		// UNOFFICIAL 2026-12-23 (Refrain 2): spawn NvrRtHelper at BELOW_NORMAL_PRIORITY_CLASS so its async helper & Vulkan threads
+		// never preempt FalloutNV.exe's single-threaded Game update / world draw loop during OverlapExchange.
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrRtHelper.exe could not be started (CreateProcess: Win32 error %lu)", GetLastError());
 			TurnOff(why);
 			return false;
@@ -1763,6 +1826,8 @@ namespace {
 		state = Starting;
 		lastSerial = 0;
 		geometries.clear();
+		staticCache.Clear();
+		matRuleCache.clear();
 		FreeLeafCards(true);
 		FreeFaces(true);
 		pendingReleases.clear();
@@ -1900,6 +1965,8 @@ namespace {
 		HANDLE* handles[] = { &mapping, &frameEvent, &statusEvent };
 		for (HANDLE* h : handles) if (*h) { CloseHandle(*h); *h = nullptr; }
 		geometries.clear();
+		staticCache.Clear();
+		matRuleCache.clear();
 		FreeLeafCards(true);
 		FreeFaces(true);
 		pendingReleases.clear();
@@ -2288,8 +2355,17 @@ namespace {
 			if (!pose) actorUpdates[2]++;
 			// UNOFFICIAL 2026-10-31 ActorStillSkip: no bone moved (world space) since its last pose: the structure stays. A rotation term
 			// moves a vertex by about its distance from the model's origin (a body: up to ~128 units), so it gets threshold / 128.
+			// UNOFFICIAL 2026-12-23 (Refrain 2): smoothly relax ActorStillSkip with distance for non-player NPCs (1x <= 350u up to 4x >= 1400u)
+			// so distant idle NPC breathing doesn't force per-frame DXVK skinning & BLAS refits; player & FaceGen heads stay at exact 1x.
 			if (pose && actorStillSkip && entry.sent && entry.palette.size() == palette.size()) {
-				const float moveLimit = actorStillThreshold, turnLimit = actorStillThreshold / 128.0f;
+				float distScale = 1.0f;
+				if (!walkingPlayer && faceHow == nullptr && geo->m_kWorldBound) {
+					const NiBound* wb = geo->m_kWorldBound;
+					const float dnx = wb->Center.x - cx, dny = wb->Center.y - cy, dnz = wb->Center.z - cz;
+					const float dist = sqrtf(dnx * dnx + dny * dny + dnz * dnz);
+					if (dist > 350.0f) distScale = 1.0f + (std::min)(3.0f, (dist - 350.0f) * (3.0f / 1050.0f));
+				}
+				const float moveLimit = actorStillThreshold * distScale, turnLimit = moveLimit / 128.0f;
 				const float cam[3] = { cx, cy, cz };
 				bool still = true;
 				for (size_t i = 0; i < palette.size() && still; i++) {
@@ -2861,6 +2937,8 @@ namespace {
 	// DxvkCompute::DisplaceTick / DisplaceObjectSettings), sent every frame while either kind is on (the camera block changes every frame)
 	void Core::DisplaceSettings() {
 		const UInt32 rev = TheSettingManager ? TheSettingManager->SettingsRevision : 0u;
+		const UInt32 matRev = MaterialRules::MaterialRevision();
+		if (matRuleRev != rev || matRuleMatRev != matRev) { matRuleRev = rev; matRuleMatRev = matRev; matRuleCache.clear(); }
 		if (!dispCached || dispCachedRev != rev) {
 			dispCachedRev = rev;
 			dispCached = true;
@@ -3098,15 +3176,34 @@ namespace {
 		pickSwitches.decals = decalsOn;
 		pickSwitches.glass = glassOn;
 		// (2026-11-07 ptaaa-materials) the glass rule is looked up only for what would otherwise stay out (refraction, blended only)
-		if (glassOn && shaderProperty && !land && (pick.refraction || (alpha && (pick.alphaFlags & RtScenePick::kAlphaBlend) && !(pick.alphaFlags & RtScenePick::kAlphaTest))))
-			pick.glassRule = !strcmp(RtMaterialClassOf(geo), "glass");
+		CachedMatRule* cachedMat = nullptr;
+		if (shaderProperty) {
+			auto itMat = matRuleCache.find(geo);
+			if (itMat != matRuleCache.end() && itMat->second.shaderProp == shaderProperty) cachedMat = &itMat->second;
+			else {
+				if (matRuleCache.size() > 32768) matRuleCache.clear();
+				CachedMatRule& cm = matRuleCache[geo];
+				cm = CachedMatRule();
+				cm.shaderProp = shaderProperty;
+				cachedMat = &cm;
+			}
+		}
+		if (glassOn && shaderProperty && !land && (pick.refraction || (alpha && (pick.alphaFlags & RtScenePick::kAlphaBlend) && !(pick.alphaFlags & RtScenePick::kAlphaTest)))) {
+			if (!cachedMat->hasClass) {
+				const char* cls = RtMaterialClassOf(geo);
+				cachedMat->isPlant = !strcmp(cls, "plant");
+				cachedMat->isGlass = !strcmp(cls, "glass");
+				cachedMat->hasClass = true;
+			}
+			pick.glassRule = cachedMat->isGlass;
+		}
 		bool alphaTested = false, glass = false;
 		switch (RtScenePick::Classify(pick, pickSwitches, alphaTested, glass)) {
 		case RtScenePick::Taken: break;
 		case RtScenePick::Culled: culledSmall++; LogLeftOut(geo, "small at its distance (CullAngle)", -1); return;
 		case RtScenePick::NoShader: skip[kNoShader]++; LogLeftOut(geo, "no shader / buffer data", -1); return;
 		case RtScenePick::Skinned: skip[kSkinned]++; if (!land) LogLeftOut(geo, "skinned (not an actor)", -1); return;	// (2026-11-06: was silent)
-		case RtScenePick::Leaves: AddLeaves(geo, shaderProperty, distance); return;	// (2026-10-30) LeafCards
+		case RtScenePick::Leaves: if (staticCache.capturing) staticCache.currentRefHadDynamic = true; AddLeaves(geo, shaderProperty, distance); return;	// (2026-10-30) LeafCards
 		case RtScenePick::NotLighting: skip[kNotLighting]++; LogLeftOut(geo, shaderProperty ? "not a lighting shader" : "no shader property", shaderType); return;
 		case RtScenePick::DecalOrRefraction: skip[kFlags]++; if (pick.decal && !pick.refraction) decalFate[5]++;
 			LogLeftOut(geo, pick.refraction ? "refraction" : "decal (Decals or AlphaTested off)", -1); return;
@@ -3242,13 +3339,37 @@ namespace {
 		if (pick.decal) pr.alphaRef = RtScenePick::DecalAlphaRef(pick.hasAlphaProperty, pick.alphaFlags, alpha ? (UInt32)alpha->alphaTestRef : 0u);
 		pr.textured = textured; pr.slot = alphaSlot;
 		pr.normalMap = (alphaTested || textured) && (normalAtlasImage >= 0 || realNormals) && NormalTextureOf(shaderProperty) != nullptr;	// UNOFFICIAL 2026-11-02 (2026-11-07: or RealNormalMaps)
-		if (alphaTested || textured) pr.materialRule = RtMaterialRuleOf(geo, &pr.rough, &pr.metal);	// UNOFFICIAL 2026-11-03 (bits 26-31)
+		if (alphaTested || textured) {
+			if (cachedMat) {
+				if (cachedMat->rough == -1.0f && cachedMat->metal == -1.0f && !cachedMat->hasRule) {
+					cachedMat->hasRule = RtMaterialRuleOf(geo, &cachedMat->rough, &cachedMat->metal);
+					if (!cachedMat->hasRule) cachedMat->rough = -2.0f;	// sentinel: checked, no rule
+				}
+				if (cachedMat->hasRule) { pr.materialRule = true; pr.rough = cachedMat->rough; pr.metal = cachedMat->metal; }
+			} else {
+				pr.materialRule = RtMaterialRuleOf(geo, &pr.rough, &pr.metal);	// UNOFFICIAL 2026-11-03 (bits 26-31)
+			}
+		}
 		pr.hookMask = MaskHook ? (int)(MaskHook(geo, land) & 0xFFu) : -1;
 		pr.player = walkingPlayer; pr.farLod = walkingFar;
 		// (2026-11-07 ptaaa-materials) the path tracer's material kind: glass panes; cut-out cards whose texture's rule is "plant" (leaves,
 		// bushes: thin, light goes through them; trunks are not cut out and stay plain)
 		if (glass) { pr.kind = NVR_RT_KIND_GLASS; glassTaken++; }
-		else if (alphaTested && !pick.decal && !land && !strcmp(RtMaterialClassOf(geo), "plant")) { pr.kind = NVR_RT_KIND_FOLIAGE; foliageCards++; }
+		else if (alphaTested && !pick.decal && !land) {
+			bool isPlant = false;
+			if (cachedMat) {
+				if (!cachedMat->hasClass) {
+					const char* cls = RtMaterialClassOf(geo);
+					cachedMat->isPlant = !strcmp(cls, "plant");
+					cachedMat->isGlass = !strcmp(cls, "glass");
+					cachedMat->hasClass = true;
+				}
+				isPlant = cachedMat->isPlant;
+			} else {
+				isPlant = !strcmp(RtMaterialClassOf(geo), "plant");
+			}
+			if (isPlant) { pr.kind = NVR_RT_KIND_FOLIAGE; foliageCards++; }
+		}
 		// (2026-11-08 perf-reflfix4, test 12: the reflected hair still white) the hair, beards and brows are RIGID shapes (the vanilla hair
 		// NIFs hold no skin instance; the tester's log: 'FaceGenHairNoHat' taken here): their tint, as the game gives the hair shader, goes in
 		// a TINTED record (RtScenePick::RecordFlags: alpha-tested + the textured bit; its albedo the tint's linear colour, RtHit.glsl)
@@ -3273,11 +3394,15 @@ namespace {
 		}
 		LogAlphaTaken(geo, alphaTested ? alphaSlot : -1, alphaTested ? pr.alphaRef : 999u, alphaTested && alpha && (alpha->flags & NiAlphaProperty::AlphaFlags::ALPHA_BLEND_MASK) != 0);
 		LogBigTaken(geo);
+		bool addedGlow = false;
+		RtCore::GlowLight addedGlowLight = {};
 		if ((extra.flags & NVR_RT_RECORD_GLOW) && geo->m_kWorldBound && glows.size() < 4096) {	// (2026-10-30) GlowLights()
 			const NiBound* b = geo->m_kWorldBound;
-			glows.push_back({ { b->Center.x - TheRenderManager->CameraPosition.x, b->Center.y - TheRenderManager->CameraPosition.y,
+			addedGlowLight = { { b->Center.x - TheRenderManager->CameraPosition.x, b->Center.y - TheRenderManager->CameraPosition.y,
 				b->Center.z - TheRenderManager->CameraPosition.z }, b->Radius, { albedo.rgb[0], albedo.rgb[1], albedo.rgb[2] },
-				record->instanceCount, entry.id, entry.triangles });	// (2026-11-07 ptaaa-emissive) its record, geometry, triangles
+				record->instanceCount, entry.id, entry.triangles };	// (2026-11-07 ptaaa-emissive) its record, geometry, triangles
+			glows.push_back(addedGlowLight);
+			addedGlow = true;
 		}
 		extra.geometryId = entry.id;
 		extra.vertexOffset = extra.indexOffset = 0;	// the helper's
@@ -3291,6 +3416,7 @@ namespace {
 		// (2026-10-30) a static plant bent by NVR's plant wind ([Shaders.Plants.Wind]): its drawn top leans with the gust, so the traced
 		// instance gets the same lean as a shear rooted at its base (PlantWind::RtLean); the BLAS is untouched (no rebuild, no refit)
 		float lean[2], base, H;
+		bool didSway = false;
 		if (plantSway && !land && !pick.decal && PlantWind::RtLean(geo, lean, base, H)) {
 			const float baseRel = base - TheRenderManager->CameraPosition.z;	// camera-relative, as the transform
 			for (int r = 0; r < 2; r++) {
@@ -3299,6 +3425,7 @@ namespace {
 				instance.transform[r][3] -= k * baseRel;
 			}
 			swayed++;
+			didSway = true;
 		}
 		// (2026-11-07, RT-DETAIL-GAPS.md 5) a decal floats kDecalLift above what it lies on, along its average normal (RtScenePick::DecalLift)
 		if (pick.decal) {
@@ -3311,6 +3438,20 @@ namespace {
 		instance.mask = RtScenePick::InstanceMask(pr);	// (2026-11-06 RtScenePick.h) 0x01 land / 0x02 objects or the hook's; 0x10 alpha-tested, 0x40 the player's, 0x80 far LOD
 		instance.flags = 0x1u;	// both faces (the game's two-sided and one-sided meshes alike: shadows need the back faces too)
 		if ((dispLand || dispObjects) && !walkingFar && !alphaTested && !glass) Displace(geo, entry, instance, land, shaderProperty, desc, textured);	// (2026-11-07 rtgap-tessblas)
+		if (staticCache.capturing) {
+			if (didSway) staticCache.currentRefSwayed = true;
+			else if (pick.decal) staticCache.currentRefHadDynamic = true;
+			else {
+				if ((dispLand || dispObjects) && entry.dispState == 1) staticCache.hasPendingDisp = true;
+				CachedStaticItem item;
+				item.instance = instance;
+				item.record = extra;
+				item.geometryId = entry.id;
+				item.hasGlow = addedGlow;
+				if (addedGlow) item.glow = addedGlowLight;
+				staticCache.items.push_back(item);
+			}
+		}
 	}
 
 	// UNOFFICIAL 2026-10-30 grass (RtCore::NoteGrass): each grass model's first tuft built once (alpha-tested: its card texture's alpha in
@@ -3524,7 +3665,10 @@ namespace {
 			}
 			if (object->IsGeometry()) {
 				NiGeometry* g = static_cast<NiGeometry*>(object);
-				if (g->skinInstance && actorsOn && rtSkin) AddSkinned(g);
+				if (g->skinInstance && actorsOn && rtSkin) {
+					if (staticCache.capturing) staticCache.currentRefHadDynamic = true;
+					AddSkinned(g);
+				}
 				else AddGeometry(g, land, lod);
 				continue;
 			}
@@ -3591,32 +3735,69 @@ namespace {
 
 	void Core::WalkCell(TESObjectCELL* cell) {
 		if (!cell) return;
-		NiNode* landNode = cell->GetChildNode(TESObjectCELL::kCellNode_Land);
-		landCells[0]++;
-		if (!landNode) landCells[1]++;
-		else if (landNode->m_flags & NiAVObject::NiFlags::APP_CULLED) landCells[2]++;
-		Walk(landNode, true);
+		if (!staticCache.reusing) {
+			NiNode* landNode = cell->GetChildNode(TESObjectCELL::kCellNode_Land);
+			landCells[0]++;
+			if (!landNode) landCells[1]++;
+			else if (landNode->m_flags & NiAVObject::NiFlags::APP_CULLED) landCells[2]++;
+			Walk(landNode, true);
+		}
+		const bool captureMode = staticCache.capturing;
+		const float camX = TheRenderManager->CameraPosition.x, camY = TheRenderManager->CameraPosition.y;
+		const float actorReach2 = actorRadius * actorRadius;
+		const float refReach = radius + 1024.0f;
+		const float refReach2 = refReach * refReach;
 		for (TList<TESObjectREFR>::Entry* entry = &cell->objectList.First; entry; entry = entry->next) {
 			TESObjectREFR* ref = entry->item;
-			if (treeProbe && ref && ref->baseForm && ref->baseForm->formType == TESForm::FormType::kFormType_Tree) ProbeTree(ref);
 			if (!ref || !ref->baseForm || (ref->flags & TESForm::FormFlags::kFormFlags_NotCastShadows)) continue;
 			const UInt8 type = ref->baseForm->formType;
-			if (type == TESForm::FormType::kFormType_Land) continue;
+			if (treeProbe && type == TESForm::FormType::kFormType_Tree) ProbeTree(ref);
+			if (type == TESForm::FormType::kFormType_Land || type == TESForm::FormType::kFormType_IdleMarker ||
+				type == TESForm::FormType::kFormType_Light || type == TESForm::FormType::kFormType_Weather ||
+				type == TESForm::FormType::kFormType_ImageSpaceModifier || type == TESForm::FormType::kFormType_PlaceableWater ||
+				type == TESForm::FormType::kFormType_Grass) continue;
+			const bool isCacheableStatic = (type == TESForm::FormType::kFormType_Stat || type == TESForm::FormType::kFormType_StaticCollection);
+			if (staticCache.reusing && isCacheableStatic) {
+				if (staticCache.swayRefs.find(ref) == staticCache.swayRefs.end()) continue;
+			}
 			const bool actor = type == TESForm::FormType::kFormType_NPC || type == TESForm::FormType::kFormType_Creature ||
 				type == TESForm::FormType::kFormType_LeveledCreature;
 			if (actor && !(actorsOn && rtSkin)) continue;	// actors: [Main.Main.RayTracing] Actors + fork patch 0033
+			const float dx = ref->pos.x - camX, dy = ref->pos.y - camY;
+			const float d2 = dx * dx + dy * dy;
 			if (actor) {	// actors only near the camera ([Main.Main.RayTracing] ActorRadius): each is rebuilt every frame
-				const float dx = ref->pos.x - TheRenderManager->CameraPosition.x, dy = ref->pos.y - TheRenderManager->CameraPosition.y;
-				if (dx * dx + dy * dy > actorRadius * actorRadius) continue;
+				if (d2 > actorReach2) continue;
+			} else if (!isCacheableStatic && d2 > refReach2) {
+				continue;
 			}
 			if ((TESObjectREFR*)Player == ref) continue;	// walked once, by Gather
 			walkTree = leafPlanes && type == TESForm::FormType::kFormType_Tree;
-			Walk(ref->GetNode(), false);
+			if (captureMode) {
+				if (isCacheableStatic) {
+					const size_t startItem = staticCache.items.size();
+					staticCache.capturing = true;
+					staticCache.currentRefSwayed = false;
+					staticCache.currentRefHadDynamic = false;
+					Walk(ref->GetNode(), false);
+					if (staticCache.currentRefSwayed || staticCache.currentRefHadDynamic) {
+						staticCache.items.resize(startItem);
+						staticCache.swayRefs.insert(ref);
+					}
+				} else {
+					staticCache.capturing = false;
+					Walk(ref->GetNode(), false);
+				}
+			} else {
+				Walk(ref->GetNode(), false);
+			}
 			walkTree = false;
 		}
+		staticCache.capturing = captureMode;
 	}
 
 	void Core::Gather() {
+		LARGE_INTEGER gatherT0, gatherT1, gatherFreq;
+		QueryPerformanceCounter(&gatherT0);
 		sceneFrame++;
 		RtHairTint::Frame = sceneFrame;	// (2026-11-07 perf-mirrorfix) the hair draws note their tint while actors with textures are traced
 		RtHairTint::Wanted = alphaOn || (actorsOn && rtSkin && hitTextures);	// (2026-11-08 perf-reflfix4) the rigid hair: an alpha-tested caster
@@ -3652,6 +3833,7 @@ namespace {
 			// UNOFFICIAL 2026-11-12 (RT memory audit): "unreadable" entries are keyed by a texture's address and lived until the helper stopped:
 			// another texture later at that address was left out of the traced scene for the session. Tried again after a cell change.
 			for (auto it = alphaSlots.begin(); it != alphaSlots.end(); ) it = it->second < 0 ? alphaSlots.erase(it) : std::next(it);
+			matRuleCache.clear();
 			lastCell = cell;
 		}
 		// the releases that did not fit an earlier frame's op list go first
@@ -3665,6 +3847,8 @@ namespace {
 		pendingReleases.erase(pendingReleases.begin(), pendingReleases.begin() + sent);
 		DisplaceSettings();	// (2026-11-07 rtgap-tessblas) and the parameter blocks for the helper
 		const UInt32 rev = TheSettingManager ? TheSettingManager->SettingsRevision : 0u;
+		const UInt32 matRev = MaterialRules::MaterialRevision();
+		if (matRuleRev != rev || matRuleMatRev != matRev) { matRuleRev = rev; matRuleMatRev = matRev; matRuleCache.clear(); }
 		if (!liveCached || liveCachedRev != rev) {
 			liveCachedRev = rev;
 			liveCached = true;
@@ -3750,35 +3934,93 @@ namespace {
 		if (Player && Player->GetWorldSpace() && Tes && Tes->gridCellArray) {
 			GridCellArray* cells = Tes->gridCellArray;
 			const UInt32 count = cells->size * cells->size;
-			const UInt32 landBefore = skips[1][kTaken];
-			for (UInt32 i = 0; i < count; i++) WalkCell(cells->GetCell(i));
-			// LOD land only when the loaded cells gave no land geometry this frame (rtsun-8 at og-lake: every land node empty, the ground on
-			// screen is LOD terrain). With the full land there, LOD land stays out: its coarse quads stand above the real ground and cast
-			// false shadows on it (rtsun-9 at og-goodsprings: black slabs on the road and the house front).
-			const bool lodLandFallback = skips[1][kTaken] == landBefore;
-			if (lodLandFallback) Walk(BGSTerrainManager::GetRootLandLODNode(), true, true);
-			// UNOFFICIAL 2026-10-31 FarLandLOD (rt-reflections round 15): the noon skyline is mountains, i.e. LOD land, which stays out while
-			// the full land is loaded (its coarse quads stand above the real ground). Past SceneRadius there is no real land to stand above:
-			// LOD land in the ring SceneRadius .. FarRadius only (mask NVR_RT_MASK_FAR), so reflections meet the mountains.
-			else if (farLandOn) {
-				walkingFar = true;
-				const UInt32 before = record->instanceCount;
-				Walk(BGSTerrainManager::GetRootLandLODNode(), true, true);
-				farLandInstances += record->instanceCount - before;
-				walkingFar = false;
+			const void* ws = (const void*)Player->GetWorldSpace();
+			const D3DXVECTOR3 curCam(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
+			const UInt32 cacheFlags = (glassOn ? 1u : 0u) | (dispLand ? 2u : 0u) | (dispObjects ? 4u : 0u) |
+				(farLandOn ? 8u : 0u) | (farLodOn ? 16u : 0u) | (decalsOn ? 32u : 0u) | (plantSway ? 64u : 0u);
+			bool canReuse = staticCache.valid && !treeProbe && staticCache.rev == rev && staticCache.matRev == matRev &&
+				staticCache.stateFlags == cacheFlags && staticCache.worldSpace == ws &&
+				staticCache.cells.size() == count && (sceneFrame - staticCache.builtFrame) < 60u &&
+				(record->instanceCount + (UInt32)staticCache.items.size() <= NVR_RT_MAX_INSTANCES);
+			if (canReuse) {
+				const float dcx = curCam.x - staticCache.camPos.x, dcy = curCam.y - staticCache.camPos.y, dcz = curCam.z - staticCache.camPos.z;
+				if (dcx * dcx + dcy * dcy + dcz * dcz > 256.0f * 256.0f) canReuse = false;
 			}
-			// UNOFFICIAL 2026-10-31 FarObjectLOD (rt-reflections, FORK-RT-GAPS.md 2): the game's distant object LOD (buildings, rocks, the
-			// skyline past the loaded grid), in the ring SceneRadius .. FarRadius only, mask NVR_RT_MASK_FAR: reflections reach the skyline.
-			if (farLodOn) {
-				walkingFar = true;
-				const UInt32 before = record->instanceCount;
-				if (!BGSTerrainManager::GetRootObjectLODNode()) farWalk[7]++;
-				Walk(BGSTerrainManager::GetRootObjectLODNode(), false, true);
-				farInstances += record->instanceCount - before;
-				walkingFar = false;
+			if (canReuse) {
+				for (UInt32 i = 0; i < count; i++) {
+					if ((const void*)cells->GetCell(i) != staticCache.cells[i]) { canReuse = false; break; }
+				}
+			}
+			if (canReuse) {
+				staticCache.hits++;
+				staticCache.reusing = true;
+				staticCache.capturing = false;
+				const float dcx = curCam.x - staticCache.camPos.x, dcy = curCam.y - staticCache.camPos.y, dcz = curCam.z - staticCache.camPos.z;
+				const size_t nStatic = staticCache.items.size();
+				const CachedStaticItem* src = staticCache.items.data();
+				UInt32 dstIdx = record->instanceCount;
+				for (size_t i = 0; i < nStatic; i++) {
+					const CachedStaticItem& it = src[i];
+					NvrRtInstance inst = it.instance;
+					inst.transform[0][3] -= dcx;
+					inst.transform[1][3] -= dcy;
+					inst.transform[2][3] -= dcz;
+					record->records[dstIdx] = it.record;
+					record->instances[dstIdx] = inst;
+					if (it.hasGlow && glows.size() < 4096) {
+						RtCore::GlowLight gl = it.glow;
+						gl.center[0] -= dcx; gl.center[1] -= dcy; gl.center[2] -= dcz;
+						gl.record = dstIdx;
+						glows.push_back(gl);
+					}
+					dstIdx++;
+				}
+				record->instanceCount = dstIdx;
+				for (UInt32 i = 0; i < count; i++) WalkCell(cells->GetCell(i));
+				staticCache.reusing = false;
+			} else {
+				staticCache.Clear();
+				staticCache.misses++;
+				staticCache.rev = rev;
+				staticCache.matRev = matRev;
+				staticCache.stateFlags = cacheFlags;
+				staticCache.worldSpace = ws;
+				staticCache.camPos = curCam;
+				staticCache.builtFrame = sceneFrame;
+				staticCache.cells.resize(count);
+				for (UInt32 i = 0; i < count; i++) staticCache.cells[i] = (const void*)cells->GetCell(i);
+				staticCache.capturing = true;
+				const UInt32 landBefore = skips[1][kTaken];
+				for (UInt32 i = 0; i < count; i++) WalkCell(cells->GetCell(i));
+				const bool lodLandFallback = skips[1][kTaken] == landBefore;
+				if (lodLandFallback) Walk(BGSTerrainManager::GetRootLandLODNode(), true, true);
+				else if (farLandOn) {
+					walkingFar = true;
+					const UInt32 before = record->instanceCount;
+					Walk(BGSTerrainManager::GetRootLandLODNode(), true, true);
+					farLandInstances += record->instanceCount - before;
+					walkingFar = false;
+				}
+				if (farLodOn) {
+					walkingFar = true;
+					const UInt32 before = record->instanceCount;
+					if (!BGSTerrainManager::GetRootObjectLODNode()) farWalk[7]++;
+					Walk(BGSTerrainManager::GetRootObjectLODNode(), false, true);
+					farInstances += record->instanceCount - before;
+					walkingFar = false;
+				}
+				staticCache.capturing = false;
+				if (waiting == 0 && atlasThisFrame == 0 && !staticCache.hasPendingDisp && !staticCache.items.empty()) {
+					staticCache.valid = true;
+					staticCache.geoIds.reserve(staticCache.items.size());
+					for (const CachedStaticItem& it : staticCache.items) staticCache.geoIds.insert(it.geometryId);
+				}
 			}
 		}
-		else if (Player) WalkCell(Player->parentCell);
+		else if (Player) {
+			staticCache.Clear();
+			WalkCell(Player->parentCell);
+		}
 		treeProbe = false;
 		if (grassOn) AddGrass();	// UNOFFICIAL 2026-10-30: the grass drawn this frame (RtCore::NoteGrass)
 		instances = record->instanceCount;
@@ -3788,6 +4030,11 @@ namespace {
 			FreeLeafCards(false);
 			FreeFaces(false);
 			for (auto it = geometries.begin(); it != geometries.end(); ) {
+				if (staticCache.valid && staticCache.geoIds.find(it->second.id) != staticCache.geoIds.end()) {
+					it->second.lastSeen = sceneFrame;
+					++it;
+					continue;
+				}
 				if (sceneFrame - it->second.lastSeen > kReleaseAfterFrames) {
 					if (it->second.sent) Release(it->second.id);
 					for (UInt32 d : it->second.dispData) if (d) Release(d);	// (2026-11-07 rtgap-tessblas) its DATA ids
@@ -3798,6 +4045,10 @@ namespace {
 			}
 		}
 		record->arenaTexels = arenaUsed;
+		QueryPerformanceCounter(&gatherT1);
+		QueryPerformanceFrequency(&gatherFreq);
+		gatherMsSum += 1000.0 * (double)(gatherT1.QuadPart - gatherT0.QuadPart) / (double)gatherFreq.QuadPart;
+		gatherMsCount++;
 	}
 }
 
@@ -4156,8 +4407,18 @@ namespace {
 				SUCCEEDED(c.rtSeq->FlushStagedGeometrySeq(c.images[0], NvrRtSequenceOf(n), f.arenaTexels)))
 				f.arenaTexels |= NVR_RT_ARENA_SEQUENCE;
 			else c.rt->FlushStagedGeometry(c.images[0]);
-			c.frameInstances.assign(f.instances, f.instances + f.instanceCount);
-			c.frameRecords.assign(f.records, f.records + f.instanceCount);
+			bool needSecondExchange = (only != nullptr);
+			if (!needSecondExchange) {
+				for (const RtCore::User& u : c.users)
+					if (u.Point != 0 && !c.Out(u) && u.Wants && u.Wants()) { needSecondExchange = true; break; }
+			}
+			if (needSecondExchange) {
+				c.frameInstances.assign(f.instances, f.instances + f.instanceCount);
+				c.frameRecords.assign(f.records, f.records + f.instanceCount);
+			} else {
+				c.frameInstances.clear();
+				c.frameRecords.clear();
+			}
 			c.gatheredFrame = now;
 		}
 		else {
@@ -4324,10 +4585,12 @@ namespace {
 		if (n == 60 || (n % 600) == 0) {
 			const NvrRtShared* s = c.shared;
 			Logger::Log("RT CORE: frame %llu, %u instances, %u geometries known (%u waiting for arena space, %u released); helper: %u geometries, %llu triangles, "
-				"%llu MB; GPU %.3f ms avg (builds %.3f, scene %.3f, passes %.3f), response %.3f ms avg (max %.3f)",
+				"%llu MB; GPU %.3f ms avg (builds %.3f, scene %.3f, passes %.3f), response %.3f ms avg (max %.3f); CPU Gather %.3f ms avg (static cache %u hits / %u misses, %u cached)",
 				(unsigned long long)n, c.instances, (unsigned)c.geometries.size(), c.waiting, c.released, s->geometries, (unsigned long long)s->triangles,
 				(unsigned long long)(s->geometryBytes >> 20), s->gpuTimeUsAvg / 1000.0, s->buildUsAvg / 1000.0, s->sceneUsAvg / 1000.0, s->traceUsAvg / 1000.0,
-				s->responseUsAvg / 1000.0, s->responseUsMax / 1000.0);
+				s->responseUsAvg / 1000.0, s->responseUsMax / 1000.0, c.gatherMsCount ? c.gatherMsSum / c.gatherMsCount : 0.0,
+				c.staticCache.hits, c.staticCache.misses, (unsigned)c.staticCache.items.size());
+			c.gatherMsSum = 0.0; c.gatherMsCount = 0; c.staticCache.hits = 0; c.staticCache.misses = 0;
 			c.shared->responseUsMax = 0;
 			if (c.buildBudget || c.cullAngle > 0.0f || c.compactOn || !c.pendingReleases.empty())
 				Logger::Log("RT CORE: scene cost: compact %s, %u far builds deferred by BuildTrianglesPerFrame %u, %u small objects culled (CullSmallAngle %.4f), "

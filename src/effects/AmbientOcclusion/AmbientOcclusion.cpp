@@ -561,8 +561,6 @@ namespace {
 			std::partial_sort(picks.begin(), picks.begin() + keep, picks.end(), [](const Pick& a, const Pick& b) { return a.weight > b.weight; });
 			picks.resize(keep);
 		}
-		D3DLOCKED_RECT r;
-		if (FAILED(RtGlowTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
 		float row[3][GlowLightsMax * 4] = {};
 		for (size_t i = 0; i < picks.size(); i++) {
 			const RtCore::GlowLight& g = *picks[i].light;
@@ -574,8 +572,17 @@ namespace {
 		}
 		row[2][0] = (float)picks.size();
 		row[2][1] = Strength;
-		for (int y = 0; y < 3; y++) D3DXFloat32To16Array((D3DXFLOAT16*)((BYTE*)r.pBits + y * r.Pitch), row[y], GlowLightsMax * 4);
-		RtGlowTexture->UnlockRect(0);
+		static IDirect3DTexture9* lastGlowTex = nullptr;
+		static float lastGlowRow[3][GlowLightsMax * 4] = {};
+		const bool glowChanged = (lastGlowTex != RtGlowTexture) || (memcmp(lastGlowRow, row, sizeof(row)) != 0);
+		if (glowChanged) {
+			D3DLOCKED_RECT r;
+			if (FAILED(RtGlowTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
+			for (int y = 0; y < 3; y++) D3DXFloat32To16Array((D3DXFLOAT16*)((BYTE*)r.pBits + y * r.Pitch), row[y], GlowLightsMax * 4);
+			RtGlowTexture->UnlockRect(0);
+			memcpy(lastGlowRow, row, sizeof(row));
+			lastGlowTex = RtGlowTexture;
+		}
 		static bool logged = false;
 		if (!logged && !picks.empty()) { logged = true; Logger::Log("UNOFFICIAL RT AO: GlowDirect lights the bounce from %u glow-mapped instances (of %u this frame).", (UInt32)picks.size(), (UInt32)RtCore::GlowLights().size()); }
 		return true;
@@ -644,12 +651,28 @@ namespace {
 		// (2026-11-12 sungi p3: 2 rows, the second the sky SH)
 		if (!RtLampTexture && FAILED(Device->CreateTexture(4 * GILampImageMax, 2, 1, D3DUSAGE_DYNAMIC, D3DFMT_G32R32F, D3DPOOL_DEFAULT, &RtLampTexture, nullptr)))
 			return false;
-		D3DLOCKED_RECT r = {};
-		if (FAILED(RtLampTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
-		memset(r.pBits, 0, sizeof(RtLampData));
-		memcpy(r.pBits, RtLampData, sizeof(float) * 8 * (std::max)(RtLampCount, 0));
-		if (RtSkyDataOn) memcpy((char*)r.pBits + r.Pitch, RtSkyData, sizeof(RtSkyData));
-		RtLampTexture->UnlockRect(0);
+		static IDirect3DTexture9* lastLampTex = nullptr;
+		static int lastLampCount = -1;
+		static bool lastSkyOn = false;
+		static float lastLampData[GILampImageMax][8] = {};
+		static float lastSkyData[16][2] = {};
+		const int curLamps = (std::max)(RtLampCount, 0);
+		const bool lampChanged = (lastLampTex != RtLampTexture) || (lastLampCount != curLamps) || (lastSkyOn != RtSkyDataOn) ||
+			(curLamps > 0 && memcmp(lastLampData, RtLampData, sizeof(float) * 8 * curLamps) != 0) ||
+			(RtSkyDataOn && memcmp(lastSkyData, RtSkyData, sizeof(RtSkyData)) != 0);
+		if (lampChanged) {
+			D3DLOCKED_RECT r = {};
+			if (FAILED(RtLampTexture->LockRect(0, &r, nullptr, D3DLOCK_DISCARD))) return false;
+			memset(r.pBits, 0, sizeof(RtLampData));
+			memcpy(r.pBits, RtLampData, sizeof(float) * 8 * curLamps);
+			if (RtSkyDataOn) memcpy((char*)r.pBits + r.Pitch, RtSkyData, sizeof(RtSkyData));
+			RtLampTexture->UnlockRect(0);
+			lastLampTex = RtLampTexture;
+			lastLampCount = curLamps;
+			lastSkyOn = RtSkyDataOn;
+			if (curLamps > 0) memcpy(lastLampData, RtLampData, sizeof(float) * 8 * curLamps);
+			if (RtSkyDataOn) memcpy(lastSkyData, RtSkyData, sizeof(RtSkyData));
+		}
 		return RtCore::CopyIn(RtImageLamps, RtLampTexture);
 	}
 	void RtRecordUser(IDirect3DDevice9* Device) {
@@ -754,7 +777,9 @@ IDirect3DTexture9* AmbientOcclusionEffect::RtDenoisedGI(IDirect3DDevice9* Device
 	const bool roomGiDenoise = RtAmbient::RoomGIIndoors() && RtAmbient::Current.GIDenoiseRoomGI;
 	if ((RtAmbient::SunGIOutdoors() && RtAmbient::Current.GIDenoiseSunGI) || roomGiDenoise) {
 		s.HistoryClamp = 1.5f;
-		s.Kernel = 5;
+		// UNOFFICIAL 2026-12-24 (Refrain 2 GI opt): honor user's DenoiseKernel (3 = 9 taps/pass, ~2.5x cheaper than 5 = 25 taps/pass)
+		// instead of unconditionally forcing Kernel 5 on SunGI/RoomGI, while keeping all 3 guided A-Trous levels intact.
+		s.Kernel = RtAmbient::Current.DenoiseKernel <= 3 ? 3 : 5;
 		s.Iterations = 3;
 		s.ObjectMotion = TheSettingManager->GetSettingI("Main.Main.Quality", "ObjectMotion") != 0;
 		IDirect3DTexture9* lit = TheTextureManager->RenderedTexture;
@@ -772,9 +797,9 @@ IDirect3DTexture9* AmbientOcclusionEffect::RtDenoisedGI(IDirect3DDevice9* Device
 		static bool sunGiLogged = false;
 		static bool roomGiLogged = false;
 		if (roomGiDenoise) {
-			if (!roomGiLogged) { roomGiLogged = true; Logger::Log("UNOFFICIAL RoomGI: the GI denoiser runs with kernel 5 x 3 passes%s%s (GIDenoiseRoomGI, GIDenoiseTune %d).", s.Guide ? (s.Soft ? ", guided by the lit frame + albedo buffer (sigma 0.5), grass as one soft surface (GIGrassDenoise)" : ", guided by the lit frame + albedo buffer (sigma 0.5)") : ", unguided (no albedo buffer this frame)", s.ObjectMotion ? ", object motion" : "", RtAmbient::Current.GIDenoiseTune); }
+			if (!roomGiLogged) { roomGiLogged = true; Logger::Log("UNOFFICIAL RoomGI: the GI denoiser runs with kernel %d x 3 passes%s%s (GIDenoiseRoomGI, GIDenoiseTune %d).", s.Kernel, s.Guide ? (s.Soft ? ", guided by the lit frame + albedo buffer (sigma 0.5), grass as one soft surface (GIGrassDenoise)" : ", guided by the lit frame + albedo buffer (sigma 0.5)") : ", unguided (no albedo buffer this frame)", s.ObjectMotion ? ", object motion" : "", RtAmbient::Current.GIDenoiseTune); }
 		}
-		else if (!sunGiLogged) { sunGiLogged = true; Logger::Log("UNOFFICIAL SunGI: the GI denoiser runs with kernel 5 x 3 passes%s%s (GIDenoiseSunGI, GIDenoiseTune %d).", s.Guide ? (s.Soft ? ", guided by the lit frame + albedo buffer (sigma 0.5), grass as one soft surface (GIGrassDenoise)" : ", guided by the lit frame + albedo buffer (sigma 0.5)") : ", unguided (no albedo buffer this frame)", s.ObjectMotion ? ", object motion" : "", RtAmbient::Current.GIDenoiseTune); }
+		else if (!sunGiLogged) { sunGiLogged = true; Logger::Log("UNOFFICIAL SunGI: the GI denoiser runs with kernel %d x 3 passes%s%s (GIDenoiseSunGI, GIDenoiseTune %d).", s.Kernel, s.Guide ? (s.Soft ? ", guided by the lit frame + albedo buffer (sigma 0.5), grass as one soft surface (GIGrassDenoise)" : ", guided by the lit frame + albedo buffer (sigma 0.5)") : ", unguided (no albedo buffer this frame)", s.ObjectMotion ? ", object motion" : "", RtAmbient::Current.GIDenoiseTune); }
 	}
 	else {
 		s.ObjectMotion = TheSettingManager->GetSettingI("Main.Main.Quality", "ObjectMotion") != 0;

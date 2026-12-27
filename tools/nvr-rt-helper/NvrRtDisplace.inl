@@ -524,6 +524,7 @@ namespace Displace {
 				rp[i] = &ranges[i];
 			}
 			h.vk.cmdBuildAs(cmd, (uint32_t)infos.size(), infos.data(), rp.data());
+			h.lastTlasValid = false;
 			FullBarrier(cmd);
 		}
 		if (measuring) {	// the measurements for the CPU (read once this frame is done)

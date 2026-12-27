@@ -836,6 +836,15 @@ namespace {
 		Buffer			constants;			// host-visible, NVR_RT_PASS_CONSTANTS per pass
 		Buffer			records;			// host-visible NvrRtInstanceRecord[NVR_RT_MAX_INSTANCES] (binding 10)
 		VkDescriptorSet	sets[NVR_RT_MAX_PASSES] = {};
+		struct PassBindingSig {
+			bool valid = false;
+			VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
+			VkBuffer geoBuf = VK_NULL_HANDLE;
+			VkBuffer scratchBuf = VK_NULL_HANDLE;
+			uint32_t imageCount = 0;
+			VkImageView views[NVR_RT_PASS_IMAGES_MAX] = {};
+		};
+		PassBindingSig	passSigs[NVR_RT_MAX_PASSES] = {};
 		bool			measured[3] = {};	// which sections had work (build, scene, trace) in that frame
 		uint32_t		passShaders[NVR_RT_MAX_PASSES] = {};	// the shader of each timed pass (timestamp 4 + i after it)
 		uint32_t		passesStamped = 0;
@@ -920,6 +929,10 @@ namespace {
 		Buffer			tlasStorage;
 		VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
 		VkDeviceSize	tlasScratch = 0;
+		std::vector<VkAccelerationStructureInstanceKHR> lastTlasInstances;
+		std::vector<VkAccelerationStructureInstanceKHR> currTlasInstances;
+		bool			lastTlasValid = false;
+		uint64_t		tlasSkipped = 0;
 		StructurePool	structures;
 		Buffer			geometryData;		// binding 11
 		Buffer			scratchStore;		// (2026-11-07, protocol 6) binding 20: the passes' own state, zero at start, kept between frames
@@ -1963,6 +1976,10 @@ namespace {
 		VkAccelerationStructureInstanceKHR* out = (VkAccelerationStructureInstanceKHR*)s.instances.mapped;
 		NvrRtInstanceRecord* records = (NvrRtInstanceRecord*)s.records.mapped;
 		uint32_t count = 0;
+		bool tlasSame = h.lastTlasValid && f.opCount == 0 && !s.measured[0];
+		const size_t prevTlasCount = h.lastTlasInstances.size();
+		h.currTlasInstances.clear();
+		h.currTlasInstances.reserve(std::min<uint32_t>(f.instanceCount, NVR_RT_MAX_INSTANCES));
 		for (uint32_t i = 0; i < std::min<uint32_t>(f.instanceCount, NVR_RT_MAX_INSTANCES); i++) {
 			const NvrRtInstance& in = f.instances[i];
 			auto it = h.geometries.find(in.geometryId);
@@ -1973,8 +1990,8 @@ namespace {
 			// (2026-11-07 ptaaa-omm) an alpha-tested instance whose micromap structure is ready and checked is traced through it: the same
 			// triangles (its record keeps the geometry's words), the known-solid micro-triangles resolved by the hardware
 			const Geometry* omm = displaced ? nullptr : Omm::VariantFor(h, in, f.records[i]);
-			NvrRtInstanceRecord& r = records[count];
-			r = f.records[i];
+			// Build record & TLAS instance in CPU registers to avoid uncached write-combined readbacks from mapped GPU memory
+			NvrRtInstanceRecord r = f.records[i];
 			r.geometryId = in.geometryId;
 			r.vertexOffset = geo.vertexOffset;
 			r.indexOffset = geo.indexOffset;
@@ -1988,22 +2005,32 @@ namespace {
 				if (geo.uvOffset == NVR_RT_NO_DATA) r.flags &= ~NVR_RT_RECORD_TEXTURED;
 				else memcpy(&r.albedo[3], &geo.uvOffset, 4);
 			}
-			VkAccelerationStructureInstanceKHR& o = out[count++];
+			VkAccelerationStructureInstanceKHR o = {};
 			memcpy(&o.transform, in.transform, sizeof(o.transform));
 			o.instanceCustomIndex = in.customIndex & 0xFFFFFF;
 			o.mask = in.mask & 0xFF;
 			o.instanceShaderBindingTableRecordOffset = 0;
 			o.flags = in.flags & 0xFF;
 			o.accelerationStructureReference = omm ? omm->address : geo.address;
+			if (tlasSame && (count >= prevTlasCount || memcmp(&o, &h.lastTlasInstances[count], sizeof(o)) != 0))
+				tlasSame = false;
+			h.currTlasInstances.push_back(o);
+			records[count] = r;
+			out[count] = o;
+			count++;
 		}
+		if (tlasSame && count != prevTlasCount) tlasSame = false;
 		g_shared->lastInstances = count;
 		g_shared->ommInstances = Omm::g_omm.instances;
 		if (h.probeSlot == (int)slot)
 			for (uint32_t k = 0; k < h.probeCount; k++)
 				for (uint32_t i = 0; i < std::min<uint32_t>(f.instanceCount, NVR_RT_MAX_INSTANCES); i++)
 					if (f.instances[i].geometryId == h.probeIds[k]) { memcpy(h.probeTransform[k], f.instances[i].transform, 48); break; }
-		if (!EnsureScratch(h, h.tlasScratch)) return false;
-		{
+		if (tlasSame && !h.capture.active) {
+			h.tlasSkipped++;
+		} else {
+			h.lastTlasValid = false;
+			if (!EnsureScratch(h, h.tlasScratch)) return false;
 			VkAccelerationStructureGeometryKHR g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
 			g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
 			g.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
@@ -2019,7 +2046,15 @@ namespace {
 			VkAccelerationStructureBuildRangeInfoKHR range = { count, 0, 0, 0 };
 			const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = &range;
 			h.vk.cmdBuildAs(cmd, 1, &b, &rangePointer);
-			FullBarrier(cmd);
+			if (h.capture.active) FullBarrier(cmd);
+			else {
+				VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				mb.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+				mb.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+			}
+			h.lastTlasInstances.swap(h.currTlasInstances);
+			h.lastTlasValid = true;
 			s.measured[1] = true;
 		}
 		if (h.capture.active && !CaptureBefore(h, s, cmd, count)) h.capture.active = false;	// (2026-11-03) before stamp 2: not in the passes' times
@@ -2100,25 +2135,39 @@ namespace {
 			syncIfNeeded(pRead, pWrite, pLargeRead, pLargeWrite, usesScratch);
 			memcpy((uint8_t*)s.constants.mapped + (size_t)p * NVR_RT_PASS_CONSTANTS, pass.constants, std::min<uint32_t>(pass.constantsSize, NVR_RT_PASS_CONSTANTS));
 
-			VkWriteDescriptorSetAccelerationStructureKHR asWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
-			asWrite.accelerationStructureCount = 1;
-			asWrite.pAccelerationStructures = &h.tlas;
-			VkDescriptorBufferInfo ubo = { s.constants.buffer, (VkDeviceSize)p * NVR_RT_PASS_CONSTANTS, NVR_RT_PASS_CONSTANTS };
-			VkDescriptorImageInfo imageInfos[NVR_RT_PASS_IMAGES_MAX] = {};
-			VkWriteDescriptorSet writes[2 + NVR_RT_PASS_IMAGES_MAX + 3] = {};
-			VkDescriptorBufferInfo recordInfo = { s.records.buffer, 0, VK_WHOLE_SIZE };
-			VkDescriptorBufferInfo dataInfo = { h.geometryData.buffer, 0, VK_WHOLE_SIZE };
-			VkDescriptorBufferInfo scratchInfo = { h.scratchStore.buffer, 0, VK_WHOLE_SIZE };	// (protocol 6)
-			writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, s.sets[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
-			writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ubo };
-			for (uint32_t i = 0; i < pass.imageCount; i++) {
-				imageInfos[i] = { VK_NULL_HANDLE, h.images[NvrRtPassImage(pass, i)].view, VK_IMAGE_LAYOUT_GENERAL };
-				writes[2 + i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NvrRtPassBinding(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imageInfos[i] };
+			Slot::PassBindingSig& sig = s.passSigs[p];
+			bool sigMatch = sig.valid && sig.tlas == h.tlas && sig.geoBuf == h.geometryData.buffer &&
+				sig.scratchBuf == h.scratchStore.buffer && sig.imageCount == pass.imageCount;
+			for (uint32_t i = 0; i < pass.imageCount && sigMatch; i++)
+				if (sig.views[i] != h.images[NvrRtPassImage(pass, i)].view) sigMatch = false;
+			if (!sigMatch) {
+				VkWriteDescriptorSetAccelerationStructureKHR asWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
+				asWrite.accelerationStructureCount = 1;
+				asWrite.pAccelerationStructures = &h.tlas;
+				VkDescriptorBufferInfo ubo = { s.constants.buffer, (VkDeviceSize)p * NVR_RT_PASS_CONSTANTS, NVR_RT_PASS_CONSTANTS };
+				VkDescriptorImageInfo imageInfos[NVR_RT_PASS_IMAGES_MAX] = {};
+				VkWriteDescriptorSet writes[2 + NVR_RT_PASS_IMAGES_MAX + 3] = {};
+				VkDescriptorBufferInfo recordInfo = { s.records.buffer, 0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo dataInfo = { h.geometryData.buffer, 0, VK_WHOLE_SIZE };
+				VkDescriptorBufferInfo scratchInfo = { h.scratchStore.buffer, 0, VK_WHOLE_SIZE };	// (protocol 6)
+				writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, s.sets[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
+				writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ubo };
+				for (uint32_t i = 0; i < pass.imageCount; i++) {
+					VkImageView iv = h.images[NvrRtPassImage(pass, i)].view;
+					imageInfos[i] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL };
+					writes[2 + i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NvrRtPassBinding(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &imageInfos[i] };
+					sig.views[i] = iv;
+				}
+				writes[2 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_RECORDS, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &recordInfo };
+				writes[3 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_GEOMETRY, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dataInfo };
+				writes[4 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_SCRATCH, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &scratchInfo };
+				vkUpdateDescriptorSets(h.vk.device, 5 + pass.imageCount, writes, 0, nullptr);
+				sig.valid = true;
+				sig.tlas = h.tlas;
+				sig.geoBuf = h.geometryData.buffer;
+				sig.scratchBuf = h.scratchStore.buffer;
+				sig.imageCount = pass.imageCount;
 			}
-			writes[2 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_RECORDS, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &recordInfo };
-			writes[3 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_GEOMETRY, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dataInfo };
-			writes[4 + pass.imageCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.sets[p], NVR_RT_BINDING_SCRATCH, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &scratchInfo };
-			vkUpdateDescriptorSets(h.vk.device, 5 + pass.imageCount, writes, 0, nullptr);
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 			const VkDescriptorSet bound[2] = { s.sets[p], h.tex.sets[slot] };	// (protocol 7) set 1: real textures
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, h.pipelineLayout, 0, 2, bound, 0, nullptr);
