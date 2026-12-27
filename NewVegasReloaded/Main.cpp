@@ -12,6 +12,9 @@ void HdrOutputNoteDesktop();	// in Render.cpp (UNOFFICIAL 2026-10-29)
 #include "../src/core/SessionLog.h"	// UNOFFICIAL 2026-11-01: session header, game events, exit summary
 #include "../src/core/IOWorker2.h"	// UNOFFICIAL 2026-10-20 (EXPERIMENTAL, off by default): a second loading thread for model / texture tasks
 #include "../src/core/DxvkLoader.h"	// UNOFFICIAL 2026-11-04: the DXVK fork's d3d9.dll from a mod manager's mod
+#include "../src/core/NvrVkSwapProxy.h"	// UNOFFICIAL 2026-12-26: single-swapchain Vulkan ICD G-SYNC proxy for DLSS 4 FG
+#include "../src/core/FrameGen.h"	// UNOFFICIAL 2026-12-26: DLSS 4 Frame Generation shutdown on ExitGame/qqq
+#include "../src/core/FrameWarp.h"	// UNOFFICIAL 2026-12-16: Reflex 2 Frame Warp shutdown on ExitGame/qqq
 #include "../src/core/LampFixtures.h"	// 2026-12-09: a load lists the lamp fixtures again
 #include "../src/core/RtCore.h"	// UNOFFICIAL 2026-11-07 (rt-shutdown): RtCore::Shutdown at the game's exit
 #include "../src/core/GunFX.h"	// UNOFFICIAL 2026-11-28: G-buffer Vulkan Compute GunFX
@@ -213,10 +216,16 @@ extern "C" {
 		// UNOFFICIAL 2026-11-07 (rt-shutdown): the RT helper's shutdown first (RtCore::Shutdown: no GPU wait left for a value it never
 		// signals; ~5 s at most). The window's close (Alt+F4, the X) goes through ImGuiManager's window procedure.
 		case Msg::kMessage_ExitGame:
+			FrameGen::Shutdown();
+			FrameWarp::Shutdown();
+			if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 			RtCore::Shutdown("the game is exiting (exit to Windows)");
 			SessionLog::OnExit("exit to Windows");
 			return;
 		case Msg::kMessage_ExitGame_Console:
+			FrameGen::Shutdown();
+			FrameWarp::Shutdown();
+			if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 			RtCore::Shutdown("the game is exiting (qqq)");
 			SessionLog::OnExit("exit with the qqq console command");
 			return;
@@ -320,6 +329,23 @@ extern "C" {
 			DxvkLoader::CapCompilerThreads(TheSettingManager->Config.FillNode(&node, "Main.Main.Misc", "DxvkCompilerThreads") ? node.IntValue : 3);
 			// UNOFFICIAL 2026-11-27 (DxvkLoader.h): optional d3d9.presentInterval override (-1 leaves to game/dxvk.conf)
 			DxvkLoader::SetPresentInterval(TheSettingManager->Config.FillNode(&node, "Main.Main.Misc", "DxvkPresentInterval") ? node.IntValue : -1);
+			// UNOFFICIAL 2026-12-26 (Safety Fix #1): only install Vulkan instance/ICD hooks when DXVK is active
+			// (VSDxvk\d3d9.dll or root d3d9.dll) AND FrameGen (with TAA+DLSS) or NativeGsync is opted in —
+			// zero Vulkan hook overhead when off.
+			const bool dxvkActive = DxvkLoader::IsDxvkActive();
+			const bool taaEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Status", "Enabled") && node.BoolValue;
+			const bool dlssEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.DLSS", "Enabled") && node.BoolValue;
+			const bool fgEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "Enabled") && node.BoolValue;
+			const bool nativeGsyncAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "NativeGsync") && node.BoolValue;
+			const bool fgCanRunAtBoot = fgEnabledAtBoot && taaEnabledAtBoot && dlssEnabledAtBoot;
+			if (dxvkActive && (fgCanRunAtBoot || nativeGsyncAtBoot)) {
+				DxvkLoader::VkEngineBypass::Install();
+			}
+			if (dxvkActive && fgCanRunAtBoot) {
+				const int fgPm = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "PresentMode") ? node.IntValue : 2;
+				NvrVkSwapProxy::SetPreferredPresentMode((uint32_t)std::clamp(fgPm, 0, 2));
+				NvrVkSwapProxy::InstallIcdHook();
+			}
 		}
 		LoadStep = "reading the presets";
 		PresetManager::Initialize();

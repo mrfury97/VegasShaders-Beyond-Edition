@@ -142,4 +142,36 @@ namespace Upscaler {
 	bool		EvaluateLatewarp(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 					IDirect3DTexture9* ViewModelDepth, UINT ViewModelActiveW, UINT ViewModelActiveH,
 					bool ReversedDepth, bool MaskFirstPerson, const float M[16], const float InvM[16]);
+
+	// UNOFFICIAL 2026-12-26 protocol 8: DLSS 4 Frame Generation (DLSS-G / Multi-Frame Gen) via NvrDlssHelper.exe.
+	// Uses the active DLSS helper's shared Depth + Motion Vectors plus pre-HUD HUDLess and post-HUD Backbuffer
+	// to generate 1..3 AI-interpolated intermediate frames (2x / 3x / 4x) with crisp HUD recomposition.
+	struct FrameGenInputs {
+		UInt32		MultiFrameCount = 1;		// 1 = 2x, 2 = 3x, 3 = 4x
+		bool		Reset = false;
+		bool		UseHudless = true;
+		bool		DepthInverted = false;
+		bool		ColorBuffersHdr = false;
+		bool		MenuDetection = true;
+		UInt64		BackbufferFrameId = 0;
+		float		CameraPos[3] = {};
+		float		CameraRight[3] = {};
+		float		CameraUp[3] = {};
+		float		CameraFwd[3] = {};
+		float		CameraNear = 5.0f;
+		float		CameraFar = 100000.0f;
+		float		CameraFov = 1.22173f;
+		float		CameraAspect = 16.0f / 9.0f;
+		float		CameraViewToClip[16] = {};
+		float		ClipToCameraView[16] = {};
+		float		ClipToPrevClip[16] = {};
+		float		PrevClipToClip[16] = {};
+	};
+	void		SetFrameGenWanted(bool Wanted);
+	bool		FrameGenReady(UInt32* OutMaxMultiFrame = nullptr, UInt32* OutGpuUsAvg = nullptr);
+	void		SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd = nullptr);
+	bool		ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us);
+	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
+	bool		EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
+					IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent = false);
 }

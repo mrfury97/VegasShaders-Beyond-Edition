@@ -1371,12 +1371,15 @@ static void TestGrassShaderInvarianceAndParity() {
 static void TestFrameWarpMathAndProtocol() {
 	using namespace FrameWarpMath;
 
-	// 1. Protocol v5 struct & layout invariants (helper out-of-process Raw Input mouse sink + separate Latewarp GPU timing)
-	static_assert(NVR_DLSS_PROTOCOL_VERSION == 5u, "Protocol version must be 5");
-	static_assert(sizeof(NvrDlssShared) == 4752u, "NvrDlssShared size mismatch");
+	// 1. Protocol v8 struct & layout invariants (DLSS SR/RR + Reflex 2 Frame Warp + DLSS 4 Frame Generation + Vulkan G-SYNC presenter)
+	static_assert(NVR_DLSS_PROTOCOL_VERSION == 8u, "Protocol version must be 8");
+	static_assert(sizeof(NvrDlssFgParams) == 376u, "NvrDlssFgParams size mismatch");
+	static_assert(sizeof(NvrDlssFgBundleSlot) == 32u, "NvrDlssFgBundleSlot size mismatch");
+	static_assert(sizeof(NvrDlssShared) == 12424u, "NvrDlssShared size mismatch");
 	static_assert(NVR_DLSS_MODE_LATEWARP_ONLY == 2u, "NVR_DLSS_MODE_LATEWARP_ONLY must be 2");
-	static_assert(NVR_DLSS_FEATURE_LATEWARP == 4u, "NVR_DLSS_FEATURE_LATEWARP must be 4");
+	static_assert(NVR_DLSS_FEATURE_LATEWARP == 4u && NVR_DLSS_FEATURE_FG == 8u, "Feature flags mismatch");
 	static_assert(NVR_DLSS_FRAME_LATEWARP == 4u && NVR_DLSS_FRAME_LATEWARP_MASK == 8u, "Latewarp frame flags mismatch");
+	static_assert(NVR_DLSS_FRAME_FG == 16u && NVR_DLSS_FRAME_FG_HUDLESS == 32u && NVR_DLSS_FRAME_FG_PRESENT == 64u, "FG frame flags mismatch");
 
 	// 2. Zero turn cleanly returns false (skips redundant GPU dispatch)
 	{

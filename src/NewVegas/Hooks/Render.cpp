@@ -22,6 +22,7 @@
 #include "../../core/GrassTiming.h"	// UNOFFICIAL 2026-11-09 grass-cache study (test builds)
 #include "../../core/IOWorker2.h"	// UNOFFICIAL 2026-10-20: second loading thread (its once-a-minute log line)
 #include "../../core/CpuSplit.h"	// UNOFFICIAL 2026-10-21: game update split (F10 profiling only)
+#include "../../core/FrameGen.h"	// UNOFFICIAL 2026-12-26: DLSS 4 Frame Generation / Multi-Frame Gen (PresentHook + mid-frame pacing)
 #include "../../core/DeepProbe.h"	// UNOFFICIAL 2026-11-21: Help > Performance probe... (full DLL/script/draw census)
 #include "../../core/HookTimer.h"	// Phase 0: zero-cost-when-off main-thread hook sub-timers
 #include "../../core/LeanHooks.h"	// UNOFFICIAL 2026-11-30 engine-cpu-2x: the LeanHooks master switch
@@ -948,9 +949,12 @@ namespace FrameSplit {
 	static PresentFn OriginalPresent = nullptr;
 	static double RenderEnd = 0.0, PresentMs = 0.0;
 	static HRESULT __stdcall PresentHook(IDirect3DDevice9* device, const RECT* source, const RECT* dest, HWND window, const RGNDATA* dirty) {
+		if (FrameGen::IsSyntheticPresent()) {
+			return OriginalPresent(device, source, dest, window, dirty);
+		}
 		CpuSplit::MarkNow(CpuSplit::kPresentBegin);	// UNOFFICIAL 2026-10-21 game update split
 		const double start = CpuTimer::NowMs();
-		const HRESULT result = OriginalPresent(device, source, dest, window, dirty);
+		const HRESULT result = FrameGen::OnPresent(device, source, dest, window, dirty, OriginalPresent);
 		PresentMs += CpuTimer::NowMs() - start;
 		CpuSplit::MarkNow(CpuSplit::kPresentEnd);
 		return result;
@@ -1039,8 +1043,11 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	const double renderStart = CpuTimer::NowMs();
 	DeepProbe::SetOtherSamplerCheck(&OtherStackSampler);
 	const bool probeActive = DeepProbe::TickFrameBegin(TheRenderManager->device, renderStart, FrameSplit::RenderEnd, FrameSplit::PresentMs, FrameSplit::OriginalPresent != nullptr);
-	if (GpuTimer::Enabled || probeActive) {
+	if (GpuTimer::Enabled || probeActive || FrameGen::IsEnabled()) {
 		FrameSplit::Install(TheRenderManager->device);
+	}
+	FrameGen::OnRenderBegin(TheRenderManager->device, FrameSplit::OriginalPresent);
+	if (GpuTimer::Enabled || probeActive) {
 		CpuSplit::Install();	// UNOFFICIAL 2026-10-21: the game update split ('Upd', 'Rnd', 'AI' lines), patched the first time F10 or Deep Probe is on
 		if (GpuTimer::Enabled && FrameSplit::RenderEnd > 0.0 && FrameSplit::OriginalPresent) {
 			const double between = renderStart - FrameSplit::RenderEnd;
@@ -8604,6 +8611,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		LiveStudioBridge::TickPreHud(device, outputSurface);	// UNOFFICIAL 2026-12-26: Live Engine Studio pre-HUD/G-buffer capture & anomaly watch
 #endif
 		ReShadeIntegration::RenderEffects(outputSurface);	// UNOFFICIAL: with ReShade loaded, its effects here (before the HUD) on NVR's depth
+		// UNOFFICIAL 2026-12-26 DLSS 4 Frame Generation: capture finished pre-HUD scene color so HUDLess matches Backbuffer 1:1 on non-HUD pixels.
+		FrameGen::OnPostTonemap(device, outputSurface);
 		if (HdrOutput::S.Active) {
 			static GpuTimer hdrMarkTimer("HDR scene copy (mark)");
 			GpuProfileScope gpu(hdrMarkTimer, device);

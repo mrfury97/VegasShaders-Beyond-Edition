@@ -136,6 +136,22 @@ namespace {
 	std::atomic<uint32_t> CopySerial{ 0 };		// one more after every copy
 	bool InteropFailed = false;
 
+	// UNOFFICIAL 2026-12-26: ReShade overlay visibility + zero-copy Vulkan post-ReShade backbuffer capture for FrameGen.
+	std::mutex PostCaptureMutex;
+	std::atomic<bool> OverlayOpen{ false };
+	std::atomic<bool> PostCaptureWanted{ false };
+	std::atomic<uint64_t> PostVkImage{ 0 };
+	std::atomic<uint32_t> PostVkLayout{ 0 };
+	std::atomic<uint32_t> VkPresentSerial{ 0 };
+	std::atomic<HWND>     HostOverlayHwnd{ nullptr };
+	std::atomic<uint32_t> PostCaptureSerial{ 0 };
+	HANDLE PostCaptureEvent = nullptr;
+	IDirect3DTexture9* PostReShadeTex = nullptr;
+	IDirect3DSurface9* PostReShadeSurf = nullptr;
+	UINT PostReShadeW = 0;
+	UINT PostReShadeH = 0;
+	bool PostInteropFailed = false;
+
 	// Vulkan side only (DXVK's presenting thread).
 	const UInt32 StalePresents = 4;				// presents without a new copy (menus, loading screens) before DEPTH is unbound
 	struct VulkanState {
@@ -148,6 +164,8 @@ namespace {
 		bool bound = false, rebind = false, transitioned = false, reportedDrift = false;
 		std::vector<effect_texture_variable> depthVariables;	// texture variables that showed our view right after binding
 		UInt32 timedCalls = 0;
+		bool postCopiedThisPresent = false;
+		bool postLogged = false;
 	} Vk;
 
 	// Menu guard. The list text is set on the render thread (SettingManager) and read where ReShade runs its effects.
@@ -235,7 +253,13 @@ technique Copy {
 	}
 
 	void TakeRuntime(effect_runtime* runtime) {
-		if (!runtime || Runtime || VkRuntime.load()) return;	// one runtime: the game's swap chain
+		if (!runtime) return;
+		HWND host = HostOverlayHwnd.load(std::memory_order_acquire);
+		if (host && runtime->get_hwnd() == (void*)host) {
+			runtime->set_effects_state(false);
+			return;
+		}
+		if (Runtime || VkRuntime.load()) return;	// one runtime: the game's swap chain
 		const device_api api = runtime->get_device()->get_api();
 		if (api == device_api::d3d9) {
 			Runtime = runtime;
@@ -368,10 +392,42 @@ technique Copy {
 		Vk.transitioned = true;
 	}
 
-	void VulkanFinish(command_list* cmd) {
-		if (!Vk.transitioned) return;
-		cmd->barrier(resource{ Vk.image }, resource_usage::shader_resource, Vk.resting);	// back to the layout DXVK expects
-		Vk.transitioned = false;
+	void VulkanFinish(effect_runtime* runtime, command_list* cmd, resource_view rtv) {
+		if (Vk.transitioned) {
+			cmd->barrier(resource{ Vk.image }, resource_usage::shader_resource, Vk.resting);	// back to the layout DXVK expects
+			Vk.transitioned = false;
+		}
+		// UNOFFICIAL 2026-12-26: zero-copy GPU blit of the post-ReShade swapchain backbuffer into PostReShadeTex
+		// so the 64-bit DLSS 4 Frame Generation presenter receives 100% of the user's ReShade shaders.
+		if (PostCaptureWanted.load(std::memory_order_acquire)) {
+			std::lock_guard<std::mutex> lock(PostCaptureMutex);
+			const uint64_t dstHandle = PostCaptureWanted.load(std::memory_order_acquire) ? PostVkImage.load(std::memory_order_acquire) : 0;
+			const uint32_t dstLayout = PostVkLayout.load(std::memory_order_acquire);
+			resource_usage dstResting = resource_usage::undefined;
+			if (dstHandle && UsageFromLayout(dstLayout, dstResting)) {
+				device* const dev = runtime->get_device();
+				const resource srcRes = (rtv != 0) ? dev->get_resource_from_view(rtv) : runtime->get_current_back_buffer();
+				const resource dstRes = { dstHandle };
+				if (srcRes != 0) {
+					const resource_desc sd = dev->get_resource_desc(srcRes);
+					const resource_desc dd = dev->get_resource_desc(dstRes);
+					if (sd.type == resource_type::texture_2d && dd.type == resource_type::texture_2d &&
+						sd.texture.width == dd.texture.width && sd.texture.height == dd.texture.height) {
+						cmd->barrier(srcRes, resource_usage::render_target, resource_usage::copy_source);
+						cmd->barrier(dstRes, dstResting, resource_usage::copy_dest);
+						cmd->copy_texture_region(srcRes, 0, nullptr, dstRes, 0, nullptr);
+						cmd->barrier(dstRes, resource_usage::copy_dest, dstResting);
+						cmd->barrier(srcRes, resource_usage::copy_source, resource_usage::render_target);
+						Vk.postCopiedThisPresent = true;
+						if (!Vk.postLogged) {
+							Vk.postLogged = true;
+							Logger::Log("UNOFFICIAL ReShade (Vulkan): post-ReShade FrameGen capture active (%ux%u, srcFmt=%u -> dstFmt=%u, restingLayout=%u).",
+								sd.texture.width, sd.texture.height, (unsigned)sd.texture.format, (unsigned)dd.texture.format, dstLayout);
+						}
+					}
+				}
+			}
+		}
 	}
 
 #if NVR_TEST_TOOLS
@@ -538,19 +594,36 @@ technique Copy {
 
 	// ---- ReShade events ----
 
-	void OnInitRuntime(effect_runtime* runtime) { TakeRuntime(runtime); }
+	void OnInitRuntime(effect_runtime* runtime) {
+		HWND host = HostOverlayHwnd.load(std::memory_order_acquire);
+		if (runtime && host && runtime->get_hwnd() == (void*)host) {
+			runtime->set_effects_state(false);
+			Logger::Log("UNOFFICIAL ReShade: disabled effects on FrameGen foreground-PID Vulkan G-SYNC overlay swapchain (zero double-grading).");
+			return;
+		}
+		TakeRuntime(runtime);
+	}
 
 	void OnDestroyRuntime(effect_runtime* runtime) {
 		if (runtime == Runtime) Runtime = nullptr;
 		else if (runtime == VkRuntime.load()) {
 			ReleaseView(runtime, "unbound (ReShade's runtime goes away)");
 			Vk.generation = 0;	// a new runtime makes a new view of the current image
+			Vk.postCopiedThisPresent = false;
 			VkRuntime.store(nullptr);
 		}
 		else return;
+		OverlayOpen.store(false, std::memory_order_release);
 		Guard.paused.clear();
 		Guard.dirty = true;
 		GameValues.dirty = true;
+	}
+
+	bool OnOpenOverlay(effect_runtime* runtime, bool open, input_source) {
+		if (runtime == Runtime || runtime == VkRuntime.load()) {
+			OverlayOpen.store(open, std::memory_order_release);
+		}
+		return false; // never block ReShade from opening/closing its menu
 	}
 
 	// Every present; also how the runtime is found when NVR registered after ReShade created it (the usual case).
@@ -562,9 +635,17 @@ technique Copy {
 			SettingShots::CaptureFinal();
 #endif
 		}
+		else if (runtime == VkRuntime.load()) {
+			if (Vk.postCopiedThisPresent) {
+				Vk.postCopiedThisPresent = false;
+				PostCaptureSerial.fetch_add(1, std::memory_order_release);
+			}
+			VkPresentSerial.fetch_add(1, std::memory_order_release);
+			if (PostCaptureEvent) SetEvent(PostCaptureEvent);
 #if NVR_TEST_TOOLS
-		else if (runtime == VkRuntime.load()) CaptureFinalVulkan(runtime);
+			CaptureFinalVulkan(runtime);
 #endif
+		}
 	}
 
 	// Technique and variable handles are invalid after a reload; on Vulkan DEPTH is bound again once.
@@ -597,14 +678,14 @@ technique Copy {
 
 	// D3D9: unbound again after the effects, so a frame without NVR's copy, or with ReShadeNVRDepth off, gets Generic
 	// Depth's pick (or nothing) instead of an old copy left bound. Vulkan: the image goes back to DXVK's layout.
-	void OnFinishEffects(effect_runtime* runtime, command_list* cmd, resource_view, resource_view) {
+	void OnFinishEffects(effect_runtime* runtime, command_list* cmd, resource_view rtv, resource_view) {
 		if (runtime == Runtime) {
 			if (DepthBound) {
 				runtime->update_texture_bindings("DEPTH", resource_view{ 0 }, resource_view{ 0 });
 				DepthBound = false;
 			}
 		}
-		else if (runtime == VkRuntime.load()) VulkanFinish(cmd);
+		else if (runtime == VkRuntime.load()) VulkanFinish(runtime, cmd, rtv);
 		else return;
 		GuardFinish(runtime);
 	}
@@ -626,6 +707,7 @@ technique Copy {
 		reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
 		reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnFinishEffects);
 		reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
+		reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
 		Registered = true;
 		Logger::Log("UNOFFICIAL ReShade: Vegas Shaders registered as a ReShade add-on (API version %u, headers %u).", version, RESHADE_API_VERSION);
 		return true;
@@ -975,4 +1057,101 @@ ReShadeIntegration::MsaaDepthGuard::MsaaDepthGuard(IDirect3DDevice9* d) : device
 ReShadeIntegration::MsaaDepthGuard::~MsaaDepthGuard() {
 	if (detached && device) device->SetDepthStencilSurface(saved);
 	if (saved) saved->Release();
+}
+
+bool ReShadeIntegration::IsOverlayOpen() {
+	return OverlayOpen.load(std::memory_order_acquire);
+}
+
+bool ReShadeIntegration::IsVulkanActive() {
+	return Loaded && Registered && VkRuntime.load(std::memory_order_acquire) != nullptr && !PostInteropFailed;
+}
+
+bool ReShadeIntegration::PreparePostReShadeCapture(IDirect3DDevice9* device, UINT width, UINT height, uint32_t& outPrevPresentSerial, uint32_t& outPrevCaptureSerial) {
+	if (!IsVulkanActive() || !device || !width || !height) return false;
+	if (!PostCaptureEvent) PostCaptureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!PostReShadeTex || PostReShadeW != width || PostReShadeH != height) {
+		{
+			std::lock_guard<std::mutex> lock(PostCaptureMutex);
+			PostCaptureWanted.store(false, std::memory_order_release);
+			PostVkImage.store(0, std::memory_order_release);
+			if (PostReShadeSurf) { PostReShadeSurf->Release(); PostReShadeSurf = nullptr; }
+			if (PostReShadeTex) { PostReShadeTex->Release(); PostReShadeTex = nullptr; }
+			PostReShadeW = PostReShadeH = 0;
+		}
+		if (FAILED(device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &PostReShadeTex, nullptr)) || !PostReShadeTex) {
+			PostInteropFailed = true;
+			return false;
+		}
+		if (FAILED(PostReShadeTex->GetSurfaceLevel(0, &PostReShadeSurf)) || !PostReShadeSurf) {
+			PostReShadeTex->Release(); PostReShadeTex = nullptr;
+			PostInteropFailed = true;
+			return false;
+		}
+		// Touch once so DXVK materializes the VkImage in its resting layout immediately.
+		device->ColorFill(PostReShadeSurf, nullptr, 0);
+		PostReShadeW = width;
+		PostReShadeH = height;
+	}
+	// Always query DXVK's current resting layout of PostReShadeTex (caching it caused a layout mismatch
+	// after D3D9 copies transitioned the image, stalling/decompressing DCC and doubling FG GPU time!).
+	ID3D9VkInteropTexture* interop = nullptr;
+	if (FAILED(PostReShadeTex->QueryInterface(__uuidof(ID3D9VkInteropTexture), reinterpret_cast<void**>(&interop))) || !interop) {
+		PostInteropFailed = true;
+		return false;
+	}
+	uint64_t image = 0;
+	uint32_t layout = 0;
+	const HRESULT hr = interop->GetVulkanImageInfo(&image, &layout, nullptr);
+	interop->Release();
+	if (FAILED(hr) || !image) {
+		return false;
+	}
+	resource_usage dummy = resource_usage::undefined;
+	if (!UsageFromLayout(layout, dummy)) {
+		return false;
+	}
+	PostVkLayout.store(layout, std::memory_order_release);
+	PostVkImage.store(image, std::memory_order_release);
+	if (PostCaptureEvent) ResetEvent(PostCaptureEvent);
+	outPrevPresentSerial = VkPresentSerial.load(std::memory_order_acquire);
+	outPrevCaptureSerial = PostCaptureSerial.load(std::memory_order_acquire);
+	PostCaptureWanted.store(true, std::memory_order_release);
+	return true;
+}
+
+IDirect3DSurface9* ReShadeIntegration::WaitPostReShadeSurface(uint32_t prevPresentSerial, uint32_t prevCaptureSerial, DWORD timeoutMs, bool& outEffectsOff) {
+	outEffectsOff = false;
+	if (!PostReShadeSurf) return nullptr;
+	const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+	while (VkPresentSerial.load(std::memory_order_acquire) == prevPresentSerial) {
+		const ULONGLONG now = GetTickCount64();
+		if (now >= deadline || !PostCaptureEvent) break;
+		WaitForSingleObject(PostCaptureEvent, (DWORD)(deadline - now));
+	}
+	if (PostCaptureSerial.load(std::memory_order_acquire) != prevCaptureSerial) {
+		return PostReShadeSurf;
+	}
+	// If ReShade's OnPresent completed without OnFinishEffects firing, ReShade effects are intentionally toggled off.
+	if (VkPresentSerial.load(std::memory_order_acquire) != prevPresentSerial) {
+		outEffectsOff = true;
+	}
+	return nullptr;
+}
+
+void ReShadeIntegration::DisablePostReShadeCapture() {
+	PostCaptureWanted.store(false, std::memory_order_release);
+}
+
+void ReShadeIntegration::ReleasePostReShadeResources() {
+	std::lock_guard<std::mutex> lock(PostCaptureMutex);
+	PostCaptureWanted.store(false, std::memory_order_release);
+	PostVkImage.store(0, std::memory_order_release);
+	if (PostReShadeSurf) { PostReShadeSurf->Release(); PostReShadeSurf = nullptr; }
+	if (PostReShadeTex) { PostReShadeTex->Release(); PostReShadeTex = nullptr; }
+	PostReShadeW = PostReShadeH = 0;
+}
+
+void ReShadeIntegration::SetHostOverlayHwnd(HWND hwnd) {
+	HostOverlayHwnd.store(hwnd, std::memory_order_release);
 }

@@ -39,6 +39,7 @@
 #include "NewGrass.h"
 #include "Upscaler.h"
 #include "FrameWarp.h"
+#include "FrameGen.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -342,9 +343,11 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 	// ExitGame messages: the RT helper's shutdown first (RtCore::Shutdown; nothing when RT never ran, ~5 s at most). These arrive
 	// through the game's message pump on its main thread, outside a frame. (A WM_CLOSE the game then ignored leaves RT off.)
 	if (msg == WM_CLOSE || msg == WM_DESTROY || (msg == WM_ENDSESSION && wParam)) {
+		FrameGen::Shutdown();
 		FrameWarp::Shutdown();
 		RtCore::Shutdown(msg == WM_CLOSE ? "the game window is closing (WM_CLOSE)" : msg == WM_DESTROY ? "the game window is closing (WM_DESTROY)" : "Windows is ending the session");
 		if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
+		ReShadeIntegration::ReleasePostReShadeResources();
 		AssetBank::Shutdown();
 		DeepProbe::OnGameExit();	// UNOFFICIAL 2026-11-28: live mode's final report (the writer gets at most 1 s)
 	}
@@ -445,6 +448,8 @@ static void ReleaseDeviceResources(bool shutdown) {
 	RtFogVisibility::ReleaseResources();
 	RtDenoise::ReleaseResources();
 	if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
+	FrameGen::ReleaseDeviceResources();
+	ReShadeIntegration::ReleasePostReShadeResources();
 	if (TheShaderManager) {
 		if (TheShaderManager->Effects.Aurora) TheShaderManager->Effects.Aurora->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost(shutdown);
@@ -459,6 +464,7 @@ static void ReleaseDeviceResources(bool shutdown) {
 void ImGuiManager::EnsureMouseHook() { HookMouseOnce(); }
 
 void ImGuiManager::Shutdown() {
+	FrameGen::Shutdown();
 	FrameWarp::Shutdown();
 	ReleaseDeviceResources(true);
 	CompileProgress::Finish();

@@ -67,11 +67,12 @@
       <AdditionalIncludeDirectories Condition="'$(DlssHaveSdk)'=='true'">$(DlssSdkDir)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <SubSystem>Console</SubSystem>
+      <SubSystem>Windows</SubSystem>
+      <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(VulkanSdkDir)\Lib\vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(VulkanSdkDir)\Lib\vulkan-1.lib;winmm.lib;d3d11.lib;dxgi.lib;dcomp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalDependencies Condition="'$(DlssHaveSdk)'=='true'">$(DlssLibDir)\nvsdk_ngx_s.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
@@ -80,6 +81,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="NvrDlssProtocol.h" />
+    <ClInclude Include="NvrFgPresenter.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <!-- NVIDIA's redistributable DLSS runtime next to the exe (release build; the development build with DlssDevDll=true). -->
@@ -98,6 +100,14 @@
     <Copy SourceFiles="$(NgxDlssdDll)" DestinationFolder="$(OutDir)" Condition="Exists('$(NgxDlssdDll)')" />
     <Message Importance="high" Condition="Exists('$(NgxDlssdDll)')" Text="NvrDlssHelper: copied $(NgxDlssdDll) (Ray Reconstruction)" />
     <Message Importance="high" Condition="!Exists('$(NgxDlssdDll)')" Text="NvrDlssHelper: no $(NgxDlssdDll): Ray Reconstruction needs NVIDIA's nvngx_dlssd.dll next to the exe" />
+    <!-- UNOFFICIAL 2026-12-26 DLSS 4 Frame Generation runtime (nvngx_dlssg.dll), only when it is in the SDK folder. -->
+    <PropertyGroup>
+      <NgxDlssgDll Condition="'$(DlssDevDll)'=='true'">$(DlssDllDir)\dev\nvngx_dlssg.dll</NgxDlssgDll>
+      <NgxDlssgDll Condition="'$(DlssDevDll)'!='true'">$(DlssDllDir)\rel\nvngx_dlssg.dll</NgxDlssgDll>
+    </PropertyGroup>
+    <Copy SourceFiles="$(NgxDlssgDll)" DestinationFolder="$(OutDir)" Condition="Exists('$(NgxDlssgDll)')" />
+    <Message Importance="high" Condition="Exists('$(NgxDlssgDll)')" Text="NvrDlssHelper: copied $(NgxDlssgDll) (Frame Generation)" />
+    <Message Importance="high" Condition="!Exists('$(NgxDlssgDll)')" Text="NvrDlssHelper: no $(NgxDlssgDll): Frame Generation needs NVIDIA's nvngx_dlssg.dll next to the exe" />
   </Target>
   <Target Name="NoSdkNote" AfterTargets="Build" Condition="'$(DlssHaveSdk)'!='true'">
     <Message Importance="high" Text="NvrDlssHelper: NVIDIA's DLSS SDK not found at '$(DlssSdkDir)': built for the pass-through test only (NVR_DLSS_NO_SDK)" />

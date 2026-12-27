@@ -27,8 +27,11 @@
 #include <stdint.h>
 
 #define NVR_DLSS_MAGIC            0x53534C44u   // 'DLSS'
-#define NVR_DLSS_PROTOCOL_VERSION 5u   // 2026-10-30 (2): RR; 2026-11-01 (3): bias mask; 2026-12-16 (4): Reflex 2 Frame Warp; 2026-12-18 (5): helper Raw Input mouse sink + separate Latewarp GPU timing
+#define NVR_DLSS_PROTOCOL_VERSION 8u   // 2026-10-30 (2): RR; 2026-11-01 (3): bias mask; 2026-12-16 (4): Reflex 2 Frame Warp; 2026-12-18 (5): helper Raw Input mouse sink; 2026-12-26 (6): DLSS 4 FG; (7): 64-bit DXGI presenter; (8): 32-bit foreground-PID Vulkan G-SYNC presenter
 #define NVR_DLSS_FRAME_RING       16u           // per-frame values kept; NVR never runs more than a few frames ahead
+#define NVR_DLSS_FG_MAX_OUTPUTS   3u            // UNOFFICIAL 2026-12-26 protocol 6: up to 3 interpolated frames per real frame (2x / 3x / 4x MFG)
+#define NVR_DLSS_FG_BUNDLE_SLOTS      5u        // UNOFFICIAL 2026-12-26 protocol 8: zero-copy VRAM bundle ring shared with 32-bit Vulkan G-SYNC presenter
+#define NVR_DLSS_FG_MAX_BUNDLE_FRAMES 4u        // interp[0..2] + real
 
 // File mapping and event names: <base> is passed to the helper as "--shm <base>"; the events are <base>-frame (auto-reset,
 // NVR -> helper: a new frame) and <base>-status (auto-reset, helper -> NVR: state or message changed).
@@ -68,11 +71,15 @@ enum NvrDlssImage : uint32_t {
 #define NVR_DLSS_FEATURE_RR          1u  // the RR images exist and NVR may send RR frames: the helper checks RR at start
 #define NVR_DLSS_FEATURE_BIAS_MASK   2u  // UNOFFICIAL 2026-11-01 protocol 3: NvrDlssShared::biasMask exists
 #define NVR_DLSS_FEATURE_LATEWARP    4u  // UNOFFICIAL 2026-12-16 protocol 4: latewarpColor/Output/Mask exist; helper checks NGX feature 15
+#define NVR_DLSS_FEATURE_FG          8u  // UNOFFICIAL 2026-12-26 protocol 6: fgBackbuffer/fgHudless/fgOutputs exist; helper checks NGX DLSS-G
 // NvrDlssFrame::flags (NVR, per frame)
 #define NVR_DLSS_FRAME_RR            1u  // evaluate DLSS-D (Ray Reconstruction) with the guides and the matrices, not DLSS SR
 #define NVR_DLSS_FRAME_BIAS_MASK     2u  // UNOFFICIAL 2026-11-01 protocol 3: this frame's bias mask is written: DLSS SR gets it (else no mask)
 #define NVR_DLSS_FRAME_LATEWARP      4u  // UNOFFICIAL 2026-12-16 protocol 4: evaluate Reflex 2 Frame Warp (worldToView=M, viewToClip=invM)
 #define NVR_DLSS_FRAME_LATEWARP_MASK 8u  // UNOFFICIAL 2026-12-16 protocol 4: latewarpMask is valid this frame (1st-person NoWarpMask)
+#define NVR_DLSS_FRAME_FG            16u // UNOFFICIAL 2026-12-26 protocol 6: evaluate DLSS-G Frame Generation using fgParams[frame % ring]
+#define NVR_DLSS_FRAME_FG_HUDLESS    32u // UNOFFICIAL 2026-12-26 protocol 6: fgHudless holds valid pre-HUD scene color this frame
+#define NVR_DLSS_FRAME_FG_PRESENT    64u // UNOFFICIAL 2026-12-26 protocol 7: hand generated+real bundle to helper's 64-bit Vulkan swapchain presenter
 // NvrDlssFrame::rrOptions (NVR, per frame; unverified NGX conventions a tester can flip, docs/next/FORK2-DLSS-RR.md)
 #define NVR_DLSS_RR_NORMALS_VIEW  1u     // the normals are in view space (else camera-relative world space)
 #define NVR_DLSS_RR_DEPTH_LINEAR  2u     // tell DLSS-D the depth is not hardware depth (DLSS.Use.HW.Depth 0; else 1)
@@ -135,6 +142,44 @@ struct NvrDlssFrame {
 	float		viewToClip[16];      // RR frames: the unjittered projection, the same layout
 };
 
+// UNOFFICIAL 2026-12-26 protocol 6: per-frame DLSS-G Frame Generation parameters (indexed by frame % NVR_DLSS_FRAME_RING).
+struct NvrDlssFgParams {
+	uint32_t	multiFrameCount;     // 1 = 2x, 2 = 3x, 3 = 4x (clamped to min(fgMultiFrameMax, NVR_DLSS_FG_MAX_OUTPUTS))
+	uint32_t	reset;               // 1 = camera cut / menu resume / first frame (no usable history)
+	uint32_t	depthInverted;       // 0 = standard hardware depth (0 near..1 far), 1 = reversed
+	uint32_t	colorBuffersHdr;     // 0 = SDR/tonemapped, 1 = linear HDR
+	uint32_t	mvecWidth;           // active render width inside images[DEPTH] and images[MOTION]
+	uint32_t	mvecHeight;          // active render height inside images[DEPTH] and images[MOTION]
+	uint32_t	menuDetection;       // 1 = let DLSS-G detect fullscreen menus automatically
+	uint32_t	pad0;
+	uint64_t	backbufferFrameId;   // monotonic counter per real presented frame (required by DLSS-G)
+	float		cameraPos[3];
+	float		cameraNear;
+	float		cameraRight[3];
+	float		cameraFar;
+	float		cameraUp[3];
+	float		cameraFov;           // vertical FOV in radians
+	float		cameraFwd[3];
+	float		cameraAspect;
+	float		mvecScaleX;          // UV-space motion scale (1.0 when MOTION stores prevUV - curUV)
+	float		mvecScaleY;
+	float		jitterX;             // clip-space jitter offset (or 0 when MVs unjittered)
+	float		jitterY;
+	float		cameraViewToClip[16];
+	float		clipToCameraView[16];
+	float		clipToPrevClip[16];
+	float		prevClipToClip[16];
+};
+
+// UNOFFICIAL 2026-12-26 protocol 8: per-slot metadata for the 32-bit foreground-PID Vulkan G-SYNC presenter.
+struct NvrDlssFgBundleSlot {
+	uint64_t	seq;                 // monotonic bundle sequence (written last with release barrier; 0 = being overwritten)
+	uint64_t	gpuDoneValue;        // timeline value on fgVkBundleSem marking this bundle GPU-ready
+	int64_t		arrivalQpc;          // QPC timestamp when bundle was published
+	uint32_t	frameCount;          // 1..4 (interp[0..N-1] + real)
+	uint32_t	disabled;            // 1 if DLSS-G flagged menu/cut on this frame
+};
+
 struct NvrDlssShared {
 	// ---- written by NVR before it starts the helper, read-only afterwards
 	uint32_t	magic;
@@ -153,6 +198,9 @@ struct NvrDlssShared {
 	NvrDlssImageDesc latewarpColor;  // UNOFFICIAL 2026-12-16 protocol 4: display-size hudless color input (NVR_DLSS_FEATURE_LATEWARP)
 	NvrDlssImageDesc latewarpOutput; // UNOFFICIAL 2026-12-16 protocol 4: display-size warped output
 	NvrDlssImageDesc latewarpMask;   // UNOFFICIAL 2026-12-16 protocol 4: display-size NoWarpMask (r > 0 = do not warp, 1st-person rig)
+	NvrDlssImageDesc fgBackbuffer;   // UNOFFICIAL 2026-12-26 protocol 6: display-size post-HUD backbuffer input (NVR_DLSS_FEATURE_FG)
+	NvrDlssImageDesc fgHudless;      // UNOFFICIAL 2026-12-26 protocol 6: display-size pre-HUD scene color input (NVR_DLSS_FEATURE_FG)
+	NvrDlssImageDesc fgOutputs[NVR_DLSS_FG_MAX_OUTPUTS]; // UNOFFICIAL 2026-12-26 protocol 6: interpolated output frames [0..multiFrameCount-1]
 	uint64_t	semInputsReady;      // HANDLE values valid in the helper's process (timeline semaphores, OPAQUE_WIN32)
 	uint64_t	semOutputReady;
 	uint32_t	displayWidth, displayHeight;
@@ -163,6 +211,7 @@ struct NvrDlssShared {
 	// ---- per frame, written by NVR (latestFrame last, with a release barrier)
 	volatile int64_t	latestFrame;
 	NvrDlssFrame		frames[NVR_DLSS_FRAME_RING];
+	NvrDlssFgParams		fgParams[NVR_DLSS_FRAME_RING]; // UNOFFICIAL 2026-12-26 protocol 6: DLSS-G per-frame metadata
 
 	// ---- written by the helper
 	volatile uint32_t	state;               // NvrDlssState
@@ -192,6 +241,32 @@ struct NvrDlssShared {
 	volatile int64_t	rawMouseY;           // monotonic raw hardware mouse Y counts accumulated in helper process
 	volatile uint32_t	latewarpGpuUsLast;   // Frame Warp GPU pass time (separate from DLSS gpuTimeUsLast), microseconds
 	volatile uint32_t	latewarpGpuUsAvg;    // average of the last 64 Frame Warp passes
+	// ---- protocol 6 (2026-12-26), written by the helper (DLSS 4 Frame Generation / Multi-Frame Gen)
+	volatile uint32_t	fgAvailable;         // 1: DLSS-G Frame Generation ready on this GPU; 0: unavailable
+	volatile uint32_t	fgMultiFrameMax;     // max interpolated frames supported (1 = 2x, 2 = 3x, 3+ = 4x+ MFG)
+	volatile uint32_t	fgEvaluated;         // DLSS-G frames evaluated by the helper
+	volatile int32_t	fgResult;            // last DLSS-G NGX result code (0 = none)
+	volatile uint32_t	fgGpuUsLast;         // DLSS-G GPU pass time, microseconds
+	volatile uint32_t	fgGpuUsAvg;          // average of the last 64 DLSS-G passes
+	volatile uint32_t	fgLastDisabled;      // 1: DLSS-G's OutputDisableInterpolation flagged menu/cut on the last completed FG frame
+	volatile uint32_t	fgPad;
+	// ---- protocol 7 (2026-12-26): 64-bit independent DXGI 1.5 flip-metering presenter
+	volatile uint64_t	fgTargetHwnd;        // NVR -> helper: FalloutNV game window HWND (zero-extended)
+	volatile uint64_t	fgHostHwnd;          // NVR -> helper: FalloutNV-owned foreground-PID overlay HWND for pm=2 G-SYNC (0 = helper creates its own)
+	volatile uint32_t	fgOverlayActive;     // NVR -> helper: 1 = show & pace overlay over game; 0 = hide (menus/Alt-Tab/FG off)
+	volatile uint32_t	fgOverlayMode;       // NVR -> helper: 1 = 64-bit Vulkan swapchain overlay; 0 = legacy D3D9 main-thread present
+	volatile uint32_t	fgPresentMode;       // NVR -> helper: 0 = Mailbox (tear-free paced), 1 = FIFO VSync, 2 = Immediate
+	volatile uint32_t	fgOverlayReady;      // helper -> NVR: 1 = 64-bit Vulkan swapchain presenter active
+	volatile uint32_t	fgPresentedFpsX10;   // helper -> NVR: true scanout FPS * 10 measured on presenter thread
+	volatile uint32_t	fgPresentP99Us;      // helper -> NVR: 99th-percentile scanout interval in microseconds
+	// ---- protocol 8 (2026-12-26): 32-bit foreground-PID Vulkan G-SYNC presenter (reuses DXVK's VkDevice, 0 MB extra driver VA)
+	NvrDlssImageDesc	fgVkBundleImgs[NVR_DLSS_FG_BUNDLE_SLOTS][NVR_DLSS_FG_MAX_BUNDLE_FRAMES]; // D3D11_TEXTURE_BIT NT handles duplicated into parentPid
+	NvrDlssFgBundleSlot	fgVkSlots[NVR_DLSS_FG_BUNDLE_SLOTS];
+	volatile uint64_t	fgVkBundleSem;       // OPAQUE_WIN32 timeline semaphore handle duplicated into parentPid (signaled with outputReady)
+	volatile uint32_t	fgVkReady;           // helper -> NVR: 1 once fgVkBundleImgs + fgVkBundleSem are exported
+	volatile int32_t	fgVkActiveSlot;      // NVR -> helper: slot currently being scanned out by 32-bit Vk presenter (-1 = none)
+	volatile uint32_t	fgVkEmaRealUs;       // helper -> NVR: EMA real frame period in microseconds
+	volatile uint32_t	fgVkPresenterActive; // NVR -> helper: 1 = 32-bit Vulkan G-SYNC presenter owns pm=2 (64-bit helper steps aside)
 	char				message[512];        // the last status line, NUL-terminated (the helper's log has them all)
 
 	// ---- written by NVR
@@ -202,5 +277,7 @@ struct NvrDlssShared {
 #ifdef __cplusplus
 static_assert(sizeof(NvrDlssImageDesc) == 56, "NvrDlssImageDesc layout");
 static_assert(sizeof(NvrDlssFrame) == 208, "NvrDlssFrame layout");
-static_assert(sizeof(NvrDlssShared) == 4752, "NvrDlssShared layout (the same in the 32-bit and the 64-bit build)");
+static_assert(sizeof(NvrDlssFgParams) == 376, "NvrDlssFgParams layout");
+static_assert(sizeof(NvrDlssFgBundleSlot) == 32, "NvrDlssFgBundleSlot layout");
+static_assert(sizeof(NvrDlssShared) == 12424, "NvrDlssShared layout (the same in the 32-bit and the 64-bit build)");
 #endif

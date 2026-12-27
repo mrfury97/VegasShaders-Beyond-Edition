@@ -707,4 +707,87 @@ namespace DxvkLoader {
 		SetEnvironmentVariableA("DXVK_CONFIG", value.c_str());
 		Logger::Log("DxvkLoader: %s set to %d (DXVK_CONFIG \"%s\"; [Main.Main.Misc] DxvkPresentInterval)", kKey, interval, value.c_str());
 	}
+
+	// UNOFFICIAL 2026-12-26: returns true if DXVK is active (either via VSDxvk\d3d9.dll or a root <game>\d3d9.dll).
+	inline bool IsDxvkActive() {
+		if (Loaded) return true;
+		char runtime[MAX_PATH] = {};
+		HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+		return d3d9 && GetModuleFileNameA(d3d9, runtime, MAX_PATH) && IsDxvk(runtime);
+	}
+
+#ifdef DETOURS_VERSION
+	// UNOFFICIAL 2026-12-26: NVIDIA driver (nvoglv32.dll) explicitly disables "Prefer layered on DXGI Swapchain"
+	// (skipping nvwgf2um.dll and falling back to opengl32 wglSetPixelFormat -> NO windowed/borderless G-SYNC on Win11!)
+	// whenever VkApplicationInfo::pEngineName == "DXVK". Rewriting only pEngineName ("DXVK" -> "VegasShaders") inside
+	// vkCreateInstance lets NVIDIA honor the user's NVCP DXGI-layered swapchain setting so FNV itself engages G-SYNC!
+	namespace VkEngineBypass {
+		struct VkAppInfoMin {
+			uint32_t sType;
+			const void* pNext;
+			const char* pApplicationName;
+			uint32_t applicationVersion;
+			const char* pEngineName;
+			uint32_t engineVersion;
+			uint32_t apiVersion;
+		};
+		struct VkInstCreateInfoMin {
+			uint32_t sType;
+			const void* pNext;
+			uint32_t flags;
+			const VkAppInfoMin* pApplicationInfo;
+			uint32_t enabledLayerCount;
+			const char* const* ppEnabledLayerNames;
+			uint32_t enabledExtensionCount;
+			const char* const* ppEnabledExtensionNames;
+		};
+		using PfnGetInstProc = void* (__stdcall*)(void*, const char*);
+		using PfnCreateInst  = int32_t (__stdcall*)(const VkInstCreateInfoMin*, const void*, void**);
+
+		inline PfnGetInstProc OrigGetInstProc = nullptr;
+		inline PfnCreateInst  OrigCreateInst  = nullptr;
+		inline bool           Installed       = false;
+		inline bool           LoggedOnce      = false;
+
+		inline int32_t __stdcall HookedCreateInst(const VkInstCreateInfoMin* ci, const void* alloc, void** outInst) {
+			if (ci && ci->pApplicationInfo && ci->pApplicationInfo->pEngineName &&
+				strcmp(ci->pApplicationInfo->pEngineName, "DXVK") == 0) {
+				VkAppInfoMin appCopy = *ci->pApplicationInfo;
+				appCopy.pEngineName = "VegasShaders";
+				VkInstCreateInfoMin ciCopy = *ci;
+				ciCopy.pApplicationInfo = &appCopy;
+				if (!LoggedOnce) {
+					LoggedOnce = true;
+					Logger::Log("UNOFFICIAL DxvkLoader: bypassed NVIDIA DXVK pEngineName DXGI-layer block (\"DXVK\" -> \"VegasShaders\") so DXGI swapchain & G-SYNC can engage.");
+				}
+				return OrigCreateInst(&ciCopy, alloc, outInst);
+			}
+			return OrigCreateInst(ci, alloc, outInst);
+		}
+
+		inline void* __stdcall HookedGetInstProc(void* inst, const char* name) {
+			if (!inst && name && strcmp(name, "vkCreateInstance") == 0) {
+				return reinterpret_cast<void*>(&HookedCreateInst);
+			}
+			return OrigGetInstProc(inst, name);
+		}
+
+		inline void Install() {
+			if (Installed) return;
+			HMODULE vk = GetModuleHandleA("vulkan-1.dll");
+			if (!vk) vk = LoadLibraryA("vulkan-1.dll");
+			if (!vk) return;
+			OrigGetInstProc = reinterpret_cast<PfnGetInstProc>(GetProcAddress(vk, "vkGetInstanceProcAddr"));
+			OrigCreateInst  = reinterpret_cast<PfnCreateInst>(GetProcAddress(vk, "vkCreateInstance"));
+			if (!OrigGetInstProc || !OrigCreateInst) return;
+			DetourTransactionBegin();
+			DetourUpdateThread(GetCurrentThread());
+			DetourAttach(reinterpret_cast<PVOID*>(&OrigCreateInst), reinterpret_cast<PVOID>(&HookedCreateInst));
+			DetourAttach(reinterpret_cast<PVOID*>(&OrigGetInstProc), reinterpret_cast<PVOID>(&HookedGetInstProc));
+			if (DetourTransactionCommit() == NO_ERROR) {
+				Installed = true;
+			}
+		}
+	}
+#endif
 }

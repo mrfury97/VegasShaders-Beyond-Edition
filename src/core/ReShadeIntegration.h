@@ -25,5 +25,14 @@ public:
 		~MsaaDepthGuard();
 	};
 
+	// UNOFFICIAL 2026-12-26: FrameGen overlay integration (zero changes to user's ReShade install).
+	static bool IsOverlayOpen();
+	static bool IsVulkanActive();
+	static bool PreparePostReShadeCapture(IDirect3DDevice9* device, UINT width, UINT height, uint32_t& outPrevPresentSerial, uint32_t& outPrevCaptureSerial);
+	static IDirect3DSurface9* WaitPostReShadeSurface(uint32_t prevPresentSerial, uint32_t prevCaptureSerial, DWORD timeoutMs, bool& outEffectsOff);
+	static void DisablePostReShadeCapture();
+	static void ReleasePostReShadeResources();
+	static void SetHostOverlayHwnd(HWND hwnd);
+
 	static inline bool Loaded = false;	// a ReShade module is in the process (found at renderer start)
 };
