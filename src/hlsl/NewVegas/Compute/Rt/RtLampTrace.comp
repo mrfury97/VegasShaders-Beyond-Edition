@@ -120,52 +120,84 @@ float hash12(vec2 q) {
 	return fract((h.x + h.y) * h.z);
 }
 
-bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float invLen) {
 	if (!(tMax > tMin)) return false;
 	rayQueryEXT q;
 	bool oneSided = p.flags.x > 0.5;
-	// (2026-11-03 rtalpha) jitter.z 1: alpha-tested casters (foliage cards, fences, chain link, wires: non-opaque, mask 0x10) come as
-	// candidates and their diffuse alpha decides (RtAlpha.glsl, as the sun's rays); 0: they are skipped (mask without 0x10), as before
 	const bool testAlpha = p.jitter.z > 0.5;
-	// (2026-11-07 ptaaa-firstperson) from (the view model, a counter you stand at) or toward (the Pip-Boy light, the flashlight moved
-	// onto the beam) a point within arm's reach of the eye: the hidden first-person body is passed over (RtHidden.glsl)
-	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz))
-		return rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit);
-	rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
-		testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
-	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
-	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
-		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
-				rayQueryGetIntersectionBarycentricsEXT(q, false)))
-			rayQueryConfirmIntersectionEXT(q);
-	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
-	// OneSided: the ray runs from the surface toward the lamp, so a caster facing the lamp is hit on its BACK face
-	return !oneSided || !rayQueryGetIntersectionFrontFaceEXT(q, true);
+	const float segLen = 1.0 / max(invLen, 1.0e-6);
+	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {
+		float tHit; uint ci;
+		bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		if (hit && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (tHit * segLen) < 3.5) {
+			const float tClear = min(3.5 * invLen, tMax);
+			hit = (tMax > tClear) && rtBlockedPassHidden(origin, segment, tClear, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		}
+		return hit;
+	}
+	float curTMin = tMin;
+	for (int pass = 0; pass < 2; pass++) {
+		if (!(tMax > curTMin)) return false;
+		rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+			testAlpha ? (mask | 0x10u) : mask, origin, curTMin, segment, tMax);
+		for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+			if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+				rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+					rayQueryGetIntersectionBarycentricsEXT(q, false)))
+				rayQueryConfirmIntersectionEXT(q);
+		if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+		const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+		const float hitDist = rayQueryGetIntersectionTEXT(q, true) * segLen;
+		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
+		// Reject immediate actor self-intersection (<3.5u any face, <5.5u back-face) on morphed/curved heads & necks
+		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
+			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		return !oneSided || !frontHit;
+	}
+	return false;
 }
 
 #ifdef SIGMA
 // (2026-11-07) The CLOSEST blocker on the segment (t in segment units), -1 = free: the denoiser sizes the penumbra from it
-float closestBlocker(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+float closestBlocker(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float invLen) {
 	if (!(tMax > tMin)) return -1.0;
 	rayQueryEXT q;
 	bool oneSided = p.flags.x > 0.5;
 	const bool testAlpha = p.jitter.z > 0.5;
-	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {   // (2026-11-07 ptaaa-firstperson, as blocked())
-		float t;
-		if (!rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtClosest, t)) return -1.0;
+	const float segLen = 1.0 / max(invLen, 1.0e-6);
+	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {
+		float t; uint ci;
+		if (!rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtClosest, t, ci)) return -1.0;
+		if ((ci & NVR_RT_CUSTOM_ACTOR) != 0u && (t * segLen) < 3.5) {
+			const float tClear = min(3.5 * invLen, tMax);
+			if (!(tMax > tClear) || !rtBlockedPassHidden(origin, segment, tClear, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtClosest, t, ci)) return -1.0;
+		}
 		return t;
 	}
-	rayQueryInitializeEXT(q, scene, testAlpha ? 0u : gl_RayFlagsOpaqueEXT, testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
-	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
-	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
-		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
-				rayQueryGetIntersectionBarycentricsEXT(q, false)))
-			rayQueryConfirmIntersectionEXT(q);
-	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
-	if (oneSided && rayQueryGetIntersectionFrontFaceEXT(q, true)) return -1.0;
-	return rayQueryGetIntersectionTEXT(q, true);
+	float curTMin = tMin;
+	for (int pass = 0; pass < 2; pass++) {
+		if (!(tMax > curTMin)) return -1.0;
+		rayQueryInitializeEXT(q, scene, testAlpha ? 0u : gl_RayFlagsOpaqueEXT, testAlpha ? (mask | 0x10u) : mask, origin, curTMin, segment, tMax);
+		for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+			if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+				rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+					rayQueryGetIntersectionBarycentricsEXT(q, false)))
+				rayQueryConfirmIntersectionEXT(q);
+		if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
+		const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+		const float t = rayQueryGetIntersectionTEXT(q, true);
+		const float hitDist = t * segLen;
+		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
+		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
+			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		if (oneSided && frontHit) return -1.0;
+		return t;
+	}
+	return -1.0;
 }
 #endif
 
@@ -287,11 +319,11 @@ void main() {
 					float tMin = min(offset * invLen, tEnd);
 					float th;
 					if (sigmaFar == sigmaNear) {
-						th = closestBlocker(origin, segment, tMin, tEnd, sigmaFar);
+						th = closestBlocker(origin, segment, tMin, tEnd, sigmaFar, invLen);
 					} else {
 						float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
-						th = closestBlocker(origin, segment, tMin, tSplit, sigmaFar);
-						if (th < 0.0) th = closestBlocker(origin, segment, tSplit, tEnd, sigmaNear);
+						th = closestBlocker(origin, segment, tMin, tSplit, sigmaFar, invLen);
+						if (th < 0.0) th = closestBlocker(origin, segment, tSplit, tEnd, sigmaNear, invLen);
 					}
 					if (th >= 0.0) {
 						float lampDistance = 1.0 / invLen, blocker = th * lampDistance;
@@ -337,10 +369,10 @@ void main() {
 				float tMin = min(offset * invLen, tEnd);
 				bool ok;
 				if (farMask == nearMask) {
-					ok = !blocked(origin, segment, tMin, tEnd, farMask);
+					ok = !blocked(origin, segment, tMin, tEnd, farMask, invLen);
 				} else {
 					float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
-					ok = !blocked(origin, segment, tMin, tSplit, farMask) && !blocked(origin, segment, tSplit, tEnd, nearMask);
+					ok = !blocked(origin, segment, tMin, tSplit, farMask, invLen) && !blocked(origin, segment, tSplit, tEnd, nearMask, invLen);
 				}
 				if (ok) lit++;
 			}

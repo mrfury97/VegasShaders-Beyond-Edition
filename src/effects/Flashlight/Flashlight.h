@@ -70,6 +70,8 @@ public:
 	void			RestorePipBoyLight();
 
 	NiSpotLight* SpotLight;
+	NiPoint3 vmLightPos = {};	// un-pulled weapon/muzzle world pos for 1st-person viewmodel pass (keeps rear of gun unlit)
+	bool	hasVmLightPos = false;
 	bool	spotLightActive;	// true while the cone is lit
 	double	aimingHoldUntil;	// real time the aiming latch holds until, see UpdateConstants
 

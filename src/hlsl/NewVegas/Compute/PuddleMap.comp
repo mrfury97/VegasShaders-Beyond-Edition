@@ -79,13 +79,23 @@ void main() {
     vec2 local = vec2(id.x - c * 1024, id.y) + 0.5;
     vec2 world = pc.cascade[c].xy + local * pc.cascade[c].z;
 
+    // Domain-warped multi-octave organic puddle field (replaces blobby axis-aligned value noise).
     vec2 p = world * pc.params.x;
-    float n = PuddleValueNoise(p) * 0.62 + PuddleValueNoise(p * 2.31 + 17.7) * 0.38;
-    if (pc.params.y > 2.5) n = n * 0.85 + PuddleValueNoise(p * 5.7 + 41.3) * 0.15;
-    n = smoothstep(0.2, 0.8, n);
-    float wander = PuddleValueNoise(p * 3.7 + 5.1);
+    vec2 warp = vec2(
+        PuddleValueNoise(p * 1.45 + vec2(3.7, 9.1)),
+        PuddleValueNoise(p * 1.45 + vec2(19.3, 5.4))
+    ) * 2.0 - 1.0;
+    vec2 pw = p + warp * 0.36;
+    float n = PuddleValueNoise(pw) * 0.52
+            + PuddleValueNoise(pw * 2.17 + vec2(17.7, 8.3)) * 0.30
+            + PuddleValueNoise(pw * 4.93 + vec2(41.3, 27.1)) * 0.18;
+    if (pc.params.y > 2.5) n = n * 0.88 + PuddleValueNoise(pw * 10.3 + vec2(63.1, 11.9)) * 0.12;
+    n = smoothstep(0.18, 0.82, n);
+    float wander = PuddleValueNoise(pw * 3.7 + vec2(5.1, 14.2)) * 0.65
+                 + PuddleValueNoise(pw * 8.9 + vec2(29.4, 3.8)) * 0.35;
 
     float top = -60000.0;
+    float basin = 0.0;
     if (pc.params.w > 0.5) {
         // the old tent over ~3 ortho texels and the wander of up to 1.6 texels, now in world units (the ortho texel's size)
         float texelUnits = pc.params.z * 2.0 / max(length(pc.ortho[0].xy), 1e-6);   // ortho uv texel -> world units
@@ -102,9 +112,51 @@ void main() {
                 weight += w;
             }
         top = sum / weight;
-        // 2026-11-12 (sweep: small pops while panning): the rain map follows the view, so a spot near its edge drops in and out of it as
-        // the camera turns; where the map has nothing for this spot now and the window did not move, the last build's cover stays
-        if (seen < 0.5 && pc.cascade[c].w > 0.5) top = imageLoad(i_map, id).g;
+
+        // Geometric basin concavity & raised-edge drainage (stored in .a):
+        // Samples two rings around the unjittered world spot in the ortho heightmap so water pools
+        // in terrain/road depressions and gutters while draining off ridges and concrete slab lips.
+        vec2 relC = world - pc.camera.xy;
+        float hC = TopHeight(relC);
+        if (hC > -59999.0) {
+            float r1 = max(26.0, texelUnits * 2.0);
+            float r2 = max(68.0, texelUnits * 5.0);
+            vec2 offs[8] = vec2[8](
+                vec2( r1, 0.0), vec2(-r1, 0.0), vec2(0.0,  r1), vec2(0.0, -r1),
+                vec2( r2,  r2), vec2(-r2,  r2), vec2( r2, -r2), vec2(-r2, -r2)
+            );
+            float diffSum = 0.0;
+            float diffW = 0.0;
+            float maxDrop = 0.0;
+            for (int k = 0; k < 8; k++) {
+                float nh = TopHeight(relC + offs[k]);
+                if (nh > -59999.0) {
+                    float dh = nh - hC;
+                    if (dh < 42.0 && dh > -110.0) {
+                        float wRing = (k < 4) ? 1.35 : 0.85;
+                        diffSum += clamp(dh, -24.0, 24.0) * wRing;
+                        diffW += wRing;
+                        if (k < 4 && dh < 0.0) maxDrop = max(maxDrop, -dh);
+                    }
+                }
+            }
+            if (diffW > 0.5) {
+                float laplacian = diffSum / diffW;
+                float concav = laplacian >= 0.0
+                    ? clamp(laplacian / 22.0, 0.0, 0.32)
+                    : clamp(laplacian / 16.0, -0.42, 0.0);
+                float edgeDrain = smoothstep(5.0, 22.0, maxDrop) * 0.42;
+                basin = clamp(concav - edgeDrain, -0.58, 0.32);
+                if (c == 1) basin *= 0.65;
+            }
+        }
+
+        // Fix double camera.w subtraction when reusing prior cover height on off-edge spots.
+        if (seen < 0.5 && pc.cascade[c].w > 0.5) {
+            vec4 prev = imageLoad(i_map, id);
+            top = prev.g + pc.camera.w;
+            basin = prev.a;
+        }
     }
-    imageStore(i_map, id, vec4(n, top - pc.camera.w, wander, 0.0));
+    imageStore(i_map, id, vec4(n, top - pc.camera.w, wander, basin));
 }

@@ -252,13 +252,15 @@ void main() {
         model = floor(m.r + 0.01);
         specular = model > 15.5 ? 16.0 : 0.0;
         model -= specular;
-        isStatic = abs(model - 1.0) < 0.5;
+        isStatic = abs(model - 1.0) < 0.5 || (model > 10.5 && model < 14.5);
         isLand = abs(model - 4.0) < 0.5;
         if (!isStatic && !isLand) validPx = false;
     }
     if (validPx) {
         normals = texelFetch(t_normals, px, 0);
-        if (normals.b <= 0.5) validPx = false;
+        // Reject skinned actors & creatures (normals.a > 1.5) even if MaterialSSS assigns class 11..14,
+        // so floor pools never paint on top of small creatures or ragdolls.
+        if (normals.b <= 0.5 || normals.a > 1.5) validPx = false;
     }
     if (validPx) {
         const vec2 vpos = vec2(px);
@@ -387,11 +389,20 @@ void main() {
                 const float hGate = 1.0 - smoothstep(4.5, 11.5, dz);
                 if (hGate <= 1.0e-4) continue;
 
-                const float edgeX = smoothstep(1.0, 8.0, min(local.x, 128.0 - local.x));
-                const float edgeY = smoothstep(1.0, 8.0, min(local.y, 128.0 - local.y));
-                const float pw = hGate * edgeX * edgeY;
+                const vec4 nw0 = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.045, 0.0);
+                const vec4 nw1 = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), W * 0.125 + vec3(3.7, 7.1, 1.9), 0.0);
 
-                const vec4 f = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), uv, 0.0);
+                // Noise-warped circular radial patch fade (eliminates 90-degree square tile cutoffs).
+                const float radFromCenter = length(local - vec2(64.0));
+                const float radClearance = (60.5 - radFromCenter) + (nw0.b - 0.5) * 11.0 + (nw1.b - 0.5) * 5.0;
+                const float edgeFade = smoothstep(1.5, 13.5, radClearance);
+                if (edgeFade <= 1.0e-4) continue;
+
+                const float pw = hGate * edgeFade;
+                const vec2 warpOff = ((nw0.rg - 0.5) * 2.1 + (nw1.rg - 0.5) * 0.95) * edgeFade;
+                const vec2 uvFluid = clamp((tileMinPx + clamp(local + warpOff, vec2(1.0), vec2(127.0))) * kInvAtlas, uvMin, uvMax);
+
+                const vec4 f = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), uvFluid, 0.0);
                 if (f.r > 1.0e-4) {
                     const float hL = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv - vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;
                     const float hR = textureLod(sampler2D(t_fluidAtlas, NVR_SAMPLER(pc.linearSampler)), clamp(uv + vec2(kDu, 0.0), uvMin, uvMax), 0.0).r;

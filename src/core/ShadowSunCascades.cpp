@@ -24,6 +24,7 @@
 #include "Occlusion.h"	// UNOFFICIAL 2026-11-29 occluded shadow casters
 #include "GpuDrivenWorld.h"
 #include "Ring0World.h"
+#include "RtSunShadows.h"
 #include "ShadowManagerInternal.h"
 #include "HookTimer.h"
 using namespace ShadowManagerInternal;
@@ -254,6 +255,17 @@ void ShadowManager::WalkSunCell(TESObjectCELL* Cell, unsigned mask) {
 		const UInt8 rft = ref->baseForm->formType;
 		unsigned candMask = (unsigned)SunFormKindMask[rft] & mask;
 		if (!candMask) continue;
+		// When CharacterShadowMap handles 3rd-person player self-shadowing (~1.5 mm texels) and RT sun
+		// ForwardLookup handles the player's shadow on the world, exclude Player from MapNear so coarse
+		// cascade texels / DRAW_BOTH backpack attachments don't self-shadow over CharacterShadowMap.
+		if (ref == (TESObjectREFR*)Player && (candMask & (1u << MapNear)) &&
+			TheShaderManager && TheShaderManager->Effects.ShadowsExteriors &&
+			TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CharacterMap &&
+			TheShaderManager->Effects.ShadowsExteriors->CharacterMapCompiled &&
+			RtSunShadows::ForwardActive()) {
+			candMask &= ~(1u << MapNear);
+			if (!candMask) continue;
+		}
 		// Check Ring-0 whole-ref bypass BEFORE ref->GetNode() to avoid cold renderData/NiNode DRAM chases on bypassed statics.
 		if (bypassRing0 && (rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection ||
 			rft == TESForm::FormType::kFormType_MoveableStatic) &&

@@ -198,8 +198,10 @@ void main() {
     const float depth = readDepthLod(ruv);
     if (depth >= DrawDistance || depth >= farZ * 0.98) return;
 
-    // Bit-exact dry-frame material pre-reject before ViewNormal() / SmoothViewNormal() / BumpKeep():
-    if (GBufferOn && !FilmOn && cb.wetFx.x < 0.5 && Wetness <= 0.001 && !PuddlesOn &&
+    // Bit-exact dry/unwetted material pre-reject before ViewNormal() / SmoothViewNormal() / BumpKeep():
+    // In rain frames (FilmOn), pixels with no wet film (sheltered under roofs, grass, skin, hair, dry walls) skip safely too.
+    const bool filmDryHere = !FilmOn || textureLod(sampler2D(t_film, POINT_S), ruv, 0.0).g <= 0.001;
+    if (GBufferOn && filmDryHere && cb.wetFx.x < 0.5 && (FilmOn || (Wetness <= 0.001 && !PuddlesOn)) &&
         DryReflect <= 0.001 && (cb.material.w <= 0.0 || textureLod(sampler2D(t_glass, POINT_S), ruv, 0.0).r <= 0.5) && !IsWeapon(ruv)) {
         const vec4 rawM = texelFetch(t_matbuf, px, 0);
         bool canReflect = false;
@@ -425,8 +427,8 @@ void main() {
         share *= mix(horizon, 1.0, max(SurfaceMirror, SurfaceStanding));
     }
     if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
-        float grazingBoost = pow(saturate(1.0 - NdotV), 1.5);
-        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
+        float grazingBoost = pow(saturate(1.0 - NdotV), 3.2);
+        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
     if (SurfaceMirror <= 0.0 && SurfaceWetShare <= 0.0) {

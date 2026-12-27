@@ -463,8 +463,8 @@ void main() {
     // (2026-12-01 PBR puddles) Optional PuddleMirror boost scales with grazing angle (pow(1 - NdotV, 1.5)) instead of forcing a flat
     // opaque top-down mercury sheet; at PuddleMirror = 0 standing water uses pure physical water Fresnel (F0 = 0.02).
     if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
-        float grazingBoost = pow(saturate(1.0 - NdotV), 1.5);
-        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.04, 1.0, grazingBoost);
+        float grazingBoost = pow(saturate(1.0 - NdotV), 3.2);
+        float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));

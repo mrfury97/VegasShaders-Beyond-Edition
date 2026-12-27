@@ -21,11 +21,11 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4  dlDebug;       // 7: 0, 0, listTilesX, listTilesY
     vec4  dlRows[3];     // 8..10: world->camera rows
     vec4  dlTable;       // 11: linearLightingX, 0, gamma, invGamma
-    vec4  dlKeepDark[2]; // 12..13: [0]: darkness, invFadeRange, edgeFade, reachMask; [1]: maxDist, 0, 0, 0
+    vec4  dlKeepDark[2]; // 12..13: [0]: darkness, invFadeRange, edgeFade, reachMask; [1]: maxDist, fpHeaderRow, farZ, 0
 } cb;
 
 layout(push_constant) uniform Push {
-    uint flags;          // bit 0: depthIsLinear, bit 1: reversedZ, bit 2: linearLighting, bit 3: gbufV2
+    uint flags;          // bit 0: depthIsLinear, bit 1: reversedZ, bit 2: linearLighting, bit 3: gbufV2, bit 4: depthIsNorm (viewZ/farZ)
     uint pad0;
     uint pad1;
     uint pad2;
@@ -81,7 +81,10 @@ void main() {
     const float rawDepth = texelFetch(t_depth, px, 0).x;
     const bool depthIsLinear = (pc.flags & 1u) != 0u;
     const bool reversedZ = (pc.flags & 2u) != 0u;
-    if (depthIsLinear) {
+    const bool depthIsNorm = (pc.flags & 16u) != 0u;
+    if (depthIsNorm) {
+        if (rawDepth <= 1.0e-5 || rawDepth >= 0.9999) return;
+    } else if (depthIsLinear) {
         if (rawDepth <= 1.0e-4) return;
     } else {
         if (reversedZ ? (rawDepth <= 1.0e-5) : (rawDepth >= 1.0 - 1.0e-5)) return;
@@ -93,7 +96,9 @@ void main() {
     const float invViewLen = inversesqrt(dot(view, view));
 
     float useViewZ = rawDepth;
-    if (!depthIsLinear) {
+    if (depthIsNorm) {
+        useViewZ = rawDepth * cb.dlKeepDark[1].z;
+    } else if (!depthIsLinear) {
         float den = rawDepth - cb.dlDepth.x;
         if (abs(den) < 1.0e-12) den = cb.dlDepth.y < 0.0 ? -1.0e-12 : 1.0e-12;
         useViewZ = cb.dlDepth.y / den;
@@ -103,6 +108,28 @@ void main() {
     if (!(surfaceDist < cb.dlKeepDark[1].x)) return;
 
     float keepShadowSum = 0.0;
+    // Preserve pixels inside the active flashlight cone via ForwardPlusHeader texels 2042..2040 when running post-blended.
+    if (cb.dlKeepDark[1].y > 0.5) {
+        const int fpRow = int(cb.dlKeepDark[1].y + 0.5);
+        const vec4 flPosReach = texelFetch(t_lampTable, ivec2(2042, fpRow), 0);
+        if (flPosReach.w > 0.0) {
+            const vec4 flAxisOuter = texelFetch(t_lampTable, ivec2(2041, fpRow), 0);
+            const vec4 flColInner  = texelFetch(t_lampTable, ivec2(2040, fpRow), 0);
+            const vec3 fromFl = surfacePos - flPosReach.xyz;
+            const float flDist2 = dot(fromFl, fromFl);
+            if (flDist2 > 1.0e-6 && flDist2 < flPosReach.w * flPosReach.w) {
+                const float flDist = sqrt(flDist2);
+                const float flDistN = flDist / max(flPosReach.w, 1.0e-3);
+                const float cosA = dot(fromFl / flDist, flAxisOuter.xyz);
+                const float cone = smoothstep(flAxisOuter.w, max(flColInner.w, flAxisOuter.w + 1.0e-4), cosA);
+                if (cone > 0.0) {
+                    const float flReach = 1.0 - smoothstep(0.7, 1.0, flDistN);
+                    keepShadowSum += cone * flReach;
+                    if (keepShadowSum >= 1.0) return;
+                }
+            }
+        }
+    }
     if (cb.dlGrid.z > 0.5) {
         const float reachMask = cb.dlKeepDark[0].w;
         vec3 smoothFacingN = vec3(0.0);

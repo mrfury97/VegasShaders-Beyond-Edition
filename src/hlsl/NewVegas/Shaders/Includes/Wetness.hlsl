@@ -494,10 +494,12 @@ Wetness GetWetness(float3 position, float3 vertexNormal, float3 normal, float he
         float rough = lerp(1.0f, 0.22f, rain);   // damp: glossy, keeps its bumps (0.3 read matte on the slot C mud under overcast)
         [branch] if (level > 0.001f) {
         #ifdef PUDDLES_MAP
-            // map mode: the field's large-scale part and the rim wander from the map; the surface's own relief added here, per pixel
-            // (the cover's read, at the look-out point: the same spot on flat ground; steep faces get no standing water anyway)
+            // map mode: domain-warped field (.r), geometric basin concavity & edge drainage (.a), and rim wander (.b);
+            // surface micro-relief softly shaped to avoid binary confetti speckles.
             float4 mapHere = PuddleMapSample;
-            float field = mapHere.r + (height >= 0.0f && PUDDLE_QUALITY > 1.5f ? TESR_PuddleShape.z * (0.5f - height) : 0.0f);
+            float cav = (height >= 0.0f && PUDDLE_QUALITY > 1.5f) ? min(TESR_PuddleShape.z, 1.35f) * (0.5f - height) : 0.0f;
+            cav = cav / (1.0f + abs(cav) * 0.85f);
+            float field = mapHere.r + mapHere.a + cav;
         #else
             float2 p = worldPos.xy * TESR_PuddleData.z;
             float field = PuddleField(worldPos.xy, height);
@@ -511,7 +513,7 @@ Wetness GetWetness(float3 position, float3 vertexNormal, float3 normal, float he
             float wander = PuddleValueNoise(p * 3.7f + 5.1f);                       // 0-1, varies the shoreline softness and the rim width
         #endif
             float soft = max(TESR_PuddleLook.z, 1e-3f) * (0.5f + wander);
-            float slope = smoothstep(TESR_PuddleShape.x, TESR_PuddleShape.y, vertexNormal.z);
+            float slope = smoothstep(TESR_PuddleShape.x, TESR_PuddleShape.y, vertexNormal.z + (wander - 0.5f) * 0.024f);
             float shore = saturate((field - t) / soft);
             standing = shore * shore * (3.0f - 2.0f * shore) * slope * open;
             deep = saturate((field - t) / (soft * 5.0f)) * standing;

@@ -318,31 +318,34 @@ namespace RtLampShadows {
 	// eye (a few rays over each lamp's disc, the trace's own masks without people); NVR reads the 256 values back two frames later (a ring of
 	// three system-memory copies: no stall) and keys them by lamp, and the first-person draws take that visibility for those lamps
 	// (PointShadowForward::SetForPass: slot -2 - v).
+	static constexpr int EyeSlots = 6;
 	inline int imageEye = -1, eyeShader = -1;
 	inline IDirect3DTexture9* EyeTexture = nullptr;
 	inline IDirect3DSurface9* EyeSurface = nullptr;
-	inline IDirect3DSurface9* EyeSys[3] = {};
+	inline IDirect3DSurface9* EyeSys[EyeSlots] = {};
 	struct EyeSnapshot { UInt32 frame = 0; UInt32 issued = 0; bool pending = false; int count = 0; int slot[ManyIds] = {}; const void* light[ManyIds] = {}; };
-	inline EyeSnapshot EyeRing[3];
+	inline EyeSnapshot EyeRing[EyeSlots];
 	// UNOFFICIAL 2026-11-09 (rt-review; docs/next/RT-PT-REVIEW-2026-11-09.md R2) the lamp slots of the eye pass whose answer EyeSurface holds NOW.
 	// RtCore::CopyOut only queues its copy (the core carries it out after the helper's frame), so a readback issued while recording
 	// fetches the PREVIOUS eye pass's answer. It was stamped with this frame's slots: a lamp that changed slot got another lamp's
 	// visibility, and the first readback read a surface nothing had written. The readback now takes the slots (and frame) of the pass
-	// it really holds; frame: that pass's (the answer's age), issued: when the readback was asked for (the two-frame wait).
+	// it really holds; frame: that pass's (the answer's age), issued: when the readback was asked for.
 	inline EyeSnapshot EyeHeld;
 	inline bool EyeHeldValid = false;
 	inline UInt32 EyeRecorded = 0, EyeVisFrame = 0, EyeReads = 0;
 	inline std::unordered_map<const void*, float> EyeVis;
 	inline bool EyeWanted() { return Player && Player->IsDrawnFirstPerson(); }
-	// The readbacks two or more frames old: the newest becomes EyeVis (lamp -> how much of it the eye sees)
+	// Non-blocking readback (D3DLOCK_DONOTWAIT + 6-slot ring): never stalls DXVK waiting for the GPU inside RenderWorldSceneGraphHook.
 	inline void ReadEye() {
 		const UInt32 now = TheFrameRateManager->FrameNumber;
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < EyeSlots; i++) {
 			EyeSnapshot& s = EyeRing[i];
-			if (!s.pending || now - s.issued < 2 || !EyeSys[i]) continue;
-			s.pending = false;
+			if (!s.pending || now - s.issued < 3 || !EyeSys[i]) continue;
 			D3DLOCKED_RECT lock;
-			if (FAILED(EyeSys[i]->LockRect(&lock, nullptr, D3DLOCK_READONLY))) continue;
+			const HRESULT hr = EyeSys[i]->LockRect(&lock, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
+			if (hr == D3DERR_WASSTILLDRAWING) continue;	// still in flight on the GPU: check again next frame without stalling
+			s.pending = false;
+			if (FAILED(hr)) continue;
 			const float* v = (const float*)lock.pBits;
 			if (s.frame >= EyeVisFrame) {
 				EyeVis.clear();
@@ -752,9 +755,11 @@ namespace RtLampShadows {
 		imageTable = RtCore::AddImage("NVR RT lamp table", TableWidth, 1, NVR_EXT_SHARED_RG32F);
 		imageAlphaStandIn = RtCore::AddImage("NVR RT lamps alpha stand-in", 1, 1, NVR_EXT_SHARED_R16F);	// (2026-11-03 rtalpha)
 		// UNOFFICIAL 2026-11-07 ShadowDenoiser: the denoised lamps' signals, DenoiseLamps of them stacked (images stay within 16384 texels)
+		// Only allocate the multi-layer SIGMA buffer when a non-ManyLights path can actually use it.
 		const CachedSettings& cfg = SyncSettings();
 		imageSigma = -1; DenoiserLayers = 0;
-		if (cfg.shadowDenoiser) {
+		const bool sigmaNeeded = cfg.shadowDenoiser && (!cfg.manyLights || (cfg.exteriorForward && !cfg.exteriorManyLights));
+		if (sigmaNeeded) {
 			int layers = (std::min)((std::max)(cfg.denoiseLamps, 1), RtShadowDenoise::MaxLayers);
 			while (layers > 1 && h * (UINT)layers > 16384) layers--;
 			imageSigma = RtCore::AddImage("NVR RT lamps denoiser signal", w, h * layers, NVR_EXT_SHARED_RG16F);
@@ -1147,9 +1152,9 @@ namespace RtLampShadows {
 		if (imageEye >= 0 && eyeShader >= 0 && EyeWanted() && RtCore::PassesLeft() >= 3) {
 			if (!EyeTexture && SUCCEEDED(Device->CreateTexture(256, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &EyeTexture, nullptr))) {
 				EyeTexture->GetSurfaceLevel(0, &EyeSurface);
-				for (int i = 0; i < 3; i++) if (FAILED(Device->CreateOffscreenPlainSurface(256, 1, D3DFMT_R32F, D3DPOOL_SYSTEMMEM, &EyeSys[i], nullptr))) EyeSys[i] = nullptr;
+				for (int i = 0; i < EyeSlots; i++) if (FAILED(Device->CreateOffscreenPlainSurface(256, 1, D3DFMT_R32F, D3DPOOL_SYSTEMMEM, &EyeSys[i], nullptr))) EyeSys[i] = nullptr;
 			}
-			const int ring = EyeRecorded % 3;
+			const int ring = EyeRecorded % EyeSlots;
 			EyeSnapshot& snap = EyeRing[ring];
 			if (EyeSurface && EyeSys[ring] && !snap.pending) {
 				PassConstants e = c;	// the trace's own masks, stop, LampModelDistance, alpha test and eye (origin)
@@ -1581,7 +1586,99 @@ namespace RtLampShadows {
 		Aim(true);
 	}
 
+	// Interior-only 1-frame GPU pacer under DXVK: keeps interiors from queuing 4+ frames into 22-28 ms
+	// swapchain drain stalls while leaving exterior CPU/GPU overlap unthrottled.
+	inline IDirect3DQuery9* PaceQuery[2] = { nullptr, nullptr };
+	inline bool PacePending[2] = { false, false };
+	inline int PaceSlot = 0;
+	inline int PaceExMode = -1;		// -1 = unknown, 0 = unavailable (EVENT query), 1 = SetMaximumFrameLatency active
+	inline int PaceLastZone = -1;	// -1 = unset, 0 = interior, 1 = exterior
+	inline bool PaceLogged = false;
+
+	inline void PaceInteriorFrame(IDirect3DDevice9* Device, bool isExterior) {
+		if (!Device || !TheRenderManager || !TheRenderManager->DXVK) return;
+		const int zone = isExterior ? 1 : 0;
+
+		if (PaceExMode != 0) {
+			if (PaceExMode < 0 || PaceLastZone != zone) {
+				IDirect3DDevice9Ex* devEx = nullptr;
+				if (SUCCEEDED(Device->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void**)&devEx)) && devEx) {
+					const UINT targetLatency = isExterior ? 3u : 1u;
+					const HRESULT hr = devEx->SetMaximumFrameLatency(targetLatency);
+					devEx->Release();
+					if (SUCCEEDED(hr)) {
+						PaceExMode = 1;
+						PaceLastZone = zone;
+						if (!PaceLogged) {
+							PaceLogged = true;
+							Logger::Log("InteriorFramePacer: using IDirect3DDevice9Ex::SetMaximumFrameLatency (interior=1, exterior=3)");
+						}
+						return;
+					}
+				}
+				PaceExMode = 0;
+			} else {
+				return;
+			}
+		}
+
+		if (isExterior) {
+			PacePending[0] = false;
+			PacePending[1] = false;
+			PaceLastZone = 1;
+			return;
+		}
+		PaceLastZone = 0;
+
+		for (int i = 0; i < 2; i++) {
+			if (!PaceQuery[i]) {
+				if (FAILED(Device->CreateQuery(D3DQUERYTYPE_EVENT, &PaceQuery[i])) || !PaceQuery[i]) {
+					PaceQuery[i] = nullptr;
+					return;
+				}
+			}
+		}
+		if (!PaceLogged) {
+			PaceLogged = true;
+			Logger::Log("InteriorFramePacer: using 2-slot D3DQUERYTYPE_EVENT interior-only pacer (exterior unthrottled)");
+		}
+
+		const int cur = PaceSlot;
+		const int prev = PaceSlot ^ 1;
+		PaceQuery[cur]->Issue(D3DISSUE_END);
+		PacePending[cur] = true;
+		PaceSlot = prev;
+
+		if (PacePending[prev]) {
+			HRESULT hr = PaceQuery[prev]->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+			if (hr == S_FALSE) {
+				LARGE_INTEGER freq = {}, t0 = {}, now = {};
+				QueryPerformanceFrequency(&freq);
+				QueryPerformanceCounter(&t0);
+				const LONGLONG maxTicks = (freq.QuadPart > 0) ? (freq.QuadPart / 40) : 0; // 25 ms safety cap
+				while (hr == S_FALSE) {
+					YieldProcessor();
+					SwitchToThread();
+					hr = PaceQuery[prev]->GetData(nullptr, 0, 0);
+					if (hr == S_FALSE && maxTicks > 0) {
+						QueryPerformanceCounter(&now);
+						if ((now.QuadPart - t0.QuadPart) >= maxTicks) break;
+					}
+				}
+			}
+			PacePending[prev] = false;
+		}
+	}
+
 	inline void ReleaseResources() {
+		for (int i = 0; i < 2; i++) {
+			if (PaceQuery[i]) { PaceQuery[i]->Release(); PaceQuery[i] = nullptr; }
+			PacePending[i] = false;
+		}
+		PaceSlot = 0;
+		PaceExMode = -1;
+		PaceLastZone = -1;
+		PaceLogged = false;
 		if (TableSurface) { TableSurface->Release(); TableSurface = nullptr; }
 		if (TableTexture) { TableTexture->Release(); TableTexture = nullptr; }
 		if (TableStaging) { TableStaging->Release(); TableStaging = nullptr; }
@@ -1589,6 +1686,13 @@ namespace RtLampShadows {
 		if (ResultTexture) { ResultTexture->Release(); ResultTexture = nullptr; }
 		if (FlashSurface) { FlashSurface->Release(); FlashSurface = nullptr; }
 		if (FlashTexture) { FlashTexture->Release(); FlashTexture = nullptr; }
+		if (EyeSurface) { EyeSurface->Release(); EyeSurface = nullptr; }
+		if (EyeTexture) { EyeTexture->Release(); EyeTexture = nullptr; }
+		for (int i = 0; i < EyeSlots; i++) {
+			if (EyeSys[i]) { EyeSys[i]->Release(); EyeSys[i] = nullptr; }
+			EyeRing[i].pending = false;
+		}
+		EyeHeldValid = false;
 		if (MaskSurface) { MaskSurface->Release(); MaskSurface = nullptr; }
 		if (MaskTexture) { MaskTexture->Release(); MaskTexture = nullptr; }
 		for (int i = 0; i < 4; i++) {

@@ -304,6 +304,72 @@ void FlashlightEffect::UpdateConstants() {
 	weaponPos.y += offset.y;
 	weaponPos.z += offset.z;
 
+	// Save un-pulled weapon/muzzle origin for the 1st-person viewmodel pass so pulling the world
+	// spotlight back to the camera plane never rear-lights the player's own rifle receiver/hands.
+	vmLightPos = weaponPos;
+	hasVmLightPos = rideWeapon;
+
+	// Prevent the world flashlight origin from poking past close NPCs/walls and blacking out the beam.
+	{
+		D3DXVECTOR3 beamFwd(weaponRot.data[0][0], weaponRot.data[1][0], weaponRot.data[2][0]);
+		const float bfLen = D3DXVec3Length(&beamFwd);
+		if (bfLen > 1.0e-4f) beamFwd /= bfLen;
+		else beamFwd = D3DXVECTOR3(0.0f, 1.0f, 0.0f);
+
+		if (!Player->IsDrawnThirdPerson()) {
+			// 1st person: slide back along -beamFwd onto the camera plane and clamp tightly inside the player
+			// collision hull (<= 3.5 units from eye) so turning next to walls/pillars never pokes the bulb inside geometry.
+			D3DXVECTOR3 camPos(TheRenderManager->CameraPosition.x, TheRenderManager->CameraPosition.y, TheRenderManager->CameraPosition.z);
+			D3DXVECTOR3 camFwd(TheRenderManager->viewMatrix._13, TheRenderManager->viewMatrix._23, TheRenderManager->viewMatrix._33);
+			if (WorldSceneGraph && WorldSceneGraph->camera) {
+				const NiTransform& ct = WorldSceneGraph->camera->m_worldTransform;
+				camPos = D3DXVECTOR3(ct.pos.x, ct.pos.y, ct.pos.z);
+				camFwd = D3DXVECTOR3(ct.rot.data[0][0], ct.rot.data[1][0], ct.rot.data[2][0]);
+			}
+			const float cfLen = D3DXVec3Length(&camFwd);
+			if (cfLen > 1.0e-4f) camFwd /= cfLen;
+
+			D3DXVECTOR3 rel(weaponPos.x - camPos.x, weaponPos.y - camPos.y, weaponPos.z - camPos.z);
+			const float fwdDist = D3DXVec3Dot(&rel, &camFwd);
+			if (fwdDist > 0.0f) {
+				const float align = D3DXVec3Dot(&beamFwd, &camFwd);
+				if (align > 0.25f) {
+					const float pull = fwdDist / align;
+					weaponPos.x -= beamFwd.x * pull;
+					weaponPos.y -= beamFwd.y * pull;
+					weaponPos.z -= beamFwd.z * pull;
+				} else {
+					weaponPos.x -= camFwd.x * fwdDist;
+					weaponPos.y -= camFwd.y * fwdDist;
+					weaponPos.z -= camFwd.z * fwdDist;
+				}
+			}
+			D3DXVECTOR3 off(weaponPos.x - camPos.x, weaponPos.y - camPos.y, weaponPos.z - camPos.z);
+			const float offLen = D3DXVec3Length(&off);
+			if (offLen > 3.5f) {
+				const float s = 3.5f / offLen;
+				weaponPos.x = camPos.x + off.x * s;
+				weaponPos.y = camPos.y + off.y * s;
+				weaponPos.z = camPos.z + off.z * s;
+			}
+		} else {
+			// 3rd person: cap forward projection past the player's head/chest to 14 units along beamFwd.
+			D3DXVECTOR3 anchor(Player->pos.x, Player->pos.y, Player->pos.z + 100.0f);
+			if (Player->ActorSkinInfo && Player->ActorSkinInfo->HeadNode) {
+				const NiPoint3& hp = Player->ActorSkinInfo->HeadNode->m_worldTransform.pos;
+				anchor = D3DXVECTOR3(hp.x, hp.y, hp.z);
+			}
+			D3DXVECTOR3 rel(weaponPos.x - anchor.x, weaponPos.y - anchor.y, weaponPos.z - anchor.z);
+			const float fwdDist = D3DXVec3Dot(&rel, &beamFwd);
+			if (fwdDist > 14.0f) {
+				const float pull = fwdDist - 14.0f;
+				weaponPos.x -= beamFwd.x * pull;
+				weaponPos.y -= beamFwd.y * pull;
+				weaponPos.z -= beamFwd.z * pull;
+			}
+		}
+	}
+
 	// The Pip-Boy light (the game's, a child of the player's node): the flashlight's game lamp with GameLight (core/FlashlightLamp.h; not
 	// culled then: the game hands no culled light to the objects), else culled and darkened while the flashlight is on.
 	NiNode* playerNode = Player->GetNode();

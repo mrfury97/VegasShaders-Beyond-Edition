@@ -946,7 +946,15 @@ void AmbientOcclusionEffect::RtRecord(IDirect3DDevice9* Device) {
 		const bool sunUp = TheShaderManager->GameState.isExterior && shadows && shadows->Constants.ShadowFade.x < 1.0f;
 		const D3DXVECTOR4 sunDir = shadows ? shadows->Constants.SmoothedSunDir : D3DXVECTOR4(0.0f, 0.0f, 1.0f, 0.0f);
 		const D3DXVECTOR4& sunColor = TheShaderManager->ShaderConst.sunColor;
-		const D3DXVECTOR4& ambient = TheShaderManager->ShaderConst.sunAmbient;
+		D3DXVECTOR4 ambient = TheShaderManager->ShaderConst.sunAmbient;
+		if (!TheShaderManager->GameState.isExterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
+			TESObjectCELL* cell = Player->parentCell;
+			ambient = cell->lighting->ambient.toD3DXVECTOR4();
+			if (cell->lightingTemplate && (cell->unk0DC & 1)) {
+				TESObjectCELL::LightingData* tmpl = (TESObjectCELL::LightingData*)((char*)cell->lightingTemplate + sizeof(TESForm));
+				ambient = tmpl->ambient.toD3DXVECTOR4();
+			}
+		}
 		PBRShaders* pbr = TheShaderManager->Shaders.PBR;
 		const float G = pbr ? (std::max)(pbr->Constants.Linear.x, 1.0f) : 2.2f;
 		auto lin = [G](float v) { return powf((std::max)(v, 0.0f), G); };
@@ -993,7 +1001,7 @@ void AmbientOcclusionEffect::RtRecord(IDirect3DDevice9* Device) {
 	// UNOFFICIAL 2026-11-12 (sungi p3, F6) SkyMissSH: where ray misses bring sky light (gi.y > 1: GISky or AmbientReplace), the sky's own radiance
 	// in the ray's direction. Un-convolved to radiance by 1, 1.5, 4 x ambient scale, uploaded in row 1 of the lamp image (RtSkyData), gi.y + 10 tells the shaders.
 	const float giYBase = c.gi.y;
-	const bool skySh = gi && rt.SkyMissSH && c.gi.y > 1.0f && RtImageLamps >= 0 && TheShaderManager->Shaders.Sky;
+	const bool skySh = TheShaderManager->GameState.isExterior && gi && rt.SkyMissSH && c.gi.y > 1.0f && RtImageLamps >= 0 && TheShaderManager->Shaders.Sky;
 	if (skySh) {
 		PBRShaders* pbrSky = TheShaderManager->Shaders.PBR;
 		const float scale = rt.GIGameLamps && rt.GIAmbientUnits && pbrSky ? pbrSky->Constants.LinearScales.y : 1.0f;

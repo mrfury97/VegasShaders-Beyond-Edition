@@ -315,6 +315,15 @@ void ShaderManager::PreStep_ShadowPlan(ChainContext& ctx) {
 	// soft and darker, flipping as an NPC or the weapon came into view). Off: as before.
 	const bool forwardInterior = !GameState.isExterior && Effects.ShadowsInteriors->Enabled && PointShadowForward::Active &&
 		(PointShadowForward::BoundThisFrame || DeferredLamps::LampShadowsDrawn()) && Shaders.PBR && Shaders.PBR->Enabled;
+	// Dispatch fast Vulkan compute KeepDarkening post-blended/post-decal/post-CombineDepth so alpha-blended
+	// trim and decals darken consistently without paying for D3D9 PointShadows.fx + ShadowsInteriorsApply.
+	if (forwardInterior && Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening &&
+		!Effects.ShadowsExteriors->Settings.Interiors.Forward.DarkeningBlur && !TAAEffect::UpscaledBeforeEffects() &&
+		(ForwardPlusHeader::Enabled || !FlashlightDeferred::Wanted())) {
+		IDirect3DTexture9* combinedDepth = (Effects.CombineDepth && Effects.CombineDepth->Textures.CombinedDepthTexture)
+			? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
+		DeferredLamps::ApplyKeepDarkeningPost(ctx.Device, ctx.RenderTarget, combinedDepth, TheRenderManager->CameraData.y);
+	}
 	const bool keepDarkening = !forwardInterior || (Effects.ShadowsExteriors->Settings.Interiors.Forward.KeepDarkening && !DeferredLamps::ConsumeKeepDarkeningFold());
 	ctx.forwardInterior = forwardInterior;
 	DeferredLamps::NoteScreenShadows(!GameState.isExterior, PointShadowForward::BoundThisFrame, !forwardInterior);	// UNOFFICIAL 2026-11-16 fd-batchA item 2 diagnostic (F10 profile only)
@@ -362,10 +371,14 @@ void ShaderManager::PreStep_ShadowPasses(ChainContext& ctx) {
 	D3DXHANDLE fusedExtTech = (extShadowPasses && Effects.SunShadows->Effect) ? Effects.SunShadows->TechniqueHandle(fusedExteriorsCache, "ForwardContactShadows") : NULL;
 	const bool extContactNoop = extShadowPasses && Effects.ShadowsExteriors->Constants.ShadowFade.z == 0.0f &&
 		ScreenSpaceShadows::UsedThisFrame() && Effects.ShadowsExteriors->Settings.Exteriors.ForwardShadows &&
-		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech && !RtSunShadows::Replacing();
+		fusedExtTech != NULL && Effects.SunShadows->Effect->GetTechnique(1) == fusedExtTech &&
+		!RtSunShadows::Replacing() && !RtSunShadows::WantsShadowBuffer();
 	if ((forwardInterior && !keepDarkening) || extContactNoop) {
 		if (!shadowBufferClear) { Effects.ShadowsExteriors->clearShadowsBuffer(); shadowBufferClear = true; }
-		if (extContactNoop) RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
+		if (extContactNoop) {
+			RtSunShadows::Apply(Device);	// ForwardLookup must still pack TESR_RtSunForward when deferred contact pass is skipped
+			RtPathTrace::MaskShadowBuffer(Device, Effects.ShadowsExteriors->Textures.ShadowPassSurface);
+		}
 	}
 	else if (extShadowPasses || (!GameState.isExterior && Effects.ShadowsInteriors->Enabled)) {
 		shadowBufferClear = false;	// the passes below write it

@@ -128,7 +128,7 @@ void main() {
         ivec2 caster = (texel & ~1) + ivec2((int(NoiseFrame) & 3) & 1, (int(NoiseFrame) & 3) >> 1);
         vec2 cRay = texelFetch(sampler2D(t_rtRay, POINT_S), caster, 0).xy;
         vec4 cHit = texelFetch(sampler2D(t_rtHit, POINT_S), caster, 0);
-        if (cRay.y > 1.5 && cRay.y < 3.5 && cHit.x >= 0.0) {
+        if (cRay.y > 1.5 && cRay.y < 3.5 && cHit.x >= 0.0 && abs(cRay.x - ray.x) <= ray.x * 0.12 + 8.0) {
             vec2 cUV = (vec2(caster) + 0.5) * LowTexel - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
             vec3 cSurface = ViewToWorldDir(ViewPosition(cUV, cRay.x));
             vec3 cDir = OctDecode(texelFetch(sampler2D(t_rtDir, POINT_S), caster, 0).xy);

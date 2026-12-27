@@ -7,6 +7,7 @@
 // main list's G-buffer is resolved and before LinearScene encodes the frame. Live (A/B): false binds the forward Interior records again.
 // Off: no record is loaded, nothing is hooked, the shaders are as before.
 #include "ManyLamps.h"
+#include "ForwardPlusHeader.h"
 #include "PbrDfgLut.h"
 #include "CapturedNormals.h"
 #include "LinearScene.h"
@@ -562,6 +563,114 @@ namespace DeferredLamps {
 			ManyLamps::ListTexelsNow() == 16;
 	}
 
+	// Post-blended Vulkan compute KeepDarkening (EffectChain.cpp PreStep_ShadowPlan):
+	// Runs AFTER RenderBlended, RenderDecals, FlashlightDeferred, and CombineDepth so alpha-blended concrete
+	// trim, decals, and the first-person viewmodel are darkened consistently with opaque geometry without D3D9 fallback.
+	inline bool ApplyKeepDarkeningPost(IDirect3DDevice9* d, IDirect3DSurface9* target, IDirect3DTexture9* combinedDepthTex, float farZ) {
+		if (AppliedKeepDarkeningThisFrame || !d || !target || !ManyLamps::Table) return false;
+		if (!CapturedNormals::V2CompiledIn() || !CapturedNormals::Texture || !ComputePossible()) return false;
+		if (DebugView != 0 || !EnsureKeepDarkReady()) return false;
+		D3DSURFACE_DESC t = {};
+		if (FAILED(target->GetDesc(&t)) || t.Format != D3DFMT_A16B16G16R16F || t.MultiSampleType != D3DMULTISAMPLE_NONE) return false;
+		const bool useCombined = combinedDepthTex != nullptr && farZ > 1.0f;
+		const bool depthIsLinear = !useCombined && DeferredDepth::LinearReady();
+		IDirect3DTexture9* depthTex = useCombined ? combinedDepthTex :
+			(depthIsLinear ? DeferredDepth::LinearTexture : (DeferredDepth::Ready() ? DeferredDepth::Texture : nullptr));
+		if (!depthTex) return false;
+		D3DVIEWPORT9 vp = {};
+		RenderRect::ResolveSceneViewport(d, false, false, vp);
+		if (vp.Width == 0 || vp.Height == 0) return false;
+		if (!ComputeRt0DummySurf) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
+				!ComputeRt0DummyTex || FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf))) {
+				if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+				if (ComputeRt0DummyTex)  { ComputeRt0DummyTex->Release();  ComputeRt0DummyTex  = nullptr; }
+				return false;
+			}
+		}
+		auto copyConst = [](float dst[4], const char* name) {
+			auto found = TheShaderManager->FindConstant(name);
+			if (found != TheShaderManager->ConstantsTable.end() && found->second) memcpy(dst, found->second, 16);
+		};
+		float sData[4] = {}, sFade[4] = {}, ptNear[4] = {}, linLight[4] = {};
+		copyConst(sData, "TESR_ShadowData");
+		copyConst(sFade, "TESR_ShadowFade");
+		copyConst(ptNear, "TESR_PointShadowNear");
+		copyConst(linLight, "TESR_LinearLighting");
+		const float r = sData[1] * 5.0f;
+		const float rd = r > 0.0f ? r / (1.0f + r) : 0.0f;
+		const float darkness = std::clamp(1.0f - rd * sFade[1], 0.0f, 1.0f);
+		const float maxDist = sFade[3] > 301.0f ? sFade[3] : 301.0f;
+		const D3DXMATRIX& iv = TheRenderManager->InvViewMatrix;
+		const D3DXVECTOR4& cam = TheRenderManager->CameraPosition;
+		const float tanX = fabsf(TheRenderManager->InvProjMatrix._11), tanY = fabsf(TheRenderManager->InvProjMatrix._22);
+		const D3DXMATRIX& drawn = NiDX9Renderer::GetSingleton()->projMatrix;
+		const float gamma = LinearScene::Gamma > 1.0f ? LinearScene::Gamma : 2.2f;
+		const bool lists = ManyLamps::ListsFrame == ManyLamps::FrameId;
+
+		KeepDarkConstants kdcb = {};
+		kdcb.viewport[0] = (int)vp.X; kdcb.viewport[1] = (int)vp.Y; kdcb.viewport[2] = (int)vp.Width; kdcb.viewport[3] = (int)vp.Height;
+		kdcb.dlView[0] = 1.0f / (float)vp.Width; kdcb.dlView[1] = 1.0f / (float)vp.Height; kdcb.dlView[2] = (float)vp.X; kdcb.dlView[3] = (float)vp.Y;
+		kdcb.dlFwd[0] = iv._31; kdcb.dlFwd[1] = iv._32; kdcb.dlFwd[2] = iv._33; kdcb.dlFwd[3] = 0.0f; // post-LinearScene: gamma-encoded
+		kdcb.dlRight[0] = iv._11; kdcb.dlRight[1] = iv._12; kdcb.dlRight[2] = iv._13; kdcb.dlRight[3] = tanX;
+		kdcb.dlUp[0] = iv._21; kdcb.dlUp[1] = iv._22; kdcb.dlUp[2] = iv._23; kdcb.dlUp[3] = tanY;
+		kdcb.dlDepth[0] = drawn._33; kdcb.dlDepth[1] = drawn._43; kdcb.dlDepth[2] = 0.01f; kdcb.dlDepth[3] = 2.0f;
+		kdcb.dlGrid[0] = (float)ManyLamps::TilesX; kdcb.dlGrid[1] = (float)ManyLamps::TilesY; kdcb.dlGrid[2] = lists ? 1.0f : 0.0f;
+		kdcb.dlDebug[2] = ManyLamps::BinWidth / (float)ManyLamps::TileSize; kdcb.dlDebug[3] = ManyLamps::BinHeight / (float)ManyLamps::TileSize;
+		kdcb.dlRows[0][0] = 1.0f; kdcb.dlRows[0][3] = -cam.x;
+		kdcb.dlRows[1][1] = 1.0f; kdcb.dlRows[1][3] = -cam.y;
+		kdcb.dlRows[2][2] = 1.0f; kdcb.dlRows[2][3] = -cam.z;
+		kdcb.dlTable[0] = linLight[0]; kdcb.dlTable[2] = gamma; kdcb.dlTable[3] = 1.0f / gamma;
+		kdcb.dlKeepDark[0][0] = darkness;
+		kdcb.dlKeepDark[0][1] = 1.0f / (maxDist - 300.0f);
+		kdcb.dlKeepDark[0][2] = ptNear[1];
+		kdcb.dlKeepDark[0][3] = ptNear[2];
+		kdcb.dlKeepDark[1][0] = maxDist;
+		kdcb.dlKeepDark[1][1] = (ForwardPlusHeader::Enabled && ManyLamps::TileRowsWanted() && ManyLamps::TileRow() + 1u < ManyLamps::TableRowsNow())
+			? (float)(ManyLamps::TileRow() + 1u) : 0.0f;
+		kdcb.dlKeepDark[1][2] = farZ;
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext || FAILED(ext->UpdateBuffer(KeepDarkUbo, 0, sizeof(kdcb), &kdcb))) return false;
+		NVR_EXT_RESOURCE_BINDING kdB[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture, 0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  depthTex,                 0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  ManyLamps::Table,         0, 0, 0, FALSE },
+			{ 3, NVR_EXT_BIND_STORAGE_IMAGE,  target,                   0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_UNIFORM_BUFFER, KeepDarkUbo,              0, 0, sizeof(kdcb), FALSE },
+		};
+		const bool reversedZ = (1.0 - NiDX9Renderer::GetSingleton()->m_fZClear) != 0.0;
+		const UINT kdFlags = (depthIsLinear ? 1u : 0u) | (reversedZ ? 2u : 0u) | 4u | 8u | (useCombined ? 16u : 0u);
+		UINT kdPush[4] = { kdFlags, 0, 0, 0 };
+		NVR_EXT_DISPATCH_DESC kdD = {};
+		kdD.pPipeline = KeepDarkPipeline;
+		kdD.BindingCount = _countof(kdB);
+		kdD.pBindings = kdB;
+		kdD.pPushData = kdPush;
+		kdD.PushDataSize = sizeof(kdPush);
+		kdD.GroupsX = (vp.Width + 7u) / 8u;
+		kdD.GroupsY = (vp.Height + 7u) / 8u;
+		kdD.GroupsZ = 1u;
+
+		IDirect3DSurface9* prevRt0 = nullptr;
+		d->GetRenderTarget(0, &prevRt0);
+		d->SetRenderTarget(0, ComputeRt0DummySurf);
+		static GpuTimer kdPostTimer("Keep darkening (compute, post-blended)");
+		HRESULT hr = E_FAIL;
+		{
+			GpuProfileScope kdGpu(kdPostTimer, d);
+			DxvkCompute::PreLoad(kdB, _countof(kdB));
+			hr = ext->Dispatch(&kdD);
+		}
+		d->SetRenderTarget(0, prevRt0 ? prevRt0 : target);
+		if (prevRt0) prevRt0->Release();
+		if (SUCCEEDED(hr)) {
+			AppliedKeepDarkeningThisFrame = true;
+			return true;
+		}
+		return false;
+	}
+
 	inline bool EnsureComputeReady(IDirect3DDevice9* d) {
 		if (!ComputePossible()) return false;
 		if (!ComputePipeline) {
@@ -916,13 +1025,9 @@ namespace DeferredLamps {
 			cb.spare[2] = intSdBumped;
 			cb.spare[3] = intSdCavity;
 		}
-		const bool keepDarkFold = !AppliedKeepDarkeningThisFrame && !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
-			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
-			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
-			hasLampBinds &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
-			EnsureKeepDarkReady();
+		// Do not fold KeepDarkening into DeferredLamps (before RenderBlended/RenderDecals);
+		// EffectChain::PreStep_ShadowPlan dispatches ApplyKeepDarkeningPost after blended/decal/CombineDepth passes.
+		const bool keepDarkFold = false;
 
 		ID3D9NvrExt* ext = DxvkCompute::Extension();
 		if (!skipComputeDispatch) {
@@ -1093,12 +1198,7 @@ namespace DeferredLamps {
 		// lamp pass (buildings, terrain, skin). Outdoors PutTiles writes no tiles (sTile.z == 0), so stage 8 is never sampled.
 		if (!CapturedNormals::Drawn || !CapturedNormals::AlbedoTexture || !CapturedNormals::MaterialTexture || !CapturedNormals::Texture ||
 			!ManyLamps::Table || skipDraw) { StatSkipped++; return; }
-		const bool keepDarkWanted = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
-			PointShadowForward::Active && TheShaderManager && TheShaderManager->Shaders.PBR && TheShaderManager->Shaders.PBR->Enabled &&
-			TheShaderManager->Effects.ShadowsInteriors && TheShaderManager->Effects.ShadowsInteriors->Enabled &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "KeepDarkening") != 0 &&
-			TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "DarkeningBlur") == 0 &&
-			ComputePossible();
+		const bool keepDarkWanted = false;
 		if (!intDir.active && !intFullScreenApply && DebugView == 0 && !keepDarkWanted &&
 			ManyLamps::TableFrame == ManyLamps::FrameId && ManyLamps::ListsFrame == ManyLamps::FrameId &&
 			(ManyLamps::ActiveLamps.empty() || ManyLamps::LastFroxelEntries == 0)) {

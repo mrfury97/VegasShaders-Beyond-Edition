@@ -102,6 +102,20 @@ namespace BlendedLayerFix {
 		return false;
 	}
 
+	// True for additive (ALPHA_ONE) non-alpha-tested BSShaderNoLighting glows/billboards/beams (e.g. klaxon.nif)
+	// that mistakenly have BSSP_FLAG_ZBUFFER_WRITE set in their NIF, stamping solid depth boxes into AO/GI/Fog/TAA.
+	inline bool IsAdditiveNoLightZWrite(const NiGeometry* geometry, UInt16 passEnum) {
+		if (!geometry || passEnum < 0x42 || passEnum > 0x57) return false;
+		const BSShaderProperty* shade = geometry->propertyState.GetShadeProperty<BSShaderProperty>();
+		if (!shade || (shade->m_usFlags.field & NiShadeProperty::kFirstPerson) != 0) return false;
+		if ((shade->ulFlags[1] & 1u) == 0) return false;		// BSSP_FLAG_ZBUFFER_WRITE not set
+		const NiAlphaProperty* alpha = geometry->propertyState.m_spAlphaProperty;
+		if (!alpha || !(alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK)) return false;
+		if (alpha->flags & NiAlphaProperty::TEST_ENABLE_MASK) return false;
+		const UInt32 dst = (alpha->flags >> 5) & 0xFu;
+		return dst == 0u;	// ALPHA_ONE (additive: SRCALPHA/ONE, ONE/ONE, etc.)
+	}
+
 	inline bool IsBlendedNonAdditive(const NiAlphaProperty* alpha, bool& outStandardAlpha, bool& outMultiplicative) {
 		if (!alpha || !(alpha->flags & NiAlphaProperty::ALPHA_BLEND_MASK)) return false;
 		const UInt32 src = (alpha->flags >> 1) & 0xFu;
@@ -313,6 +327,15 @@ namespace BlendedLayerFix {
 							if (sp) multiPassProps.push_back(sp);
 						}
 					}
+					if (ok) {
+						for (PassNode* n : passNodes) {
+							RenderPassView* p = n->pass;
+							if (IsAdditiveNoLightZWrite(p->geometry, p->passEnum)) {
+								if (BSShaderProperty* sp = p->geometry->propertyState.GetShadeProperty<BSShaderProperty>())
+									savedZWrite.push_back(sp);
+							}
+						}
+					}
 					if (ok && passNodes.size() >= 2u) {
 						std::sort(multiPassProps.begin(), multiPassProps.end());
 						layer0Passes.clear();
@@ -367,6 +390,14 @@ namespace BlendedLayerFix {
 				layer0.clear();
 				layer1.clear();
 				for (GeometryGroupView* g : groups) {
+					unsigned addCount = 0;
+					for (const PassNode* n = g->passHead; n && addCount < 256u; n = n->next, ++addCount) {
+						const RenderPassView* p = n->pass;
+						if (p && p->geometry && IsAdditiveNoLightZWrite(p->geometry, p->passEnum)) {
+							if (BSShaderProperty* sp = p->geometry->propertyState.GetShadeProperty<BSShaderProperty>())
+								savedZWrite.push_back(sp);
+						}
+					}
 					groupZProps.clear();
 					groupDecalProps.clear();
 					if (IsSurfaceOverlayGroup(g, groupZProps, groupDecalProps)) {
@@ -424,6 +455,11 @@ namespace BlendedLayerFix {
 				std::sort(savedZWrite.begin(), savedZWrite.end());
 				savedZWrite.erase(std::unique(savedZWrite.begin(), savedZWrite.end()), savedZWrite.end());
 				for (BSShaderProperty* sp : savedZWrite) sp->ulFlags[1] &= ~1u;
+				static bool loggedZ = false;
+				if (!loggedZ) {
+					loggedZ = true;
+					Logger::Log("UNOFFICIAL BlendedLayerFix: suppressed phantom ZBUFFER_WRITE on %zu blended NoLighting properties", savedZWrite.size());
+				}
 			}
 			// Deduplicate and set temporary BSSP_DECAL on pure-alpha implicit lit overlays so RenderNextAlpha disables ZWrite cleanly.
 			if (!savedDecalFlag.empty()) {

@@ -153,10 +153,12 @@ void main() {
     }
     o_color = vec4(colour, confidence);
     o_dir = vec4(OctEncode(ViewToWorldDir(R)), 0.0, 0.0);
-    // Ray budget by roughness (rt3.y = RoughShare's roughness, 0 off): above it, one pixel of each 2x2 block casts this frame (the
-    // pixel moves round the block frame by frame); the others are marked +4 and borrow its hit in ReflectionsRTResolve.frag.
+    // Ray budget by roughness (rt3.y = RoughShare's roughness, 0 off) + non-standing rain-damp ground/walls:
+    // Standing puddles (SurfaceStanding >= 0.35), water, glass, and weapons keep full-rate RT rays,
+    // while diffused rain-damp ground/walls share 1 ray per 2x2 rotating block.
     bool borrow = false;
-    if (RtOn && RtFade(roughness) > 0.0 && rtc.rt3.y > 0.0 && roughness > rtc.rt3.y && abs(RtDebugView - 5.0) > 0.5) {
+    bool rainDampShare = FilmOn && SurfaceWetShare > 0.15 && SurfaceStanding < 0.35 && !SurfaceWater && !SurfaceGlass;
+    if (RtOn && RtFade(roughness) > 0.0 && ((rtc.rt3.y > 0.0 && roughness > rtc.rt3.y) || rainDampShare) && abs(RtDebugView - 5.0) > 0.5) {
         ivec2 q = ivec2(vpos) & 1;
         bool caster = (q.x + 2 * q.y) == (int(NoiseFrame) & 3);
         // The block's caster this frame casts even where the screen answered it (rtrefl-5 lucky22: otherwise its neighbours had no

@@ -316,9 +316,10 @@ sampler2D TESR_CharShadowMap : register(s11) = sampler_state { ADDRESSU = CLAMP;
 float CharacterMapShadow(float3 worldPos, float3 worldNormal, float NdotL, float cascadeShadow) {
     float texel = max(TESR_CharShadowData.x, 1.0f / 16384.0f);
     float halfExtent = max(TESR_CharShadowCenter.w, 1.0f);
-    float pushScale = saturate(1.0f - NdotL);
-    // normal offset: 1.5 of this map's texels (2R world units across res texels) at a grazing sun, none facing it
-    float3 position = worldPos + worldNormal * (pushScale * 1.5f * 2.0f * halfExtent * texel);
+    float pushScale = max(saturate(1.0f - NdotL), 0.25f);
+    float grazeBoost = 1.0f + 1.35f * smoothstep(0.25f, 0.04f, NdotL);
+    // normal offset: 1.5 of this map's texels (2R world units across res texels) at a grazing sun, 0.25 floor facing it
+    float3 position = worldPos + worldNormal * (pushScale * 1.5f * grazeBoost * 2.0f * halfExtent * texel);
     float4 lightSpace = mul(float4(position, 1.0f), TESR_CharShadowCameraToLight);
     float edge = max(abs(lightSpace.x), abs(lightSpace.y));
     float band = max(TESR_CharShadowData.y, 0.01f);
@@ -330,7 +331,7 @@ float CharacterMapShadow(float3 worldPos, float3 worldNormal, float NdotL, float
     float slope = min(sqrt(saturate(1.0f - NdotL * NdotL)) / max(NdotL, 0.05f), 5.0f);
     // Past the far plane (depth above 1) the point compares just under 1: an empty texel (cleared to 1) leaves it lit, a caster
     // in front of it (any depth under 1) shadows it. Without the clamp everything past the far plane inside the box was in shadow.
-    float depth = min(lightSpace.z, 0.9999f) - TESR_CharShadowData.z - 1.5f * texel * slope;
+    float depth = min(lightSpace.z, 0.9999f) - max(TESR_CharShadowData.z, 2.5f * texel) - 1.5f * texel * slope;
     float2 lo = texel * 0.5f;
     float2 hi = 1.0f - texel * 0.5f;
     float lit = 0.0f;

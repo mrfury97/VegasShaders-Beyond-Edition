@@ -79,34 +79,46 @@ float random01() {
 
 // UNOFFICIAL 2026-11-19: detect moving actor blockers directly on the committed shadow hit (NVR_RT_CUSTOM_ACTOR) with zero extra shadow rays.
 bool peopleBlock = false;
-bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float invLen) {
 	if (!(tMax > tMin)) return false;
 	rayQueryEXT q;
 	bool oneSided = p.flags.x > 0.5;
-	// (2026-11-03 rtalpha) jitter.z 1: alpha-tested casters (foliage cards, fences, chain link, wires: non-opaque, mask 0x10) come as
-	// candidates and their diffuse alpha decides (RtAlpha.glsl, as the sun's rays); 0: they are skipped (mask without 0x10), as before
 	const bool testAlpha = p.jitter.z > 0.5;
 	const bool trackPeople = uint(p.rect.w) != 0u;
-	// (2026-11-07 ptaaa-firstperson) from (the view model, a counter you stand at) or toward (the Pip-Boy light, the flashlight moved
-	// onto the beam) a point within arm's reach of the eye: the hidden first-person body is passed over (RtHidden.glsl)
+	const float segLen = 1.0 / max(invLen, 1.0e-6);
 	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {
 		float tHit; uint ci;
-		const bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		if (hit && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (tHit * segLen) < 3.5) {
+			const float tClear = min(3.5 * invLen, tMax);
+			hit = (tMax > tClear) && rtBlockedPassHidden(origin, segment, tClear, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		}
 		if (hit && trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
 		return hit;
 	}
-	rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
-		testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
-	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
-	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
-		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
-				rayQueryGetIntersectionBarycentricsEXT(q, false)))
-			rayQueryConfirmIntersectionEXT(q);
-	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
-	if (oneSided && rayQueryGetIntersectionFrontFaceEXT(q, true)) return false;
-	if (trackPeople && (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
-	return true;
+	float curTMin = tMin;
+	for (int pass = 0; pass < 2; pass++) {
+		if (!(tMax > curTMin)) return false;
+		rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+			testAlpha ? (mask | 0x10u) : mask, origin, curTMin, segment, tMax);
+		for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+			if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+				rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+					rayQueryGetIntersectionBarycentricsEXT(q, false)))
+				rayQueryConfirmIntersectionEXT(q);
+		if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+		const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+		const float hitDist = rayQueryGetIntersectionTEXT(q, true) * segLen;
+		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
+		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
+			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		if (oneSided && frontHit) return false;
+		if (trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
+		return true;
+	}
+	return false;
 }
 
 // One ray from the point to a point of lamp s's disc (radius r, angle ang): true when it reaches the lamp. As RtLampTrace.comp: two
@@ -124,9 +136,9 @@ bool reaches(vec3 origin, float offset, int s, float rr, float ang) {
 	float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
 	float tMin = min(offset * invLen, tEnd);
 	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
-	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask);
+	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask, invLen);
 	float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
-	return !blocked(origin, segment, tMin, tSplit, farMask) && !blocked(origin, segment, tSplit, tEnd, nearMask);
+	return !blocked(origin, segment, tMin, tSplit, farMask, invLen) && !blocked(origin, segment, tSplit, tEnd, nearMask, invLen);
 }
 
 // The light lamp s brings the point unshadowed (RtLampTrace.comp's ranking weight), 0 when none
@@ -276,10 +288,7 @@ void main() {
 		if (total > 0.0) { restNow = sum / total; haveNow = true; }
 	}
 
-	// Temporal reuse: the running mean at the point's place in the previous trace, where that trace saw the same depth; a pixel
-	// with no sample this frame keeps that mean. (2026-11-07) Where people's shadow is or was in the last 8 frames (recent: 8 counting
-	// down, kept in the history's w) at most MovingCasterHistory frames (rect.z): a still surface keeps its history through a person's
-	// moving shadow otherwise (16 frames by default: a smeared silhouette).
+	// Temporal reuse: 2x2 depth-aware bilateral gather so TAA/DLSS sub-pixel jitter never drops R history on edges
 	float frames = haveNow ? 1.0 : 0.0, restMean = haveNow ? restNow : 1.0;
 	float recent = peopleNear ? 8.0 : 0.0;
 	float cap = max(p.many.y, 1.0);
@@ -287,17 +296,33 @@ void main() {
 		vec4 clip = p.reproject[0] * position.x + p.reproject[1] * position.y + p.reproject[2] * position.z + p.reproject[3];
 		if (clip.w > 1.0) {
 			vec2 prevUv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
-			ivec2 prev = ivec2(floor(prevUv * p.rect.xy));   // (2026-11-04) the full size: prevUv is already in the rect's part
-			if (all(greaterThanEqual(prev, ivec2(0))) && prev.x < int(p.size.x) && prev.y < int(p.size.y)) {
-				vec4 h = imageLoad(historyIn, prev);
-				if (h.y > 0.5 && abs(h.z - clip.w) <= p.many2.y * clip.w) {
-					recent = max(recent, h.w - 1.0);
-					if (recent > 0.5 && p.rect.z > 0.5) cap = min(cap, p.rect.z);
-					if (haveNow) {
-						frames = min(h.y + 1.0, cap);
-						restMean = mix(h.x, restNow, 1.0 / frames);
-					} else { frames = min(h.y, cap); restMean = h.x; }
+			vec2 prevPos = prevUv * p.rect.xy - 0.5;
+			ivec2 base = ivec2(floor(prevPos));
+			vec2 frac = clamp(prevPos - vec2(base), 0.0, 1.0);
+			float rSum = 0.0, fSum = 0.0, wSum = 0.0, recentMax = 0.0;
+			const int maxX = min(int(p.size.x), max(int(p.rect.x + 0.5), 1));
+			const int maxY = min(int(p.size.y), max(int(p.rect.y + 0.5), 1));
+			for (int dy = 0; dy <= 1; dy++) {
+				for (int dx = 0; dx <= 1; dx++) {
+					ivec2 q = base + ivec2(dx, dy);
+					if (q.x < 0 || q.y < 0 || q.x >= maxX || q.y >= maxY) continue;
+					vec4 h = imageLoad(historyIn, q);
+					if (h.y > 0.5 && abs(h.z - clip.w) <= p.many2.y * clip.w) {
+						float bw = max((dx == 0 ? 1.0 - frac.x : frac.x) * (dy == 0 ? 1.0 - frac.y : frac.y), 0.05);
+						rSum += h.x * bw; fSum += h.y * bw; wSum += bw;
+						recentMax = max(recentMax, h.w);
+					}
 				}
+			}
+			if (wSum > 1.0e-4) {
+				float prevMean = rSum / wSum;
+				float prevFrames = fSum / wSum;
+				recent = max(recent, recentMax - 1.0);
+				if (recent > 0.5 && p.rect.z > 0.5) cap = min(cap, p.rect.z);
+				if (haveNow) {
+					frames = min(prevFrames + 1.0, cap);
+					restMean = mix(prevMean, restNow, 1.0 / max(frames, 1.0));
+				} else { frames = min(prevFrames, cap); restMean = prevMean; }
 			}
 		}
 	}

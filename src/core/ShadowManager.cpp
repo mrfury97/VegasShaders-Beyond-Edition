@@ -23,6 +23,7 @@
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lamp shadows' lean caster check and cube draws
 #include "GpuDrivenWorld.h"
 #include "OuterRingLod.h"
+#include "RtSunShadows.h"
 #include "HookTimer.h"
 using namespace ShadowManagerInternal;
 
@@ -1281,9 +1282,13 @@ void ShadowManager::DrawShadowMap(ShadowsExteriorEffect::ShadowMapSettings* Map,
 	if (Map->CustomClearRequired)
 		ClearShadowCascade(rect, &Map->ClearColor);
 
-	RenderPass::TwoSided = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "TwoSidedCasters") != 0;	// UNOFFICIAL
 	ShadowsExteriorEffect* fx = TheShaderManager ? TheShaderManager->Effects.ShadowsExteriors : nullptr;
+	// Do not force TwoSidedCasters (D3DCULL_NONE) on CharacterShadowMap / CharacterNpcMap: closed character
+	// meshes self-shadow into jagged spikes at 1-2 mm texel scale, while hair/capes already have DRAW_BOTH.
+	const bool isCharMap = fx && (Map == &fx->CharacterMap || Map == &fx->CharacterNpcMap);
+	RenderPass::TwoSided = !isCharMap && (TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "TwoSidedCasters") != 0);	// UNOFFICIAL
 	bool isSunCascade = false;
+	const bool isOrthoMap = fx && Map == &fx->ShadowMaps[MapOrtho];
 	SunShadowCascadeIdx = -1;
 	SunShadowMinRadius = 0.0f;
 	if (fx && fx->Constants.Data.z == 0.0f) {
@@ -1296,7 +1301,11 @@ void ShadowManager::DrawShadowMap(ShadowsExteriorEffect::ShadowMapSettings* Map,
 			}
 		}
 	}
-	bool useGpu = isSunCascade;
+	else if (isOrthoMap) {
+		// Route MapOrtho through GpuDrivenWorld (plain z/w depth matches ShadowMapOpaque under TESR_ShadowData.z == 1).
+		SunShadowMinRadius = Map->Forms.MinRadius;
+	}
+	bool useGpu = isSunCascade || isOrthoMap;
 #if NVR_TEST_TOOLS
 	if (OrthoProbe::Recording || SunShadowStats::Current) useGpu = false;
 	unsigned long long t3 = stats ? SunShadowStats::Now() : 0;
@@ -1348,8 +1357,23 @@ void ShadowManager::AccumExteriorCell(TESObjectCELL* Cell, ShadowsExteriorEffect
 	}
 
 	// Then every reference in it that casts, is in the map's frustum and does not refract.
+	const bool bypassRing0 = SunShadowIncludeRing0 && (RenderPass::LayerMode == 0);
+	const bool skipPlayerNear = TheShaderManager && TheShaderManager->Effects.ShadowsExteriors &&
+		Map == &TheShaderManager->Effects.ShadowsExteriors->ShadowMaps[MapNear] &&
+		TheShaderManager->Effects.ShadowsExteriors->Settings.ShadowMaps.CharacterMap &&
+		TheShaderManager->Effects.ShadowsExteriors->CharacterMapCompiled &&
+		RtSunShadows::ForwardActive();
 	for (TList<TESObjectREFR>::Entry* it = &Cell->objectList.First; it != nullptr; it = it->next) {
 		TESObjectREFR* ref = it->item;
+		if (skipPlayerNear && ref == (TESObjectREFR*)Player) continue;
+		if (bypassRing0 && ref && ref->baseForm) {
+			const UInt8 rft = ref->baseForm->formType;
+			if ((rft == TESForm::FormType::kFormType_Stat || rft == TESForm::FormType::kFormType_StaticCollection ||
+				rft == TESForm::FormType::kFormType_MoveableStatic) &&
+				GpuDrivenWorld::IsRing0SunShadowBypassedRef(ref)) {
+				continue;
+			}
+		}
 		NiNode* refRoot = GetRefNode(ref, forms);
 #if NVR_TEST_TOOLS
 		if (SunShadowStats::Current) { SunShadowStats::Current->refs++; if (refRoot) SunShadowStats::Current->refNodes++; }
@@ -1462,7 +1486,9 @@ void ShadowManager::RenderShadowSpotlight(NiSpotLight** Lights, UInt32 LightInde
 	const float radius = light->Spec.r;
 
 	// The eye sits at the light, relative to the camera; the constants take that position and the reach.
-	D3DXVECTOR3 up = D3DXVECTOR3(0, 0, 1);
+	const NiMatrix33& lightRot = light->m_worldTransform.rot;
+	D3DXVECTOR3 lookDir = D3DXVECTOR3(lightRot.data[0][0], lightRot.data[1][0], lightRot.data[2][0]);
+	D3DXVECTOR3 up = fabsf(lookDir.z) > 0.98f ? D3DXVECTOR3(0, 1, 0) : D3DXVECTOR3(0, 0, 1);
 	D3DXVECTOR3 eye = lightPos->toD3DXVEC3();
 	eye.x -= TheRenderManager->CameraPosition.x;
 	eye.y -= TheRenderManager->CameraPosition.y;
@@ -1472,15 +1498,33 @@ void ShadowManager::RenderShadowSpotlight(NiSpotLight** Lights, UInt32 LightInde
 	shadows->Constants.ShadowCubeMapLightPosition.z = eye.z;
 	shadows->Constants.ShadowCubeMapLightPosition.w = radius;
 	shadows->Constants.Data.z = radius;
-	D3DXMatrixPerspectiveFovRH(&proj, D3DXToRadian(light->OuterSpotAngle * 2), 1.0f, 0.1f, radius);
+	// Use NearZ = 6.0f (instead of 0.1f) so geometry grazing right beside the camera/shoulder
+	// never clips across the entire spotlight shadow map and blacks out the flashlight beam.
+	D3DXMatrixPerspectiveFovRH(&proj, D3DXToRadian(light->OuterSpotAngle * 2), 1.0f, 6.0f, radius);
 
 	state->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE, RenderStateArgs);
 	state->SetRenderState(D3DRS_ZWRITEENABLE, D3DZB_TRUE, RenderStateArgs);
 	state->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE, RenderStateArgs);
-	state->SetRenderState(D3DRS_ALPHABLENDENABLE, 0, RenderStateArgs);
+	state->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE, RenderStateArgs);
+	state->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE, RenderStateArgs);
+	state->SetRenderState(D3DRS_ALPHAREF, 0, RenderStateArgs);
+	state->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_ALWAYS, RenderStateArgs);
+	dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
 
-	const NiMatrix33& lightRot = light->m_worldTransform.rot;
-	D3DXVECTOR3 lookDir = D3DXVECTOR3(lightRot.data[0][0], lightRot.data[1][0], lightRot.data[2][0]);
+	// RenderShadowSpotlight uses LookAtRH + PerspectiveFovRH (mirrored X vs FNV's LH world), reversing winding
+	// just like RenderShadowCubeMap. FlipCull keeps front faces facing the flashlight and culls cave/wall backfaces.
+	struct SpotCullScope {
+		bool prevTwoSided, prevFlipCull;
+		SpotCullScope() : prevTwoSided(RenderPass::TwoSided), prevFlipCull(RenderPass::FlipCull) {
+			RenderPass::TwoSided = false;
+			RenderPass::FlipCull = true;
+		}
+		~SpotCullScope() {
+			RenderPass::TwoSided = prevTwoSided;
+			RenderPass::FlipCull = prevFlipCull;
+		}
+	} spotCullScope;
+
 	D3DXVECTOR3 target = eye + lookDir;
 
 	D3DXMatrixLookAtRH(&view, &eye, &target, &up);
@@ -3269,16 +3313,28 @@ void ShadowManager::RenderShadowMaps() {
 			// moves with the camera as below. The statics, terrain and trees it holds do not change from frame to frame.
 			bool draw = !fx->Settings.OrthoMap.LimitFrequency || !((FrameCounter + 2) % 4);
 			static D3DXVECTOR3 skyLastDrawPos(0.0f, 0.0f, 0.0f);
+			static D3DXVECTOR3 orthoLastDrawFwd(0.0f, 1.0f, 0.0f);
 			static int skyFramesSinceDraw = 1 << 20;
 			static int skySettingsSeen = -1;
 			static bool skyLastDrawSkyOnly = false;	// the map in the texture was drawn camera-centred (below)
 			const bool skyOnly = TheShaderManager->orthoSkyRequired && !TheShaderManager->orthoRequired;
 			const D3DXVECTOR3 cameraNow = WorldSceneGraph->camera->m_worldTransform.pos.toD3DXVEC3();
+			const D3DXVECTOR3 forwardNow(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
 			if (skyOnly) {
 				const D3DXVECTOR3 moved = cameraNow - skyLastDrawPos;
 				const float moveRefresh = fx->Settings.OrthoMap.SkyMoveRefresh;
 				draw = skyFramesSinceDraw >= fx->Settings.OrthoMap.SkyMapRefresh || TheShaderManager->orthoSkyFresh || !skyLastDrawSkyOnly ||
 					D3DXVec3LengthSq(&moved) > moveRefresh * moveRefresh || skySettingsSeen != fx->Settings.OrthoMap.SkySettingsGeneration;
+			}
+			else if (fx->Settings.OrthoMap.LimitFrequency) {
+				// Rain/snow ortho only holds static roofs/terrain/trees (Actors = false): skip redundant redraws while
+				// camera is still, refreshing on movement (>36u), rotation (>~4 deg), mode switch, or every 16 frames.
+				const D3DXVECTOR3 moved = cameraNow - skyLastDrawPos;
+				const bool movedEnough = D3DXVec3LengthSq(&moved) > (36.0f * 36.0f);
+				const bool turnedEnough = D3DXVec3Dot(&forwardNow, &orthoLastDrawFwd) < 0.9975f;
+				const bool needRefresh = skyLastDrawSkyOnly || skyFramesSinceDraw >= 16 || movedEnough || turnedEnough;
+				if (!needRefresh) draw = false;
+				else if (skyLastDrawSkyOnly) draw = true;
 			}
 			if (draw && fx->ShadowMapOrthoSurface && fx->ShadowMapOrthoDepthSurface) {
 				dev->SetRenderTarget(0, fx->ShadowMapOrthoSurface);
@@ -3342,10 +3398,19 @@ void ShadowManager::RenderShadowMaps() {
 				const bool clean = skyOnly && fx->Settings.OrthoMap.SkyCleanMap;
 				const bool alphaWas = sm->Forms.AlphaEnabled;
 				if (clean) { sm->Forms.AlphaEnabled = true; OrthoSkipBlendOnly = true; }
+				const bool orthoRing0 = !OrthoSkipBlendOnly
+#if NVR_TEST_TOOLS
+					&& !probe
+#endif
+					&& sm->Forms.Statics && !SuppressGpuSunShadows && GpuDrivenWorld::IsRing0SunShadowActive();
+				SunShadowIncludeRing0 = orthoRing0;
+				SunShadowAllowRing0Alpha = sm->Forms.AlphaEnabled;
 				RenderShadowMap(sm, &fx->Constants.ShadowViewProj);
+				SunShadowIncludeRing0 = false;
 				sm->Forms.AlphaEnabled = alphaWas;
 				OrthoSkipBlendOnly = false;
 				skyLastDrawPos = cameraNow;
+				orthoLastDrawFwd = forwardNow;
 				skyFramesSinceDraw = 0;
 				skyLastDrawSkyOnly = skyOnly;
 				skySettingsSeen = fx->Settings.OrthoMap.SkySettingsGeneration;

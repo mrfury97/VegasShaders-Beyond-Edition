@@ -2,6 +2,7 @@
 #include "ClothWind.h"
 #include "PlantWind.h"	// UNOFFICIAL 2026-10-20 plant wind: a static plant's shadow moves with it
 #include "ShadowBoneUpload.h"
+#include "SkinBones.h"	// direct same-frame shadow bone matrices (bypasses CalculateBoneMatrixes m_uiFrameID cache)
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the cube passes' lean constants and the one-call bone upload
 #include "OrthoProbe.h"	// UNOFFICIAL 2026-10-17 test tools: ortho map caster dump
 #include "SunShadowStats.h"	// UNOFFICIAL 2026-10-21 test tools: where the sun cascades' CPU time goes
@@ -315,11 +316,11 @@ void RenderPass::RenderAccum() {
 
 
 // Cull mode for a caster: the TwoSided and FlipCull switches (UNOFFICIAL) apply on top of the caster's own stencil property.
-static void ApplyCasterCull(NiGeometry* caster) {
+static void ApplyCasterCull(NiGeometry* caster, bool allowTwoSided = true) {
 	NiProperty* stencil = caster->GetProperty(NiProperty::PropertyType::kType_Stencil);
 
 	NiDX9RenderState* state = TheRenderManager->renderState;
-	if (RenderPass::TwoSided) {
+	if (allowTwoSided && RenderPass::TwoSided) {
 		state->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE, RenderStateArgs);	// UNOFFICIAL TwoSidedCasters
 	}
 	else if (stencil) {
@@ -556,12 +557,42 @@ void SkinnedGeoShadowRenderPass::UpdateConstants(NiGeometry* caster) {
 // UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x, shadow-bones-one-upload): a partition's bones. Off: UploadShadowBones, as before. On: the
 // same registers in one call (UploadShadowBonesLean, ShadowBoneUpload.h: exact, tests/shadow_bones.cpp), then the lean cube pass's guard: bones
 // that reach a constant of the bound vertex shader (c129 on the cube's) leave the next caster a full SetCT, which today's SetCT always is.
-static void UploadPartitionBones(NiSkinInstance* skin, NiSkinPartition::Partition* part) {
+static bool BuildShadowBoneMatrices(NiSkinInstance* skin, float* outBones, UInt32 maxBones) {
+	if (!skin || !skin->SkinData || !skin->SkinData->BoneData || !skin->BoneObjects) return false;
+	const UInt32 count = skin->Bones;
+	if (!count || count > maxBones || count > skin->SkinData->Bones) return false;
+	const double camX = (double)TheRenderManager->CameraPosition.x;
+	const double camY = (double)TheRenderManager->CameraPosition.y;
+	const double camZ = (double)TheRenderManager->CameraPosition.z;
+	NiAVObject* const* boneObjs = skin->BoneObjects;
+	const auto* boneData = skin->SkinData->BoneData;
+	for (UInt32 g = 0; g < count; g++) {
+		const NiAVObject* bone = boneObjs[g];
+		if (!SkinBones::Live(bone)) return false;
+		const NiTransform& a = bone->m_worldTransform;
+		const NiTransform& sb = boneData[g].SkinToBone;
+		const float sc = a.scale * sb.scale;
+		float* m = outBones + (size_t)g * 12u;
+		for (int r = 0; r < 3; r++) {
+			const float ar0 = a.rot.data[r][0], ar1 = a.rot.data[r][1], ar2 = a.rot.data[r][2];
+			m[r * 4 + 0] = sc * (ar0 * sb.rot.data[0][0] + ar1 * sb.rot.data[1][0] + ar2 * sb.rot.data[2][0]);
+			m[r * 4 + 1] = sc * (ar0 * sb.rot.data[0][1] + ar1 * sb.rot.data[1][1] + ar2 * sb.rot.data[2][1]);
+			m[r * 4 + 2] = sc * (ar0 * sb.rot.data[0][2] + ar1 * sb.rot.data[1][2] + ar2 * sb.rot.data[2][2]);
+			const double ap = r == 0 ? (double)a.pos.x : (r == 1 ? (double)a.pos.y : (double)a.pos.z);
+			const double off = (double)ar0 * sb.pos.x + (double)ar1 * sb.pos.y + (double)ar2 * sb.pos.z;
+			const double cam = r == 0 ? camX : (r == 1 ? camY : camZ);
+			m[r * 4 + 3] = (float)(ap + (double)a.scale * off - cam);
+		}
+	}
+	return true;
+}
+
+static void UploadPartitionBones(const float* boneMatrices, NiSkinPartition::Partition* part) {
 	if (!LeanHooks::On) {
-		UploadShadowBones(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+		UploadShadowBones(TheRenderManager->device, boneMatrices, part->pBones, part->Bones);
 		return;
 	}
-	const unsigned int runs = UploadShadowBonesLean(TheRenderManager->device, (const float*)skin->BoneMatrixes, part->pBones, part->Bones);
+	const unsigned int runs = UploadShadowBonesLean(TheRenderManager->device, boneMatrices, part->pBones, part->Bones);
 	if (LeanHooks::F10 && RenderPass::LeanCube) {	// in lamp cube faces (the POINT SHADOWS line's frames): how many partitions had several runs, the calls saved
 		RenderPass::LeanBoneParts++;
 		if (runs > 1) { RenderPass::LeanBoneGathered++; RenderPass::LeanBoneCallsSaved += runs - 1; }
@@ -576,10 +607,29 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 	NiD3DShaderDeclaration* declaration = caster->shader->ShaderDeclaration;
 	(void)declaration;	// read as before; skinned draws use the partitions' own buffers
 
-	ApplyCasterCull(caster);	// cull from the stencil property
+	// Never force TwoSidedCasters (D3DCULL_NONE) onto closed skinned character meshes;
+	// double-sided character parts (hair, capes, coats) already have NiStencilProperty::DRAW_BOTH.
+	ApplyCasterCull(caster, false);	// cull from the stencil property
 
 	NiSkinPartition* partitions = skin->SkinPartition;
-	TheRenderManager->CalculateBoneMatrixes(skin, &caster->m_worldTransform);
+	// Build camera-relative 3x4 shadow bone matrices directly from live bone transforms and Frame N's
+	// CameraPosition: NiDX9Renderer::CalculateBoneMatrixes (0x00E6FE30) caches by m_uiFrameID which has
+	// not incremented yet during DrawWorld_UpdateOffscreenBuffers (0x00871290), lagging 1 frame behind.
+	static float sShadowBones[512 * 12];
+	const float* boneMatrices = nullptr;
+	if (BuildShadowBoneMatrices(skin, sShadowBones, 512u)) {
+		boneMatrices = sShadowBones;
+	}
+	else {
+		NiPoint3* PosAdjust = (NiPoint3*)0x011F474C;
+		const NiPoint3 savedPosAdjust = *PosAdjust;
+		PosAdjust->x = TheRenderManager->CameraPosition.x;
+		PosAdjust->y = TheRenderManager->CameraPosition.y;
+		PosAdjust->z = TheRenderManager->CameraPosition.z;
+		TheRenderManager->CalculateBoneMatrixes(skin, &caster->m_worldTransform);
+		*PosAdjust = savedPosAdjust;
+		boneMatrices = (const float*)skin->BoneMatrixes;
+	}
 
 	if (skin->SkinToWorldWorldToSkin)
 		memcpy(&TheShaderManager->Effects.ShadowsExteriors->Constants.ShadowWorld, skin->SkinToWorldWorldToSkin, 0x40);
@@ -598,7 +648,7 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 
 		buffer = part->BuffData;
 		if (buffer) {
-			UploadPartitionBones(skin, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
+			UploadPartitionBones(boneMatrices, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
 
 			//TheRenderManager->PackSkinnedGeometryBuffer(buffers, ModelData, SkinInstance, Partition, ShaderDeclaration);
 			DrawSkinnedGeometryBuffer(caster, buffer, part);
@@ -616,7 +666,7 @@ void SkinnedGeoShadowRenderPass::RenderGeometry(NiGeometry* caster) {
 			if (dismember[p].Enabled) {
 				buffer = part->BuffData;
 				if (buffer) {
-					UploadPartitionBones(skin, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
+					UploadPartitionBones(boneMatrices, part);	// (2026-11-30 LeanHooks: UploadShadowBones there when off)
 
 
 					DrawSkinnedGeometryBuffer(caster, buffer, part);

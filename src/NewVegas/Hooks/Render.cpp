@@ -1109,6 +1109,30 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	InteriorRecordCensus::Frame(!TheShaderManager->GameState.isExterior && Player && Player->parentCell, DeferredRenderer::Live);	// UNOFFICIAL 2026-11-16 fast-restart (log only, F10)
 	DeferredTransparents::BeginFrame();	// UNOFFICIAL 2026-11-15 forward+ for the blended list (off: nothing)
 	BloodFluid::SyncHideVanillaDecals();
+	// Staggered one-time compute pipeline pre-warm (1 subsystem/frame once DXVK compute is ready)
+	// so the first flashlight toggle / combat shot after boot never hitches on SPIR-V compile.
+	{
+		static int sPrewarmStep = 0;
+		if (sPrewarmStep < 3 && TheRenderManager && TheRenderManager->device && DxvkCompute::Available() &&
+			TheSettingManager && !TheSettingManager->GameLoading) {
+			IDirect3DDevice9* pwDev = TheRenderManager->device;
+			if (sPrewarmStep == 0) {
+				FlashlightDeferred::Prewarm(pwDev);
+				sPrewarmStep = 1;
+			} else if (sPrewarmStep == 1) {
+				if (TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 ||
+					TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0) {
+					BloodFluid::EnsureResources(pwDev);
+				}
+				sPrewarmStep = 2;
+			} else if (sPrewarmStep == 2) {
+				if (GunFX::IsEnabled()) {
+					GunFX::EnsureResources(pwDev);
+				}
+				sPrewarmStep = 3;
+			}
+		}
+	}
 	LampsInOnePass::BeginFrame();	// UNOFFICIAL 2026-10-18 LampsInOnePass (before the scene walk builds the objects' passes)
 	ManyLamps::BeginFrame(ConstantFilter::Hooked);	// UNOFFICIAL 2026-10-27 ManyLampsOnePass (F10 statistics)
 	PointShadowForward::UpdateKeepLamps();	// UNOFFICIAL 2026-11-19: keep lamps whose radius reaches the view active indoors and outdoors even when RenderShadowMaps is skipped
@@ -1198,6 +1222,7 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	if (GpuTimer::Enabled) gameRenderCpuTimer.Add(renderMs);
 	if (probeActive) DeepProbe::TickFrameEnd(renderMs);
 	CpuSplit::MarkNow(CpuSplit::kRenderEnd);
+	RtLampShadows::PaceInteriorFrame(TheRenderManager->device, TheShaderManager->GameState.isExterior);
 }
 
 // Set when NVR changes, mid-frame, a TESR_ constant that game shaders read (CheapReflections). Constants
@@ -8358,6 +8383,16 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 	if (LockPickMenu::GetSingleton() && InterfaceManager->IsOpen(Menu::kMenuType_LockPick) && !TheSettingManager->GetSettingI("Main.Main.Misc", "LockpickEffects")) {
 		lockpickSkipToggle = false;
 		gameImageSpaceOnly();
+		return;
+	}
+	// RaceSex / CharGen / Surgery 3D menus (RobCo Reflectron) draw their 3D UI frame with vanilla shaders
+	// before ProcessImageSpaceShaders; route through vanilla image space with NVR bloom zeroed so it isn't blown out.
+	if (TheShaderManager && TheShaderManager->GameState.FaceMenuIsOn) {
+		BloomEffect* bloom = TheShaderManager->Effects.Bloom;
+		const float bloomFlag = bloom ? bloom->Constants.ExtraData.x : 0.0f;
+		if (bloom) bloom->Constants.ExtraData.x = 0.0f;
+		gameImageSpaceOnly();
+		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
 		return;
 	}
 

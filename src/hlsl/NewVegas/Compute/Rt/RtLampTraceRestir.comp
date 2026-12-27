@@ -80,34 +80,46 @@ float random01() {
 
 // UNOFFICIAL 2026-11-19: detect moving actor blockers directly on the committed shadow hit (NVR_RT_CUSTOM_ACTOR) with zero extra shadow rays.
 bool peopleBlock = false;
-bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask) {
+bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float invLen) {
 	if (!(tMax > tMin)) return false;
 	rayQueryEXT q;
 	bool oneSided = p.flags.x > 0.5;
-	// (2026-11-03 rtalpha) jitter.z 1: alpha-tested casters (foliage cards, fences, chain link, wires: non-opaque, mask 0x10) come as
-	// candidates and their diffuse alpha decides (RtAlpha.glsl, as the sun's rays); 0: they are skipped (mask without 0x10), as before
 	const bool testAlpha = p.jitter.z > 0.5;
 	const bool trackPeople = uint(p.rect.w) != 0u;
-	// (2026-11-07 ptaaa-firstperson) from (the view model, a counter you stand at) or toward (the Pip-Boy light, the flashlight moved
-	// onto the beam) a point within arm's reach of the eye: the hidden first-person body is passed over (RtHidden.glsl)
+	const float segLen = 1.0 / max(invLen, 1.0e-6);
 	if (rtHiddenPassOver(origin, origin + segment, p.origin.xyz)) {
 		float tHit; uint ci;
-		const bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		bool hit = rtBlockedPassHidden(origin, segment, tMin, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		if (hit && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (tHit * segLen) < 3.5) {
+			const float tClear = min(3.5 * invLen, tMax);
+			hit = (tMax > tClear) && rtBlockedPassHidden(origin, segment, tClear, tMax, testAlpha ? (mask | 0x10u) : mask, testAlpha, oneSided ? kRtOneSided : kRtAnyHit, tHit, ci);
+		}
 		if (hit && trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
 		return hit;
 	}
-	rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
-		testAlpha ? (mask | 0x10u) : mask, origin, tMin, segment, tMax);
-	// (2026-11-07 rtgap-decals) a shadow ray: decals (NVR_RT_CUSTOM_DECAL) never block it (RtAlpha.glsl rtAlphaPassShadow)
-	for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
-		if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-			rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
-				rayQueryGetIntersectionBarycentricsEXT(q, false)))
-			rayQueryConfirmIntersectionEXT(q);
-	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
-	if (oneSided && rayQueryGetIntersectionFrontFaceEXT(q, true)) return false;
-	if (trackPeople && (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
-	return true;
+	float curTMin = tMin;
+	for (int pass = 0; pass < 2; pass++) {
+		if (!(tMax > curTMin)) return false;
+		rayQueryInitializeEXT(q, scene, (oneSided ? 0u : gl_RayFlagsTerminateOnFirstHitEXT) | (testAlpha ? 0u : gl_RayFlagsOpaqueEXT),
+			testAlpha ? (mask | 0x10u) : mask, origin, curTMin, segment, tMax);
+		for (uint rtCap_ = 0u; rayQueryProceedEXT(q); ) if (++rtCap_ > 256u) { rayQueryTerminateEXT(q); break; } else
+			if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+				rtAlphaPassShadow(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false), rayQueryGetIntersectionInstanceIdEXT(q, false), rayQueryGetIntersectionPrimitiveIndexEXT(q, false),
+					rayQueryGetIntersectionBarycentricsEXT(q, false)))
+				rayQueryConfirmIntersectionEXT(q);
+		if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+		const uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+		const float hitDist = rayQueryGetIntersectionTEXT(q, true) * segLen;
+		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
+		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
+			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		if (oneSided && frontHit) return false;
+		if (trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
+		return true;
+	}
+	return false;
 }
 
 // One ray from the point to a point of lamp s's disc (radius rr, angle ang): true when it reaches the lamp (as RtLampTrace.comp)
@@ -124,23 +136,24 @@ bool reaches(vec3 origin, float offset, int s, float rr, float ang) {
 	float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
 	float tMin = min(offset * invLen, tEnd);
 	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
-	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask);
+	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask, invLen);
 	float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
-	return !blocked(origin, segment, tMin, tSplit, farMask) && !blocked(origin, segment, tSplit, tEnd, nearMask);
+	return !blocked(origin, segment, tMin, tSplit, farMask, invLen) && !blocked(origin, segment, tSplit, tEnd, nearMask, invLen);
 }
 
-// The light lamp s brings the point unshadowed (RtLampTrace.comp's ranking weight), 0 when none
-float lampWeight(int s, vec3 origin, vec3 normal) {
+// The light lamp s brings the point unshadowed: rankW for top-2 ranking, lightW (true irradiance) for R reservoir weighting
+void lampWeights(int s, vec3 origin, vec3 normal, out float rankW, out float lightW) {
+	rankW = 0.0; lightW = 0.0;
 	vec4 a = lampA[s];
-	if (!(a.w > 0.0)) return 0.0;
+	if (!(a.w > 0.0)) return;
 	vec3 toLamp = a.xyz - origin;
 	float d2 = dot(toLamp, toLamp);
-	if (d2 >= a.w * a.w) return 0.0;
+	if (d2 >= a.w * a.w) return;
 	float ndl = dot(toLamp, normal);
-	if (ndl <= 0.0) return 0.0;
+	if (ndl <= 0.0) return;
 	float falloff = clamp(1.0 - d2 / max(lampB[s].y * lampB[s].y, 1.0), 0.0, 1.0);
-	if (p.mask.z > 0.5) return falloff > 0.0 ? falloff + 1e-3 : 0.0;
-	return lampB[s].x * max(falloff, 0.02) * ndl * inversesqrt(d2);
+	lightW = lampB[s].x * max(falloff, 0.02) * ndl * inversesqrt(d2);
+	rankW = p.mask.z > 0.5 ? (falloff > 0.0 ? falloff + 1e-3 : 0.0) : lightW;
 }
 
 void main() {
@@ -175,33 +188,84 @@ void main() {
 #define LAMP_CONTACT(lampPos) rtContactShadow(position, normal, normalize((lampPos) - position), length((lampPos) - position), viewZ, \
 		p.forward, p.right.xyz, p.up.xyz, p.origin.xyz, p.jitter.xy, p.size.xy, p.contact, p.contactGate, contactNoise)
 
-	// One pass over the table: the two strongest lamps, and one weighted reservoir over all the others (a lamp is offered to it
-	// when it fails to enter the top two or is pushed out of it)
+	// One pass over the table: the two strongest lamps, and one irradiance-weighted reservoir over all the others
 	state = uint(hash12(vec2(pixel)) * 16777216.0) ^ (uint(p.many2.x) * 2654435761u);
 	int best0 = -1, best1 = -1, chosen = -1;
-	float weight0 = 0.0, weight1 = 0.0, restSum = 0.0;
+	float weight0 = 0.0, weight1 = 0.0, light0 = 0.0, light1 = 0.0, restSum = 0.0;
 	if (valid) {
 		for (int s = 0; s < count; s++) {
-			float w = lampWeight(s, origin, normal);
+			float w, lw;
+			lampWeights(s, origin, normal, w, lw);
 			if (!(w > 0.0)) continue;
 			int pushed = s;
-			float pushedWeight = w;
+			float pushedLight = lw;
 			if (w > weight1) {
-				pushed = best1; pushedWeight = weight1;
-				if (w > weight0) { best1 = best0; weight1 = weight0; best0 = s; weight0 = w; }
-				else { best1 = s; weight1 = w; }
+				pushed = best1; pushedLight = light1;
+				if (w > weight0) { best1 = best0; weight1 = weight0; light1 = light0; best0 = s; weight0 = w; light0 = lw; }
+				else { best1 = s; weight1 = w; light1 = lw; }
 			}
-			if (pushed < 0) continue;
-			restSum += pushedWeight;
-			if (random01() < pushedWeight / restSum) chosen = pushed;
+			if (pushed < 0 || !(pushedLight > 0.0)) continue;
+			restSum += pushedLight;
+			if (random01() < pushedLight / restSum) chosen = pushed;
 		}
 	}
 	bool hasRest = valid && restSum > 0.0 && chosen >= 0;
 
-	// This frame's job: 0 V0, 1 V1, 2 R, in turn over a 3 x 3; an empty job falls back to the one below
+	// Reproject temporal history BEFORE choosing this frame's ray job via 2x2 depth-aware bilateral gather.
+	float h0 = 1.0, h1 = 1.0, hR = 1.0, n0 = 0.0, n1 = 0.0, nR = 0.0;
+	float recent = 0.0;
+	if (valid && best0 >= 0 && p.many.w > 0.5) {
+		vec3 was = position;
+		if (p.many2.w > 0.5) was -= imageLoad(motionImage, pixel).xyz;
+		vec4 clip = p.reproject[0] * was.x + p.reproject[1] * was.y + p.reproject[2] * was.z + p.reproject[3];
+		if (clip.w > 1.0) {
+			vec2 prevUv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+			vec2 prevPos = prevUv * p.rect.xy - 0.5;
+			ivec2 base = ivec2(floor(prevPos));
+			vec2 frac = clamp(prevPos - vec2(base), 0.0, 1.0);
+			float h0Sum = 0.0, n0Sum = 0.0, w0 = 0.0;
+			float h1Sum = 0.0, n1Sum = 0.0, w1 = 0.0;
+			float hRSum = 0.0, nRSum = 0.0, wR = 0.0;
+			float recentMax = 0.0;
+			const int maxX = min(int(p.size.x), max(int(p.rect.x + 0.5), 1));
+			const int maxY = min(int(p.size.y), max(int(p.rect.y + 0.5), 1));
+			for (int dy = 0; dy <= 1; dy++) {
+				for (int dx = 0; dx <= 1; dx++) {
+					ivec2 q = base + ivec2(dx, dy);
+					if (q.x < 0 || q.y < 0 || q.x >= maxX || q.y >= maxY) continue;
+					vec4 ha = imageLoad(historyIn, q), hb = imageLoad(historyIdsIn, q);
+					if (!(ha.w > 0.0) || abs(ha.w - clip.w) > p.many2.y * clip.w) continue;
+					float bw = max((dx == 0 ? 1.0 - frac.x : frac.x) * (dy == 0 ? 1.0 - frac.y : frac.y), 0.05);
+					int id0 = int(hb.x + 0.5), id1 = int(hb.y + 0.5);
+					float c1 = floor(hb.z / 32.0 + 0.01), c0 = hb.z - 32.0 * c1;
+					if (id0 == best0 && c0 > 0.5) { h0Sum += ha.x * bw; n0Sum += c0 * bw; w0 += bw; }
+					else if (id1 == best0 && c1 > 0.5) { h0Sum += ha.y * bw; n0Sum += c1 * bw; w0 += bw; }
+					if (best1 >= 0) {
+						if (id1 == best1 && c1 > 0.5) { h1Sum += ha.y * bw; n1Sum += c1 * bw; w1 += bw; }
+						else if (id0 == best1 && c0 > 0.5) { h1Sum += ha.x * bw; n1Sum += c0 * bw; w1 += bw; }
+					}
+					float wasRecent = floor(hb.w / 64.0 + 0.01);
+					recentMax = max(recentMax, wasRecent);
+					float cR = hb.w - 64.0 * wasRecent;
+					if (hasRest && cR > 0.5) { hRSum += ha.z * bw; nRSum += cR * bw; wR += bw; }
+				}
+			}
+			if (w0 > 1.0e-4) { h0 = h0Sum / w0; n0 = n0Sum / w0; }
+			if (w1 > 1.0e-4) { h1 = h1Sum / w1; n1 = n1Sum / w1; }
+			if (wR > 1.0e-4) { hR = hRSum / wR; nR = nRSum / wR; }
+			recent = max(recent, recentMax - 1.0);
+		}
+	}
+
+	// This frame's job: disoccluded / newly-swapped lamps trace immediately; steady pixels cycle V0, V1, R over 3x3
 	int job = (pixel.x + 2 * pixel.y + int(p.many2.x)) % 3;
 	if (job == 2 && !hasRest) job = 1;
 	if (job == 1 && best1 < 0) job = 0;
+	if (valid) {
+		if (best0 >= 0 && n0 < 0.5) job = 0;
+		else if (best1 >= 0 && n1 < 0.5) job = 1;
+		else if (hasRest && nR < 0.5) job = 2;
+	}
 	int target = !valid || best0 < 0 ? -1 : job == 0 ? best0 : job == 1 ? best1 : chosen;
 	float v = 1.0;
 	if (target >= 0) {
@@ -230,17 +294,24 @@ void main() {
 	groupRest[local] = target >= 0 && job == 2 ? 1.0 : 0.0;
 	groupZ[local] = viewZ;
 	groupN[local] = normal;
-	groupPeople[local] = peopleBlock ? 1.0 : 0.0;
+	// Tag moving-actor occlusion by channel (1 = primary V0/V1, 2 = R) so an unrelated distant R ray hitting an NPC
+	// never crushes primary lamps' 24-frame temporal history into boiling 2-frame noise.
+	groupPeople[local] = peopleBlock ? (job == 2 ? 2.0 : 1.0) : 0.0;
 	barrier();
-	bool peopleNear = false;   // (2026-11-07) people's shadow at or next to this pixel this frame (the 3 x 3 inside the group)
+	bool peopleNearPrimary = false, peopleNearR = false;
 	{
 		ivec2 at = ivec2(gl_LocalInvocationID.xy);
 		for (int dy = -1; dy <= 1; dy++)
 			for (int dx = -1; dx <= 1; dx++) {
 				ivec2 q = at + ivec2(dx, dy);
-				if (q.x >= 0 && q.y >= 0 && q.x <= 7 && q.y <= 7 && groupPeople[q.y * 8 + q.x] > 0.5) peopleNear = true;
+				if (q.x >= 0 && q.y >= 0 && q.x <= 7 && q.y <= 7) {
+					float gp = groupPeople[q.y * 8 + q.x];
+					if (gp > 0.5 && gp < 1.5) peopleNearPrimary = true;
+					else if (gp > 1.5) peopleNearR = true;
+				}
 			}
 	}
+	if (peopleNearPrimary) recent = 8.0;
 	float sum0 = 0.0, tot0 = 0.0, sum1 = 0.0, tot1 = 0.0, sumR = 0.0, totR = 0.0;
 	int radius = clamp(int(p.many.z), 0, 2);
 	if (valid && best0 >= 0) {
@@ -261,43 +332,23 @@ void main() {
 			}
 	}
 
-	// Temporal reuse: the point's place in the previous trace (the camera's reprojection, less the surface's own move)
-	float h0 = 1.0, h1 = 1.0, hR = 1.0, n0 = 0.0, n1 = 0.0, nR = 0.0;
-	// (2026-11-07) people's shadow here now or in the last 8 frames (counting down, kept as nR + 64 x recent in the ids history's w):
-	// V0, V1 and R keep at most MovingCasterHistory (rect.z) frames there (up to 31 otherwise: a person's moving shadow smeared)
-	float recent = peopleNear ? 8.0 : 0.0;
-	if (valid && best0 >= 0 && p.many.w > 0.5) {
-		vec3 was = position;
-		if (p.many2.w > 0.5) was -= imageLoad(motionImage, pixel).xyz;
-		vec4 clip = p.reproject[0] * was.x + p.reproject[1] * was.y + p.reproject[2] * was.z + p.reproject[3];
-		if (clip.w > 1.0) {
-			vec2 prevUv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
-			ivec2 prev = ivec2(floor(prevUv * p.rect.xy));   // (2026-11-04) the full size: prevUv is already in the rect's part
-			if (all(greaterThanEqual(prev, ivec2(0))) && prev.x < int(p.size.x) && prev.y < int(p.size.y)) {
-				vec4 ha = imageLoad(historyIn, prev), hb = imageLoad(historyIdsIn, prev);
-				if (abs(ha.w - clip.w) <= p.many2.y * clip.w) {
-					int id0 = int(hb.x + 0.5), id1 = int(hb.y + 0.5);
-					float c1 = floor(hb.z / 32.0 + 0.01), c0 = hb.z - 32.0 * c1;
-					if (id0 == best0) { h0 = ha.x; n0 = c0; } else if (id1 == best0) { h0 = ha.y; n0 = c1; }
-					if (best1 >= 0) { if (id1 == best1) { h1 = ha.y; n1 = c1; } else if (id0 == best1) { h1 = ha.x; n1 = c0; } }
-					float wasRecent = floor(hb.w / 64.0 + 0.01);
-					recent = max(recent, wasRecent - 1.0);
-					if (hasRest) { hR = ha.z; nR = hb.w - 64.0 * wasRecent; }
-				}
-			}
-		}
-	}
 	float cap = clamp(p.many.y, 1.0, 31.0);
-	if (recent > 0.5 && p.rect.z > 0.5) { cap = min(cap, p.rect.z); n0 = min(n0, cap); n1 = min(n1, cap); nR = min(nR, cap); }
-	if (tot0 > 0.0) { n0 = min(n0 + 1.0, cap); h0 = mix(h0, sum0 / tot0, 1.0 / n0); }
-	if (tot1 > 0.0) { n1 = min(n1 + 1.0, cap); h1 = mix(h1, sum1 / tot1, 1.0 / n1); }
-	if (totR > 0.0) { nR = min(nR + 1.0, cap); hR = mix(hR, sumR / totR, 1.0 / nR); }
+	float capPrimary = (recent > 0.5 && p.rect.z > 0.5) ? min(cap, p.rect.z) : cap;
+	float capR = ((peopleNearR || recent > 0.5) && p.rect.z > 0.5) ? min(cap, p.rect.z) : cap;
+	n0 = min(n0, capPrimary); n1 = min(n1, capPrimary); nR = min(nR, capR);
+	if (tot0 > 0.0) { n0 = min(n0 + 1.0, capPrimary); h0 = mix(h0, sum0 / tot0, 1.0 / max(n0, 1.0)); }
+	if (tot1 > 0.0) { n1 = min(n1 + 1.0, capPrimary); h1 = mix(h1, sum1 / tot1, 1.0 / max(n1, 1.0)); }
+	if (totR > 0.0) { nR = min(nR + 1.0, capR);       hR = mix(hR, sumR / totR, 1.0 / max(nR, 1.0)); }
 	if (best0 < 0) n0 = 0.0;
 	if (best1 < 0) n1 = 0.0;
 	if (!hasRest) nR = 0.0;
 	if (inside) {
+		float n0Pack = clamp(floor(n0 + 0.5), 0.0, 31.0);
+		float n1Pack = clamp(floor(n1 + 0.5), 0.0, 31.0);
+		float nRPack = clamp(floor(nR + 0.5), 0.0, 31.0);
+		float recPack = clamp(floor(recent + 0.5), 0.0, 8.0);
 		imageStore(historyOut, pixel, vec4(h0, h1, hR, valid ? viewZ : 0.0));
-		imageStore(historyIdsOut, pixel, vec4(best0 >= 0 ? float(best0) : 255.0, best1 >= 0 ? float(best1) : 255.0, n0 + 32.0 * n1, nR + 64.0 * recent));
+		imageStore(historyIdsOut, pixel, vec4(best0 >= 0 ? float(best0) : 255.0, best1 >= 0 ? float(best1) : 255.0, n0Pack + 32.0 * n1Pack, nRPack + 64.0 * recPack));
 	}
 
 	if (!inside) return;

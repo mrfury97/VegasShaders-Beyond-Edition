@@ -269,7 +269,7 @@ float PbrV2MicroRough(float baseRough, float pixelCav, float albLum, float metal
 }
 
 void EvalIntIblAt(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float metal, float cavityAo, float reflKeep, float localSurfLum, float albLum, out float indirectMul, out vec3 indirectAdd) {
-    if (metal <= 0.01 && rough >= 0.85 && p.clearcoat <= 0.0) {
+    if (metal <= 0.01 && rough >= 0.72 && p.clearcoat <= 0.0) {
         indirectMul = 1.0;
         indirectAdd = vec3(0.0);
         return;
@@ -280,12 +280,13 @@ void EvalIntIblAt(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float meta
     const vec3 dielEnv = cellAmb * hemi;
     const vec3 dirColor = HasFlag(kFlagInteriorDirLight) ? LinColor(cb.intDirColor.rgb) : vec3(0.0);
     const float metalCubeW = smoothstep(0.35, 0.85, metal);
-    const vec3 metalFallback = max(cellAmb * 1.05 + dirColor * 0.12, vec3(0.0005)) * hemi;
+    // No synthetic non-zero floor: in pitch-black interiors (cellAmb == 0, no direct light), concrete/metal must stay dark.
+    const vec3 metalFallback = (cellAmb * 1.05 + dirColor * 0.12) * hemi;
     const vec3 fallbackEnv = mix(dielEnv, metalFallback, metalCubeW);
     const float ambLum = luma(cellAmb);
     vec3 envRad = fallbackEnv;
     if (cb.pbrIbl.x > 0.001) {
-        const float localLum = mix(ambLum, max(ambLum * 1.35 + luma(dirColor) * 0.16, 0.003), metalCubeW);
+        const float localLum = mix(ambLum, ambLum * 1.35 + luma(dirColor) * 0.16, metalCubeW);
         const float lod = PbrV2CubeLod(rough, cb.pbrIbl.y, cb.pbrIbl.w);
         const vec4 sharpC = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), R, lod);
         const vec4 coarseC = sharpC.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), R, min(lod + 2.0, cb.pbrIbl.y)) : sharpC;
@@ -297,7 +298,7 @@ void EvalIntIblAt(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float meta
         const float cLod = PbrV2CubeLod(0.06, cb.pbrIbl.y, cb.pbrIbl.w);
         const vec4 cSharp = textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, cLod);
         const vec4 cCoarse = cSharp.a < 0.996 ? textureLod(samplerCube(t_envCube, NVR_SAMPLER(pc.mipSampler)), Rc, min(cLod + 2.0, cb.pbrIbl.y)) : cSharp;
-        const float coatLum = max(ambLum * 1.35 + luma(dirColor) * 0.16, 0.003);
+        const float coatLum = ambLum * 1.35 + luma(dirColor) * 0.16;
         coatEnvRad = PbrV2MatchEnvCube(fallbackEnv, cSharp, cCoarse, cb.pbrIbl.x, coatLum, cb.pbrIbl.w, 1.0);
     }
     const float aoScale = max(cb.pbrData.x, 0.0);
@@ -306,15 +307,18 @@ void EvalIntIblAt(PbrV2Pixel p, vec3 N, vec3 Nw, vec3 V, float rough, float meta
     const vec3 envSpecIbl = PbrV2IblEnvSpec(p, rough);
     const float envLum = max(luma(envRad), 1.0e-5);
     const float localIrrLum = localSurfLum / clamp(albLum / 0.35, 0.12, 1.0);
+    // Gate room-wide cubemap IBL tightly by actual local surface illumination so unlit cave corners never glow.
+    const float darkGate = smoothstep(0.0005, 0.015, localSurfLum + ambLum * 0.35);
     const float surfOcc = clamp(mix(localIrrLum, localSurfLum, metalCubeW) / max(envLum * 0.35, 1.0e-5), 0.0, 1.0);
     const float cavOcc = smoothstep(0.50, 1.05, cavityAo);
-    const float polishedMetal = smoothstep(0.36, 0.12, rough) * smoothstep(0.35, 0.75, metal);
-    const float metalGloss = mix(smoothstep(0.72, 0.22, rough), 1.0, polishedMetal);
-    const float metalOcc = mix(mix(0.28, 0.55, polishedMetal), 1.0, surfOcc) * mix(0.45, 1.0, cavOcc);
+    const float polishedMetal = smoothstep(0.34, 0.12, rough) * smoothstep(0.45, 0.80, metal);
+    const float metalGloss = mix(smoothstep(0.68, 0.20, rough), 1.0, polishedMetal);
+    const float metalDark = mix(darkGate, mix(0.14, 1.0, darkGate), polishedMetal);
+    const float metalOcc = mix(mix(0.04, 0.18, polishedMetal), 1.0, surfOcc) * metalDark * mix(0.45, 1.0, cavOcc);
     const float metalScale = cb.pbrIbl.z * reflKeep * metalGloss * metalOcc;
-    const float dielGloss = smoothstep(0.85, 0.18, rough);
+    const float dielGloss = smoothstep(0.68, 0.18, rough);
     const float dielOcc = clamp(localIrrLum / max(envLum * 0.35, 1.0e-5), 0.0, 1.0);
-    const float dielScale = cb.pbrAmb.w * reflKeep * dielGloss * mix(0.35, 0.85, dielOcc) * mix(0.45, 1.0, cavOcc);
+    const float dielScale = cb.pbrAmb.w * reflKeep * dielGloss * mix(0.02, 0.80, dielOcc) * darkGate * mix(0.45, 1.0, cavOcc);
     indirectMul = mix(1.0, clamp(1.0 - luma(envSpecIbl) * dielScale, 0.0, 1.0), 1.0 - metal);
     indirectAdd = PbrV2EvalIblSpec(p, N, Nw, V, rough, metal, ao, envRad, metalScale, dielScale, coatEnvRad, PbrHorizonOcc(reflect(-V, Nw), Nw));
 }
@@ -856,7 +860,9 @@ float PointShadowCube(vec4 tile, vec4 light, float fade, vec3 surfacePos, float 
             return PointShadowDone(1.0, rayLit, fade);
         }
         if (cb.rtParams.x > 0.0 && rtSlot >= 0.0) {
-            rayLit = PointShadowTraced(rtSlot, surfacePos + normal * precPush);
+            // Use un-pushed surfacePos for screen-space RT lookup so PrecisionBias doesn't shift grazing surfaces
+            // off their traced texel/viewZ and flicker back to stale cube maps.
+            rayLit = PointShadowTraced(rtSlot, surfacePos);
             if (cb.rtParams.x < 1.5 && rayLit >= 0.0 && cb.rtParams.w < 0.5)
                 return mix(1.0, rayLit, cb.psParams.x * abs(fade));
         }
@@ -971,7 +977,7 @@ float DLShadow(int lampIdx, vec3 surfacePos, float precPush, vec3 smoothFacingN,
         rtId = texelFetch(t_lampTable, ivec2(lampIdx, tileRow + 1), 0).y;
         if (cb.dlDebug.x > 7.5) {
             if (rtId < 0.0) return sTile.z > 0.0 ? 0.25 : 0.05;
-            const float t = PointShadowTraced(rtId, surfacePos + smoothFacingN * precPush);
+            const float t = PointShadowTraced(rtId, surfacePos);
             return t >= 0.0 ? 0.5 + 0.5 * t : t > -1.5 ? 0.15 : t < -3.5 ? 0.35 : 0.45;
         }
     }
@@ -1313,7 +1319,10 @@ void main() {
     // its soft shadows use; 5 units, about 7 cm, when that is off), so its highlight is a small disc, not a point.
     // Non-SPECULAR vanilla meshes receive physical rough-dielectric shading instead of zero-specular Lambert.
     const bool hasSpecBit = !v2 || floor(mat4v.r + 0.01) >= 15.5;
-    const float baseV2Rough = clamp((hasSpecBit ? rawRough : PbrV2MatteRough(rawRough)) * roughScale, 0.04, 1.0);
+    // Indoors, don't let RoughnessScale < 1.0 shrink unauthored non-specular matte meshes below PbrV2MatteRough.
+    const float baseV2Rough = hasSpecBit
+        ? clamp(rawRough * roughScale, 0.04, 1.0)
+        : clamp(PbrV2MatteRough(rawRough) * (inIntScene ? max(roughScale, 1.0) : roughScale), 0.04, 1.0);
     const float v2Rough = (!isLand && !isDeferredSkin)
         ? PbrV2MicroRough(baseV2Rough, pixelCav, luma(albedo4.rgb), metal, hasSpecBit)
         : baseV2Rough;

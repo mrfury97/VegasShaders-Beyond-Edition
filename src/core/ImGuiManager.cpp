@@ -240,6 +240,20 @@ static void BringCursorIntoWindow() {
 	::SetCursorPos(centre.x, centre.y);
 }
 
+static void ClipCursorToGameWindow() {
+	if (StudioVirtualInputActive()) return;
+	HWND win = (TheRenderManager && TheRenderManager->m_kWndFocus) ? TheRenderManager->m_kWndFocus : gOverlay.window;
+	if (!win || !IsWindow(win) || GetForegroundWindow() != win) return;
+	RECT cr = {};
+	if (GetClientRect(win, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+		POINT tl = { cr.left, cr.top }, br = { cr.right, cr.bottom };
+		ClientToScreen(win, &tl);
+		ClientToScreen(win, &br);
+		RECT clip = { tl.x, tl.y, br.x, br.y };
+		ClipCursor(&clip);
+	}
+}
+
 static void SetOverlayVisible(bool visible) {
 	if (ImGuiManager::IsVisible() == visible) return;
 	ImGuiManager::SetVisible(visible);
@@ -250,13 +264,17 @@ static void SetOverlayVisible(bool visible) {
 		MaterialEditor::OnOverlayClosed();
 		SetGameInputBlocked(false);
 		io.MouseDrawCursor = false;
+		BringCursorIntoWindow();
+		ClipCursorToGameWindow();
 		return;
 	}
 	gMenu.sessionValues.clear();
 	for (int vk = 0; vk < 256; vk++)	// keys already down when the menu opens are not presses
 		gMenu.keyWas[vk] = KeyHeld(vk) ? 0x80 : 0;
 	HookMouseOnce();
-	ClipCursor(nullptr);
+	// Clip to the game window client rect (not nullptr) so the cursor can reach the full menu
+	// without escaping onto a secondary monitor.
+	ClipCursorToGameWindow();
 	SetGameInputBlocked(true);
 	io.MouseDrawCursor = true;
 	io.ClearInputKeys();

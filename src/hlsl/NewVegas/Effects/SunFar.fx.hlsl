@@ -213,8 +213,8 @@ bool OnWater(float3 world, float3 normal, float depth) {
 // so dry ground crossing TESR_WaterSettings.x is never skipped as water. Mode: 0 fallback height, 1 no water drawn, 2 mask on s14, 3 mask on s12.
 bool IsWaterPixel(float2 uv, float3 world, float3 normal, float depth) {
 	float mode = TESR_SunFarJitter.w;
-	if (mode > 2.5f) return tex2Dlod(NVR_CloudBlend3, float4(uv, 0.0f, 0.0f)).g > 0.45f;
-	if (mode > 1.5f) return tex2Dlod(NVR_WaterDepth, float4(uv, 0.0f, 0.0f)).g > 0.45f;
+	if (mode > 2.5f) return tex2Dlod(NVR_CloudBlend3, float4(uv, 0.0f, 0.0f)).g > 0.45f && OnWater(world, normal, depth);
+	if (mode > 1.5f) return tex2Dlod(NVR_WaterDepth, float4(uv, 0.0f, 0.0f)).g > 0.45f && OnWater(world, normal, depth);
 	if (mode > 0.5f) return false;
 	return OnWater(world, normal, depth);
 }

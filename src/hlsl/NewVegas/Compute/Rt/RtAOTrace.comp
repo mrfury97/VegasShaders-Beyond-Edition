@@ -782,10 +782,25 @@ void ReuseGI(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool giTile, 
     vec3 chosen = history.a > 0.0 ? history.rgb / history.a : vec3(0.0);
     float weightSum = Luma(chosen) * history.a * historyM, m = historyM;
 
-    // (2026-10-30) GISpatial: ReSTIR's spatial step, from last frame's reservoirs: up to 4 neighbours (random, 3-12 texels round the
-    // reprojected point, turned each frame) whose surface matches (depth 5 %, normal ~18 deg) join with their weight sums, each M at
-    // most cap / 2. No visibility test and no Jacobian (a neighbour's sample is taken as light arriving here too): fine across a
-    // floor or a wall, can leak a little across contact shadows (that is what the depth / normal tests and the short radius limit).
+    // The first frame of a reservoir (cap 0: no history at all) traces everywhere.
+    if (giTile || cap < 0.5) {
+        float frame = cb.origin.w;
+        vec3 light = bounce.rgb;   // (2026-11-16 rt-ao-compile: GIBounce, drawn by the main as it was here)
+        float w = Luma(light);
+        weightSum += w;
+        m += 1.0;
+        if ((decorrelate ? Decide(texel, 131u, frame, 0.3247180) : fract(Ign(vec2(texel) + 131.0) + frame * 0.7548777)) * weightSum < w) chosen = light;
+    }
+    // Store ONLY the temporal + canonical reservoir in curA/curB (never feed spatially-borrowed
+    // samples back into next frame's temporal history, which caused bright patches to drift across walls & grass).
+    const float tTarget = Luma(chosen);
+    float tW = m > 0.0 && tTarget > 0.0 ? min(weightSum / (m * tTarget), 3.0) : 0.0;
+    if (isnan(tW) || isinf(tW)) tW = 0.0;
+    const float tM = cap > 0.5 ? min(m, cap) : m;
+    imageStore(curA, texel, vec4(chosen * tW, tW));
+    imageStore(curB, texel, vec4(tM, viewZ, OctEncode(n)));
+
+    // (2026-10-30) GISpatial: read-only spatial reuse for giOut (does not mutate temporal curA/curB).
     if (spatial > 0 && qt.x >= 0 && v.z > 1.0) {
         float frame = cb.origin.w;
         float spin = 6.2831853 * (decorrelate ? Decide(texel, 211u, frame, 0.1415927) : fract(Ign(vec2(texel) + 211.0) + frame * 0.618034));
@@ -800,30 +815,18 @@ void ReuseGI(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool giTile, 
             if (!(h.a > 0.0) || any(isnan(h.rgb)) || any(isinf(h.rgb))) continue;
             vec3 l = h.rgb / h.a;
             float mk = min(b.x, max(cap * 0.5, 1.0)) * spread;   // (2026-11-08 rtgi-ghost: GIReuseSpread too)
-            float w = Luma(l) * h.a * mk;
+            float w = Luma(l) * min(h.a, 3.0) * mk;
             weightSum += w;
             m += mk;
             if ((decorrelate ? Decide(texel, 257u + 31u * uint(k), frame, 0.4142136) : fract(Ign(vec2(texel) + 257.0 + 31.0 * float(k)) + frame * 0.7548777)) * weightSum < w) chosen = l;
         }
     }
-
-    // The first frame of a reservoir (cap 0: no history at all) traces everywhere.
-    if (giTile || cap < 0.5) {
-        float frame = cb.origin.w;
-        vec3 light = bounce.rgb;   // (2026-11-16 rt-ao-compile: GIBounce, drawn by the main as it was here)
-        float w = Luma(light);
-        weightSum += w;
-        m += 1.0;
-        if ((decorrelate ? Decide(texel, 131u, frame, 0.3247180) : fract(Ign(vec2(texel) + 131.0) + frame * 0.7548777)) * weightSum < w) chosen = light;
-    }
     float target = Luma(chosen);
-    float W = m > 0.0 && target > 0.0 ? weightSum / (m * target) : 0.0;
-    imageStore(curA, texel, vec4(chosen * W, W));
-    imageStore(curB, texel, vec4(m, viewZ, OctEncode(n)));
+    float W = m > 0.0 && target > 0.0 ? min(weightSum / (m * target), 3.0) : 0.0;
 #ifdef RT_GI_PASS
-    imageStore(giOut, texel, vec4(chosen * W + glow, 1.0));
+    imageStore(giOut, texel, vec4(Clamped(chosen * W) + glow, 1.0));
 #else
-    imageStore(giOut, texel, vec4(chosen * W, 1.0));
+    imageStore(giOut, texel, vec4(Clamped(chosen * W), 1.0));
 #endif
 }
 
@@ -858,7 +861,7 @@ float GIJacobian(GISample s, vec3 xFrom, vec3 xTo) {
     float distOtherSq = dot(a, a), distHereSq = dot(b, b);
     float cosOther = max(dot(s.n2, a) * inversesqrt(max(distOtherSq, 1.0e-8)), 0.0);
     float cosHere = max(dot(s.n2, b) * inversesqrt(max(distHereSq, 1.0e-8)), 0.0);
-    return clamp((cosHere * distOtherSq) / max(cosOther * distHereSq, 1.0e-4), 0.0, 4.0);
+    return clamp((cosHere * distOtherSq) / max(cosOther * distHereSq, 1.0e-4), 0.0, 2.0);
 }
 // Last frame's reservoir at texel `at` (b: its B texel): its surface point xq and its sample, both in THIS frame's camera-relative space (prevToWorld:
 // last frame's view -> scene directions, move: this frame's camera minus last frame's). False: nothing usable.
@@ -922,7 +925,7 @@ void ReuseGIPoints(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool gi
                 if (!same) hm = 0.0;
             }
             if (hm > 0.0) {
-                float w = GITarget(s, p, n) * min(W, 10.0) * hm;
+                float w = GITarget(s, p, n) * min(W, 3.0) * hm;
                 wSum += w;
                 m += hm;
                 if (w > 0.0) sel = s;
@@ -943,11 +946,23 @@ void ReuseGIPoints(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool gi
         m += 1.0;
         if (w > 0.0 && Decide(texel, 131u, frame, 0.3247180) * wSum < w) sel = s;
     }
-    // Save post-temporal/canonical reservoir before spatial neighbor reuse so an occluded spatial pick restores it instead of black-holing W = 0.
+    // Save post-temporal/canonical reservoir BEFORE spatial reuse: curA/curB MUST ONLY store the temporal+canonical
+    // reservoir (Ouyang et al. 2021) so spatially-borrowed bright samples never chain-propagate across frames.
     const GISample savedSel = sel;
     const float savedWSum = wSum, savedM = m;
+    const float savedTarget = GITarget(savedSel, p, n);
+    float savedW = (savedM > 0.0 && savedTarget > 0.0) ? min(savedWSum / (savedM * savedTarget), 3.0) : 0.0;
+    if (isnan(savedW) || isinf(savedW)) savedW = 0.0;
+    const float storeM = cap > 0.5 ? min(savedM, cap) : savedM;
+    const vec3 dSaved = savedSel.x2 - p;
+    const float dlSaved = length(dSaved);
+    const vec3 dirSaved = dSaved / max(dlSaved, 1.0e-3);
+    imageStore(curA, texel, vec4(savedSel.S, savedW));
+    imageStore(curB, texel, vec4(storeM, viewZ, OctEncode(n)));
+    imageStore(curB, texel + ivec2(0, imageSize(curB).y / 2), vec4(OctEncode(dirSaved), savedSel.sky > 0.5 ? 0.0 : dlSaved, GIPackNormal(savedSel.n2)));
+
     bool fromSpatial = false;
-    // spatial: neighbours of last frame's reservoirs round the reprojected point, each weighed by its clamped shift Jacobian [0, 4]
+    // spatial: read-only neighbours of last frame's temporal reservoirs round the reprojected point for giOut smoothing
     if (spatial > 0 && qt.x >= 0 && v.z > 1.0) {
         float spin = 6.2831853 * Decide(texel, 211u, frame, 0.1415927);
         for (int k = 0; k < spatial; k++) {
@@ -962,16 +977,16 @@ void ReuseGIPoints(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool gi
             vec3 xq;
             if (!GILoadPrev(at, b, prevToWorld, move, s, W, xq)) continue;
             float J = GIJacobian(s, xq, p);
-            if (!(J > 0.05)) continue;
+            if (!(J > 0.2 && J < 2.0)) continue;
             float mk = min(b.x, max(cap * 0.5, 1.0)) * spread;
-            float w = GITarget(s, p, n) * min(W, 10.0) * mk * J;
+            float w = GITarget(s, p, n) * min(W, 3.0) * mk * J;
             wSum += w;
             m += mk;
             if (w > 0.0 && Decide(texel, 257u + 31u * uint(k), frame, 0.4142136) * wSum < w) { sel = s; fromSpatial = true; }
         }
     }
     float target = GITarget(sel, p, n);
-    float W = m > 0.0 && target > 0.0 ? min(wSum / (m * target), 10.0) : 0.0;
+    float W = m > 0.0 && target > 0.0 ? min(wSum / (m * target), 3.0) : 0.0;
     vec3 toSample = sel.x2 - start;
     float len = length(toSample);
     if (fromSpatial && W > 0.0 && !Visible(start, toSample / max(len, 1.0e-3), sel.sky > 0.5 ? cb.gi.x : max(len - max(2.0, 0.02 * len), 0.0))) {
@@ -979,20 +994,16 @@ void ReuseGIPoints(ivec2 texel, vec3 p, vec3 n, float viewZ, float bias, bool gi
         wSum = savedWSum;
         m = savedM;
         fromSpatial = false;
-        target = GITarget(sel, p, n);
-        W = m > 0.0 && target > 0.0 ? min(wSum / (m * target), 10.0) : 0.0;
+        W = savedW;
     }
     if (isnan(W) || isinf(W)) W = 0.0;
-    W = min(W, 10.0);
+    W = min(W, 3.0);
     vec3 dsel = sel.x2 - p;
     float dl = length(dsel);
     vec3 dirSel = dsel / max(dl, 1.0e-3);
     float cosSel = dot(n, dirSel);
     cosSel = cosSel > 0.0 ? max(cosSel, 0.05) : 0.0;
-    vec3 estimate = Clamped(sel.S * (cosSel * W), 2.0 * cb.gi2.z);
-    imageStore(curA, texel, vec4(sel.S, W));
-    imageStore(curB, texel, vec4(m, viewZ, OctEncode(n)));
-    imageStore(curB, texel + ivec2(0, imageSize(curB).y / 2), vec4(OctEncode(dirSel), sel.sky > 0.5 ? 0.0 : dl, GIPackNormal(sel.n2)));
+    vec3 estimate = Clamped(sel.S * (cosSel * W), cb.gi2.z);
 #ifdef RT_GI_PASS
     imageStore(giOut, texel, vec4(estimate + glow, 1.0));
 #else

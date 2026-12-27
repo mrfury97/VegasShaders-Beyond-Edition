@@ -433,10 +433,10 @@ void PBRShaders::UpdateConstants() {
 	Constants.Data.x = Settings.Default.VanillaBridgeAmount;	// UNOFFICIAL 2026-11-05 VanillaBridge (Object.hlsl BridgeSetup); was the Metallicness scale, which no shader read
 	Constants.Data.y = weather(&PBRSettings::Roughness);
 	Constants.Data.z = weather(&PBRSettings::LightScale);
-	// AmbientScale keeps its original lookup: the wet side falls back to the Default group's AmbientScale indoors (not Interiors')
+	// Interiors always keep Interiors.AmbientScale even when entering from exterior rain.
 	Constants.Data.w = std::lerp(
 		TheShaderManager->GetTransitionValue(Settings.Default.AmbientScale, Settings.Night.AmbientScale, Settings.Interiors.AmbientScale),
-		TheShaderManager->GetTransitionValue(Settings.Rain.AmbientScale, Settings.NightRain.AmbientScale, Settings.Default.AmbientScale), rainFactor);
+		TheShaderManager->GetTransitionValue(Settings.Rain.AmbientScale, Settings.NightRain.AmbientScale, Settings.Interiors.AmbientScale), rainFactor);
 	if (TheShaderManager->GameState.isExterior && TheShaderManager->Shaders.Sky)
 		Constants.Data.w *= TheShaderManager->Shaders.Sky->physicalSunAmbientMul;
 

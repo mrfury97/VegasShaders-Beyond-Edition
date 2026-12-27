@@ -117,13 +117,15 @@ float SampleSceneViewZ(ivec2 px) {
 }
 
 bool IsStaticOrLand(ivec2 px) {
+    // Reject skinned actors & creatures (t_normals.a > 1.5) even when MaterialSSS sets model 11..14.
+    if (texelFetch(t_normals, px, 0).a > 1.5) return false;
     const vec4 alb = texelFetch(t_albedo, px, 0);
     if (alb.a <= 1.0001) return false;
     const vec4 mat = texelFetch(t_material, px, 0);
     if (mat.r <= 0.5) return false;
     float model = floor(mat.r + 0.01);
     if (model > 15.5) model -= 16.0;
-    return abs(model - 1.0) < 0.5 || abs(model - 4.0) < 0.5;
+    return abs(model - 1.0) < 0.5 || abs(model - 4.0) < 0.5 || (model > 10.5 && model < 14.5);
 }
 
 void main() {

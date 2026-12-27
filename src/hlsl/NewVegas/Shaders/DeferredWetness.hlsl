@@ -262,10 +262,10 @@ PS_OUT main(PS_IN IN) {
     [branch] if (wetPx > 0.5f) {
     const float keep = FDLightFreeKeep(albedo.a);
     const float model = FDModel(m.r);
-    DWPuddleLevelMul = land > 0.5f || (DW_Ctrl.y > 0.5f && abs(model - 2.0f) > 0.5f && abs(model - 5.0f) > 0.5f && abs(model - 8.0f) > 0.5f) ? 1.0f : 0.0f;
-    // the land's layers' height; objects none (theirs came from the colour texture's detail, ObjectPuddles only: not carried, the noise field
-    // alone shapes their standing water)
-    const float height = land > 0.5f ? saturate((m.r - 4.0f) / DW_HEIGHT_SCALE) : -1.0f;
+    const float objMetal = land > 0.5f ? 0.0f : saturate((m.r - floor(m.r + 0.004f)) / 0.484375f);
+    // Metals (cars, guardrails, signs, steel plates) get wet rain sheen but do not accumulate standing puddles.
+    const float metalDrain = 1.0f - smoothstep(0.25f, 0.65f, objMetal);
+    DWPuddleLevelMul = land > 0.5f ? 1.0f : ((DW_Ctrl.y > 0.5f && abs(model - 2.0f) > 0.5f && abs(model - 5.0f) > 0.5f && abs(model - 8.0f) > 0.5f) ? metalDrain : 0.0f);
 
     // The position, as DeferredSun.hlsl (DS_DEPTH_AGREE): the exact linear view z where it agrees with COLOR3's half-float distance; where the
     // depth copy holds something nearer (hair, anything drawn after without a G-buffer) the G-buffer's own distance, and the frame stays as it is.
@@ -287,19 +287,33 @@ PS_OUT main(PS_IN IN) {
     const bool bumped = abs(m.g) <= 1.001f;
     const float3 Nb = bumped ? ShadowDecodeNormal(m.ga) : smoothN;
 
-    Wetness wet = GetWetness(P, geoN, land > 0.5f ? Nb : geoN, height);
-    // the albedo, as the forward templates darken it before any light sees it: porosity 1 on the land, 1 - sqrt(metal) on objects (metals
-    // darken less: ObjectTemplate.hlsl's METAL path; the others wrote metal 0)
-    const float porosity = land > 0.5f ? 1.0f : 1.0f - sqrt(saturate((m.r - floor(m.r + 0.004f)) / 0.484375f));
+    // Differentiate Terrain vs Static Roads / Concrete PBR objects:
+    // Terrain uses its blended heightmap; paved roads/concrete derive micro-relief from albedo cracks,
+    // normal-map micro-bumps, and fine asphalt aggregate grain so puddles hug worn surfaces.
+    float height = land > 0.5f ? saturate((m.r - 4.0f) / DW_HEIGHT_SCALE) : -1.0f;
+#ifdef PUDDLES_COMPILED
+    if (land < 0.5f && DWPuddleLevelMul > 0.01f) {
+        const float lumRoad = pow(max(saturate(luma(albedo.rgb)), 1.0e-5f), 0.45f);
+        const float bumpDev = bumped ? saturate((1.0f - saturate(dot(Nb, geoN))) * 4.5f) : 0.15f;
+        const float2 wRoad = TESR_WetnessCamera.xy + P.xy;
+        const float grain = PuddleValueNoise(wRoad * 0.065f) * 0.6f + PuddleValueNoise(wRoad * 0.19f + 11.3f) * 0.4f;
+        height = saturate(0.50f + (lumRoad - 0.46f) * 0.45f + (bumpDev - 0.15f) * 0.35f + (grain - 0.5f) * 0.38f);
+    }
+#endif
+
+    Wetness wet = GetWetness(P, geoN, land > 0.5f ? Nb : (bumped ? Nb : geoN), height);
+    // the albedo, as the forward templates darken it before any light sees it: porosity 1 on the land, 1 - sqrt(metal) on objects
+    const float porosity = land > 0.5f ? 1.0f : 1.0f - sqrt(objMetal);
     float3 wetAlbedo = WetAlbedo(albedo.rgb, wet.darkening, porosity);
 #ifdef PUDDLES_COMPILED
     // standing water hides the normal map (TerrainTemplate.hlsl: combinedNormal toward the tangent frame's z, the smooth normal)
     const float3 Nf = normalize(lerp(Nb, smoothN, wet.flatten));
     if (bumped) { const float2 e = ShadowEncodeNormal(Nf); o.material.g = e.x; o.material.a = e.y; }
-    wetAlbedo *= PuddleWaterAbsorption(wet.flatten, wet.murk);	// (2026-12-01 PBR puddles: depth-driven Beer-Lambert absorption instead of flat x0.4 crush)
-    // floating debris and the standing water's murk: the land's only (the forward objects have neither)
+    // Paved roads/concrete hold clearer rainwater than muddy terrain dirt (0.30x murk on non-land paved surfaces).
+    const float murk = land > 0.5f ? wet.murk : wet.murk * 0.30f;
+    wetAlbedo *= PuddleWaterAbsorption(wet.flatten, murk);	// (2026-12-01 PBR puddles: depth-driven Beer-Lambert absorption instead of flat x0.4 crush)
+    // floating debris on terrain dirt/mud puddles only
     if (land > 0.5f) wetAlbedo = lerp(wetAlbedo, wet.debris.rgb, wet.debris.a);
-    const float murk = land > 0.5f ? wet.murk : 0.0f;
     #define DW_MURK_TINT PuddleMurkTint(murk)
 #else
     const float murk = 0.0f;

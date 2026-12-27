@@ -5233,10 +5233,13 @@ namespace {
 	void FormatFallbackReasons(const unsigned reasons[FbReasonCount], char* buf, size_t bufSize) {
 		if (!buf || !bufSize) return;
 		buf[0] = '\0';
-		int pos = 0;
-		for (unsigned i = 0; i < FbReasonCount && pos < (int)bufSize - 24; i++) {
+		size_t pos = 0;
+		for (unsigned i = 0; i < FbReasonCount && pos + 1 < bufSize; i++) {
 			if (reasons[i]) {
-				pos += sprintf_s(buf + pos, bufSize - (size_t)pos, "%s%s=%u", pos ? " " : "", FallbackReasonNames[i], reasons[i]);
+				const int n = snprintf(buf + pos, bufSize - pos, "%s%s=%u", pos ? " " : "", FallbackReasonNames[i], reasons[i]);
+				if (n <= 0) break;
+				pos += (size_t)n;
+				if (pos >= bufSize) { pos = bufSize - 1; break; }
 			}
 		}
 	}
@@ -5244,20 +5247,28 @@ namespace {
 	void FormatFlagBits(const unsigned fl0Bits[32], const unsigned fl1Bits[32], char* buf, size_t bufSize) {
 		if (!buf || !bufSize) return;
 		buf[0] = '\0';
-		int pos = 0;
+		size_t pos = 0;
+		auto appendFmt = [&](const char* fmt, auto... args) -> bool {
+			if (pos + 1 >= bufSize) return false;
+			const int n = snprintf(buf + pos, bufSize - pos, fmt, args...);
+			if (n <= 0) return false;
+			pos += (size_t)n;
+			if (pos >= bufSize) { pos = bufSize - 1; return false; }
+			return true;
+		};
 		auto appendGroup = [&](const char* name, const unsigned bits[32]) {
 			bool any = false;
 			for (int b = 0; b < 32; b++) if (bits[b]) { any = true; break; }
-			if (!any || pos >= (int)bufSize - 24) return;
-			pos += sprintf_s(buf + pos, bufSize - (size_t)pos, " %s[", name);
+			if (!any || pos + 16 >= bufSize) return;
+			if (!appendFmt(" %s[", name)) return;
 			bool first = true;
-			for (int b = 0; b < 32 && pos < (int)bufSize - 24; b++) {
+			for (int b = 0; b < 32 && pos + 16 < bufSize; b++) {
 				if (bits[b]) {
-					pos += sprintf_s(buf + pos, bufSize - (size_t)pos, "%s0x%X=%u", first ? "" : " ", 1u << b, bits[b]);
+					if (!appendFmt("%s0x%X=%u", first ? "" : " ", 1u << b, bits[b])) break;
 					first = false;
 				}
 			}
-			if (pos < (int)bufSize - 2) pos += sprintf_s(buf + pos, bufSize - (size_t)pos, "]");
+			appendFmt("]");
 		};
 		appendGroup("fl0", fl0Bits);
 		appendGroup("fl1", fl1Bits);
@@ -8466,7 +8477,9 @@ namespace {
 					sShadowIndBuckets[bucket].push_back({ mesh->indexCount, 1u, mesh->firstIndex, (SInt32)mesh->vertexOffset, globalInstIdx });
 					claimedStat++;
 				} else {
-					const int bucket = (wantAlpha ? 2 : 0) + ((twoSided || drawBoth || drawCw) ? 1 : 0);
+					// Never force TwoSidedCasters (NVR_EXT_CULL_NONE) onto closed skinned character meshes
+					// in sun cascades (matching SkinnedGeoShadowRenderPass::RenderGeometry); double-sided parts carry DRAW_BOTH.
+					const int bucket = (wantAlpha ? 2 : 0) + (((isCube && twoSided) || drawBoth || drawCw) ? 1 : 0);
 					if (const CachedShadowSkin* cachedSkin = sFrameShadowSkinCache.Find(skin)) {
 						const CachedShadowSkin& cs = *cachedSkin;
 						if (instBase + (UInt32)sShadowInstScratch.size() + cs.partCount > kMaxShadowInstances) {
@@ -10176,13 +10189,16 @@ void OnFrameEnd() {
 				Stats.fallbackPasses, fbBuf,
 				sSkipMatSub[1], sSkipMatSub[2], sSkipMatSub[3], sSkipMatSub[4], sSkipMatSub[5], sSkipMatSub[6], flBuf);
 			if (Stats.unclaimedCount > 0u) {
-				char ucBuf[512] = {};
-				int upos = 0;
-				for (unsigned i = 0u; i < Stats.unclaimedCount && upos < (int)sizeof(ucBuf) - 80; i++) {
+				char ucBuf[1024] = {};
+				size_t upos = 0;
+				for (unsigned i = 0u; i < Stats.unclaimedCount && upos + 1 < sizeof(ucBuf); i++) {
 					const auto& u = Stats.unclaimed[i];
 					const char* pn = Pointers::Functions::GetPassDescription(u.passId);
-					upos += sprintf_s(ucBuf + upos, sizeof(ucBuf) - (size_t)upos, "%s0x%X(%s):%u[p=%08X s=%08X %s]",
+					const int n = snprintf(ucBuf + upos, sizeof(ucBuf) - upos, "%s0x%X(%s):%u[p=%08X s=%08X %s]",
 						i ? " | " : "", (unsigned)u.passId, pn ? pn : "?", u.count, u.propVt, u.shaderVt, u.sampleName);
+					if (n <= 0) break;
+					upos += (size_t)n;
+					if (upos >= sizeof(ucBuf)) break;
 				}
 				Logger::Log("GPU DRIVEN WORLD unclaimed: %s", ucBuf);
 			}

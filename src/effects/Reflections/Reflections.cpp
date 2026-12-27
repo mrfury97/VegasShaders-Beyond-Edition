@@ -429,7 +429,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xD61ECBA2u }, { "ReflectionsRTResolve", 0xC51BFD11u }, { "ReflectionsRayGen", 0x57E6A1B4u }, { "ReflectionsTemporal", 0x8CD48D79u },
+		{ "ReflectionsComposite", 0x68E20A2Cu }, { "ReflectionsRTResolve", 0xCF570959u }, { "ReflectionsRayGen", 0x65804B04u }, { "ReflectionsTemporal", 0x8CD48D79u },
 		{ "ReflectionsCapture", 0x48C95434u }, { "ReflectionsFilter", 0xD2A3D198u },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
 		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
@@ -2130,8 +2130,21 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	// 20261126-194117-slotA, puddle1 noon, the puddle's reflected sky sRGB ~(194, 200, 210) against the drawn sky's (137, 176, 211).
 	const D3DXVECTOR4* lookSky = Registered("TESR_FogSkyColor");
 	const D3DXVECTOR4* lookHorizon = Registered("TESR_FogHorizonColor");
-	uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
-	uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
+	if (!TheShaderManager->GameState.isExterior) {
+		const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
+		const bool skyIndoors = cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+		if (!skyIndoors) {
+			const D3DXVECTOR4& fog = TheShaderManager->ShaderConst.fogColor;
+			uniforms.skyColor = fog;
+			uniforms.horizonColor = fog;
+		} else {
+			uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
+			uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
+		}
+	} else {
+		uniforms.skyColor = lookSky && lookHorizon ? *lookSky : *skyColor;
+		uniforms.horizonColor = lookSky && lookHorizon ? *lookHorizon : *horizonColor;
+	}
 	uniforms.waterSettings = *waterSettings;
 	uniforms.data = Constants.Data;
 	uniforms.data2 = Constants.Data2;
@@ -2380,13 +2393,18 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		rtu.rt4 = D3DXVECTOR4(Settings.RtHitAmbientGrid ? 1.0f : 0.0f, Settings.RtRayReuse ? 1.0f : 0.0f, Settings.RtReuseRoughness, Settings.RtShadeOffscreen ? 1.0f : 0.0f);
 		memcpy(rtu.lamps, RtLampData, sizeof(RtLampData));
 		rtu.rt5 = D3DXVECTOR4(rtDenoiseFrame ? 1.0f : 0.0f, (float)(RtFlashIndex + 1), RtFlashCode, mirrorJitterCode);
-		const D3DXVECTOR4* amb = Registered("TESR_SunAmbient");
-		if (amb) {
-			rtu.sunAmbient = D3DXVECTOR4(powf((std::max)(amb->x, 0.0f), G) * linAmb,
-				powf((std::max)(amb->y, 0.0f), G) * linAmb,
-				powf((std::max)(amb->z, 0.0f), G) * linAmb, linSky);
+		D3DXVECTOR4 cellAmb = sc.sunAmbient;
+		if (!TheShaderManager->GameState.isExterior && Player && Player->parentCell && Player->parentCell->IsInterior() && Player->parentCell->lighting) {
+			TESObjectCELL* cell = Player->parentCell;
+			cellAmb = cell->lighting->ambient.toD3DXVECTOR4();
+			if (cell->lightingTemplate && (cell->unk0DC & 1)) {
+				TESObjectCELL::LightingData* tmpl = (TESObjectCELL::LightingData*)((char*)cell->lightingTemplate + sizeof(TESForm));
+				cellAmb = tmpl->ambient.toD3DXVECTOR4();
+			}
 		}
-		else rtu.sunAmbient = D3DXVECTOR4(0.0f, 0.0f, 0.0f, linSky);
+		rtu.sunAmbient = D3DXVECTOR4(powf((std::max)(cellAmb.x, 0.0f), G) * linAmb,
+			powf((std::max)(cellAmb.y, 0.0f), G) * linAmb,
+			powf((std::max)(cellAmb.z, 0.0f), G) * linAmb, linSky);
 		ID3D9NvrExtBuffer* rtBuffer = extRtUniforms.Buffer;
 		if (!rtBuffer || memcmp(&rtu, &RtUploaded, sizeof(rtu))) {
 			rtBuffer = ExtUniforms(extRtUniforms, &rtu, sizeof(rtu));

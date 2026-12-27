@@ -185,7 +185,11 @@ void SkyShaders::UpdateFogSky() {
 	const D3DXVECTOR4& fog = TheShaderManager->ShaderConst.fogColor;
 	const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
 	const bool skyIndoors = !TheShaderManager->GameState.isExterior && cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
-	if (!TheShaderManager->GameState.isExterior && !skyIndoors) Constants.FogSkyColor = fog;
+	if (!TheShaderManager->GameState.isExterior && !skyIndoors) {
+		Constants.FogSkyColor = fog;
+		Constants.FogSkyLowColor = fog;
+		Constants.FogHorizonColor = fog;
+	}
 	const VolumetricFogEffect* volumetricFog = TheShaderManager->Effects.VolumetricFog;
 	const bool fogTakesIt = volumetricFog && volumetricFog->Constants.Sun.y > 0.0f && !volumetricFog->IsLegacy() && !volumetricFog->IsClassic() && !volumetricFog->referenceTest;
 	if (!look || !TheShaderManager->GameState.isExterior || !fogTakesIt) Constants.FogWeatherColor = fog;
@@ -307,6 +311,9 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 	TerrainShaders* terrainForKey = TheShaderManager->Shaders.Terrain;
 	const float rawTerrainSat = terrainForKey ? terrainForKey->CurrentSkylightSaturation() : 1.0f;
 	const float terrainSat = rawTerrainSat > 0.0f ? rawTerrainSat : 0.0f;
+	const TESObjectCELL* cellForSky = Player ? Player->parentCell : nullptr;
+	const bool skyIndoors = !TheShaderManager->GameState.isExterior && cellForSky && (cellForSky->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
+	const bool wantSkySH = TheShaderManager->GameState.isExterior || skyIndoors;
 	{
 		PBRShaders* pbrForKey = TheShaderManager->Shaders.PBR;
 		ProjectionInputs inputs = { TheShaderManager->ShaderConst.SunPosition, TheShaderManager->ShaderConst.skyColor,
@@ -314,7 +321,7 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 			TheShaderManager->ShaderConst.sunDiskColor, Constants.SunsetColor,
 			D3DXVECTOR4(PhysicalSettings.Enabled ? 1.0f : 0.0f, PhysicalSettings.Brightness, PhysicalSettings.WeatherTint, PhysicalSettings.Haze),
 			TheShaderManager->ShaderConst.SunAmount.x,
-			pbrForKey ? max(pbrForKey->SkylightSaturation, 0.0f) : 1.0f, terrainSat, TheShaderManager->GameState.isExterior ? 1.0f : 0.0f,
+			pbrForKey ? max(pbrForKey->SkylightSaturation, 0.0f) : 1.0f, terrainSat, TheShaderManager->GameState.isExterior ? 2.0f : skyIndoors ? 1.0f : 0.0f,
 			D3DXVECTOR4(physExact ? 1.0f : 0.0f, physMs ? 1.0f : 0.0f, PhysicalSettings.GroundAlbedo, 0.0f), Constants.SkyTint,
 			Constants.SkyTintHorizon, Constants.SkyLook };
 		inputs.sunsetColor.w = 0.0f;	// only rgb is read below
@@ -327,6 +334,14 @@ Constants.SunsetColor.w = TheShaderManager->Shaders.Tonemapping->Enabled
 		lastProjectionValid = true;
 	}
 	JoinProjection();	// UNOFFICIAL 2026-11-03 SkyOnWorker: a job still running reads the tables, and its job struct is reused below
+	if (!wantSkySH) {
+		// Closed interior: never project stale outdoor weather sky colors into TESR_SkyIrradiance*.
+		Constants.PhysSky = D3DXVECTOR4(0.0f, 1.0f, PhysicalSettings.WeatherTint, PhysicalSettings.Haze);
+		const D3DXVECTOR4 zero(0.0f, 0.0f, 0.0f, 0.0f);
+		for (int k = 0; k < 9; k++)
+			Constants.Irradiance[k] = Constants.IrradianceGame[k] = Constants.IrradianceObjects[k] = Constants.IrradianceTerrain[k] = zero;
+		return;
+	}
 
 	const D3DXVECTOR4& sunPos = TheShaderManager->ShaderConst.SunPosition;
 	D3DXVECTOR3 skyC = Linearize(TheShaderManager->ShaderConst.skyColor);

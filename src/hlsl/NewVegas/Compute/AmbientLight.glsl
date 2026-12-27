@@ -99,7 +99,9 @@ float hlslFmod(float x, float y) { return x - y * trunc(x / y); }
 const int SLICES = 2;
 const int STEPS = 4;
 const float BounceScale = 2.5;
-const float NearFade = 40.0;
+// NearFade lowered from 40.0 -> 2.0: viewmodel is already excluded by IsViewModel()/viewZ=1e6,
+// so 40..80u was stripping AO & SunGI AmbientReplace from nearby grass, bushes, rocks, and walls.
+const float NearFade = 2.0;
 const float MaxScreenRadius = 0.08;
 const float endFade = 8000.0;
 

@@ -2282,6 +2282,9 @@ namespace {
 			// ActorUpdateInterval: a posed partition is re-posed only every Nth frame (staggered by id), the frames between keep the
 			// last pose (a frame or two late: unseen in shadows; rt-lamp: actors were most of the RT cost indoors, ~60 partitions a frame)
 			bool pose = !entry.sent || actorInterval <= 1 || ((sceneFrame + entry.id) % actorInterval) == 0;
+			// Always pose close FaceGen head/neck partitions every frame so talking/turning NPCs in dialogue
+			// never lag 1 frame behind rasterized skin and self-intersect RT lamp shadows across the face.
+			if (!pose && faceHow != nullptr) pose = true;
 			if (!pose) actorUpdates[2]++;
 			// UNOFFICIAL 2026-10-31 ActorStillSkip: no bone moved (world space) since its last pose: the structure stays. A rotation term
 			// moves a vertex by about its distance from the model's origin (a body: up to ~128 units), so it gets threshold / 128.

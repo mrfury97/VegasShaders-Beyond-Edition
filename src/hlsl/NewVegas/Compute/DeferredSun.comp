@@ -851,8 +851,9 @@ float SunCascadeTap(bool oldAtlas, float c, vec3 worldPos, vec3 worldNormal, flo
 float CharacterMapShadow(vec3 worldPos, vec3 worldNormal, float NdotL, float cascadeShadow) {
     float texel = max(cb.charShadowData.x, 1.0 / 16384.0);
     float halfExtent = max(cb.charShadowCenter.w, 1.0);
-    float pushScale = saturate(1.0 - NdotL);
-    vec3 position = worldPos + worldNormal * (pushScale * 1.5 * 2.0 * halfExtent * texel);
+    float pushScale = max(saturate(1.0 - NdotL), 0.25);
+    float grazeBoost = 1.0 + 1.35 * smoothstep(0.25, 0.04, NdotL);
+    vec3 position = worldPos + worldNormal * (pushScale * 1.5 * grazeBoost * 2.0 * halfExtent * texel);
     vec4 lightSpace = cb.charShadowCameraToLight * vec4(position, 1.0);
     float edge = max(abs(lightSpace.x), abs(lightSpace.y));
     float band = max(cb.charShadowData.y, 0.01);
@@ -860,7 +861,7 @@ float CharacterMapShadow(vec3 worldPos, vec3 worldNormal, float NdotL, float cas
     if (weight <= 0.0) return cascadeShadow;
     vec2 uv = vec2(lightSpace.x * 0.5 + 0.5, lightSpace.y * -0.5 + 0.5);
     float slope = min(sqrt(saturate(1.0 - NdotL * NdotL)) / max(NdotL, 0.05), 5.0);
-    float depth = min(lightSpace.z, 0.9999) - cb.charShadowData.z - 1.5 * texel * slope;
+    float depth = min(lightSpace.z, 0.9999) - max(cb.charShadowData.z, 2.5 * texel) - 1.5 * texel * slope;
     vec2 lo = vec2(texel * 0.5);
     vec2 hi = vec2(1.0 - texel * 0.5);
     float lit = 0.0;
@@ -1114,14 +1115,30 @@ void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool 
     vec2 uvLo = vec2(0.001);
     vec2 uvHi = max(rectMax - vec2(0.001), uvLo);
     if (inBounds && texel.g > 0.0 && texel.g < w - tol) {
-        // Behind-weapon / behind-actor disocclusion: recover from nearest background neighbor inside t_rtSunForward
-        const vec2 kProbe[8] = vec2[8](
+        // Behind-actor disocclusion: recover from nearest background neighbor inside t_rtSunForward
+        const vec2 kProbe[12] = vec2[12](
             vec2( 0.008, 0.0), vec2(-0.008, 0.0), vec2(0.0,  0.008), vec2(0.0, -0.008),
+            vec2( 0.014,  0.014), vec2(-0.014,  0.014), vec2( 0.014, -0.014), vec2(-0.014, -0.014),
             vec2( 0.022, 0.0), vec2(-0.022, 0.0), vec2(0.0,  0.022), vec2(0.0, -0.022)
         );
         float visSum = 0.0, visCount = 0.0;
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 12; i++) {
             vec2 n = textureLod(sampler2D(t_rtSunForward, NVR_SAMPLER(pc.pointSampler)), clamp(uv + kProbe[i], uvLo, uvHi), 0.0).rg;
+            if (n.g > 1.0 && abs(n.g - w) <= tol) { visSum += saturate(n.r); visCount += 1.0; }
+        }
+        if (visCount > 0.5) {
+            tracedVis = visSum / visCount;
+            weight = rangeFade;
+        }
+    } else if (inBounds && texel.g <= 0.0) {
+        // Invalidated half-res silhouette border texel from RtSunForward.frag: recover from nearest matching-depth neighbor
+        const vec2 kSilProbe[8] = vec2[8](
+            vec2( 0.004, 0.0), vec2(-0.004, 0.0), vec2(0.0,  0.004), vec2(0.0, -0.004),
+            vec2( 0.009, 0.009), vec2(-0.009, 0.009), vec2(0.009, -0.009), vec2(-0.009, -0.009)
+        );
+        float visSum = 0.0, visCount = 0.0;
+        for (int i = 0; i < 8; i++) {
+            vec2 n = textureLod(sampler2D(t_rtSunForward, NVR_SAMPLER(pc.pointSampler)), clamp(uv + kSilProbe[i], uvLo, uvHi), 0.0).rg;
             if (n.g > 1.0 && abs(n.g - w) <= tol) { visSum += saturate(n.r); visCount += 1.0; }
         }
         if (visCount > 0.5) {
@@ -1142,7 +1159,12 @@ void RtSunForwardLookup(vec3 P, out float tracedVis, out float weight, out bool 
     }
 }
 
-float GetSunShadow(vec3 P, vec3 Nw, bool skinPx) {
+float GetSunShadow(vec3 P, vec3 Nw, bool skinPx, bool actorPx) {
+    // Bone-skinned actor pixels animate every frame while TESR_RtSunForward is 1-2 frames old;
+    // evaluate same-frame CharacterMapShadow + MapNear directly for actor pixels while keeping RT sun shadows on the world.
+    if (actorPx) {
+        return GetSunShadowMaps(P, Nw, skinPx);
+    }
     if (HasFlag(kFlagRtSunLookup) && HasFlag(kFlagRtSunFirst)) {
         if (cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
             float tracedVis, weight; bool rawSeen;
@@ -1363,7 +1385,10 @@ void main() {
     float shadow = 1.0;
     if (wantsSun) {
         if (cb.dsCtrl.z > 0.5) {
-            shadow = GetSunShadow(P, foliage ? Nw : ShadowFacingNormal(Nw, P), skinPx);
+            const bool playerClothPx = (abs(model - 3.0) < 0.5) && HasFlag(kFlagCharShadowMap) &&
+                cb.charShadowData.w > 0.0 && length(P - cb.charShadowCenter.xyz) < cb.charShadowCenter.w;
+            const bool actorPx = !foliage && (skinPx || normals.a > 1.5 || abs(model - 2.0) < 0.5 || playerClothPx);
+            shadow = GetSunShadow(P, foliage ? Nw : ShadowFacingNormal(Nw, P), skinPx, actorPx);
             if (HasFlag(kFlagCloudSample)) {
                 const float cloudPlant = (abs(model - 5.0) < 0.5 && cb.dsSunColor.w < 0.0) ? 0.0 : cb.cloudSun.w;
                 const float cloudStrength = foliage ? max(cb.dsSunColor.w, 0.0) : cloudPlant;
@@ -1380,7 +1405,9 @@ void main() {
         }
     }
     if (HasFlag(kFlagTerrainShadow)) {
-        imageStore(i_terrainMark, px, vec4(1.0));
+        // Store scaled linear viewZ in .g (-1 for viewmodel) so SunFar.frag can verify TESR_DepthBuffer
+        // still belongs to this deferred surface rather than a nearer forward/blended mesh drawn later.
+        imageStore(i_terrainMark, px, vec4(1.0, HasFlag(kFlagViewModel) ? -1.0 : min(viewZ * 0.015625, 65000.0), 0.0, 1.0));
     }
 
     if (!(skinPx || foliage) && wantsSun && (shadow * sunVis > 1.0e-5 || IsDebugView())) {
@@ -1585,9 +1612,10 @@ void main() {
                 const vec3 cellAmb = max(cb.pbrAmb.rgb, vec3(0.0));
                 const float hemi = 0.62 + 0.38 * clamp(R.z * 0.5 + 0.5, 0.0, 1.0);
                 const float metalCubeW = smoothstep(0.35, 0.85, effMetal);
-                envRad = mix(cellAmb, max(cellAmb * 1.05, vec3(0.0005)), metalCubeW) * hemi;
+                const float vmFloor = HasFlag(kFlagViewModel) ? 1.0 : 0.0;
+                envRad = mix(cellAmb, max(cellAmb * 1.05, vec3(0.0005 * vmFloor)), metalCubeW) * hemi;
                 const float ambLum = luma(cellAmb);
-                localLum = mix(ambLum, max(ambLum * 1.35, 0.003), metalCubeW);
+                localLum = mix(ambLum, max(ambLum * 1.35, 0.003 * vmFloor), metalCubeW);
             }
             vec3 coatEnvRad = envRad;
             if (cb.pbrIbl.x > 0.001) {

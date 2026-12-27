@@ -37,8 +37,10 @@ namespace RtSunShadows {
 	void	Initialize();					// RenderManager, before any shader is loaded: RT_SUN_FORWARD for the session (logged)
 	bool	ForwardCompiled();				// the shaders hold the lookup (ShaderRecord::BuildDefines)
 	bool	ForwardActive();				// Mode 1 runs through the lookup now
+	bool	WantsShadowBuffer();			// true when Apply writes into ShadowPassSurface (Mode 0 or old Mode 1)
 	void	RegisterForwardTexture();		// ShadowsExteriorEffect::RegisterTextures: TESR_RtSunForward (once: game shaders keep the pointer)
 	D3DXVECTOR4* ForwardConstant(int Index);	// 0-3: TESR_RtSunRowX, RowY, RowW, TESR_RtSunData
 	void	UpdateForward(bool Exterior, bool LookupsRun);	// ShadowsExteriorEffect::UpdateConstants, every frame: this frame's constants
 	void	ReleaseResources();
+	UInt32	ForwardAge();					// frames since TESR_RtSunForward was traced (1 normal, 2 OverlapExchange)
 }

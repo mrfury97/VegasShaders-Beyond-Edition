@@ -538,6 +538,7 @@ namespace DxvkLoader {
 
 		bool hasDiscreteNvidia = false, hasDiscreteAmd = false, hasIgpuAmd = false, hasDiscreteIntel = false, hasIgpuIntel = false;
 		constexpr unsigned long long kDiscreteFloor = 1536ULL << 20;
+		constexpr unsigned long long kIgpuUmaCap = 4096ULL << 20;	// Ryzen/Intel BIOS UMA can be set to 2-4 GB
 		UINT activeCount = 0;
 
 		SP_DEVINFO_DATA dev = {};
@@ -559,6 +560,9 @@ namespace DxvkLoader {
 			}
 			if (!isNvidia && !isAmd && !isIntel) continue;
 
+			char desc[256] = {};
+			getDevProp(devs, &dev, SPDRP_DEVICEDESC, nullptr, reinterpret_cast<PBYTE>(desc), sizeof(desc) - 1, nullptr);
+
 			char drv[256] = {};
 			if (!getDevProp(devs, &dev, SPDRP_DRIVER, nullptr, reinterpret_cast<PBYTE>(drv), sizeof(drv) - 1, nullptr) || !drv[0])
 				continue;
@@ -576,12 +580,19 @@ namespace DxvkLoader {
 
 			if (isNvidia && vram >= kDiscreteFloor) hasDiscreteNvidia = true;
 			else if (isAmd) {
-				if (vram >= kDiscreteFloor) hasDiscreteAmd = true;
-				else hasIgpuAmd = true;
+				const bool namedAmdIgpu = vram <= kIgpuUmaCap &&
+					(ContainsI(desc, "Radeon(TM) Graphics") || ContainsI(desc, "Radeon Graphics") ||
+					 ContainsI(desc, "780M") || ContainsI(desc, "680M") || ContainsI(desc, "890M") ||
+					 ContainsI(desc, "Vega 8") || ContainsI(desc, "Vega 11")) &&
+					!ContainsI(desc, " RX ") && !ContainsI(desc, " PRO ");
+				if (vram < kDiscreteFloor || namedAmdIgpu) hasIgpuAmd = true;
+				else hasDiscreteAmd = true;
 			}
 			else if (isIntel) {
-				if (vram >= kDiscreteFloor) hasDiscreteIntel = true;
-				else hasIgpuIntel = true;
+				const bool namedIntelIgpu = vram <= kIgpuUmaCap &&
+					(ContainsI(desc, "UHD Graphics") || ContainsI(desc, "HD Graphics") || ContainsI(desc, "Iris"));
+				if (vram < kDiscreteFloor || namedIntelIgpu) hasIgpuIntel = true;
+				else hasDiscreteIntel = true;
 			}
 		}
 
