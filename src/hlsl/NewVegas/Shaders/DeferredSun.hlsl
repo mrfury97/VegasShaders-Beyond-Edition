@@ -310,6 +310,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
     const bool skinPx = normals.a > FD_SKIN_CODE_MIN && abs(FDModel(m.r) - 6.0f) < 0.5f;
 #else
     clip(2.02f - normals.a);
+    const bool skinPx = false;
 #endif
 #if FD_FOLIAGE
     const float keep = foliage ? FDFoliageKeep(m.g) : FDLightFreeKeep(albedo.a);	// (the foliage records' keep: Includes/DeferredPixel.hlsl FDFoliageKeep)
@@ -508,8 +509,10 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
         #if !(SUN_CROSSFADE && SUN_CROSSFADE_PASS)
         [branch] if (DS_BendSSS.x > 0.5f && dot(N, L) >= 0.0f) {
             const float sss = tex2Dlod(TESR_ScreenSpaceShadows, DDUv(IN.vpos, DD[5])).r;
+            const bool clothPx = abs(model - 3.0f) < 0.5f;
+            const float sssEff = (skinPx || clothPx) ? lerp(1.0f, sss, 0.15f) : sss;
             const float sssFade = max(saturate(TESR_ShadowFade.x), 1.0f - smoothstep(0.06f, 0.18f, TESR_SmoothedSunDir.z));
-            shadow *= lerp(sss, 1.0f, sssFade);
+            shadow *= lerp(sssEff, 1.0f, sssFade);
         }
         #endif
     }

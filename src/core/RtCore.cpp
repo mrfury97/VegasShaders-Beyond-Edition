@@ -195,6 +195,8 @@ namespace {
 		// vertices are camera relative: the instance moves them by pose camera - camera), that pose's world-space bone palette
 		// (ActorStillSkip) and the poses sent since its last full build (ActorRebuildInterval)
 		float	poseCamera[3] = { 0.0f, 0.0f, 0.0f };
+		float	poseRoot[3] = { 0.0f, 0.0f, 0.0f };	// UNOFFICIAL 2026-12-18: bone 0 world translation at last pose (prevents ActorUpdateInterval lag/flicker)
+		bool	hasPoseRoot = false;
 		std::vector<float> palette;
 		UInt32	poses = 0;
 		// UNOFFICIAL 2026-11-07 (rtgap-decals) decals: the model-space average normal the instance is lifted along (normalState 0 not read
@@ -2520,10 +2522,47 @@ namespace {
 			}
 			// ActorUpdateInterval: a posed partition is re-posed only every Nth frame (staggered by id), the frames between keep the
 			// last pose (a frame or two late: unseen in shadows; rt-lamp: actors were most of the RT cost indoors, ~60 partitions a frame)
+			// UNOFFICIAL 2026-12-18: if a skinned actor (especially the walking 3rd-person player) moved in world space since its last
+			// pose, leaving its BLAS 1 frame behind causes alternating-frame low-sun self-shadow flicker across the back/shoulders.
+			// Force pose = true whenever any bone translated beyond moveWake, while stationary actors keep full ActorUpdateInterval savings.
+			const float camNow[3] = { cx, cy, cz };
+			const bool hasRootNow = palette.size() >= 12u;
+			const float rootNow[3] = {
+				hasRootNow ? palette[3] + cx : 0.0f,
+				hasRootNow ? palette[7] + cy : 0.0f,
+				hasRootNow ? palette[11] + cz : 0.0f
+			};
 			bool pose = !entry.sent || actorInterval <= 1 || ((sceneFrame + entry.id) % actorInterval) == 0;
 			// Always pose close FaceGen head/neck partitions every frame so talking/turning NPCs in dialogue
 			// never lag 1 frame behind rasterized skin and self-intersect RT lamp shadows across the face.
 			if (!pose && faceHow != nullptr) pose = true;
+			if (!pose && entry.sent) {
+				const float moveWake = walkingPlayer ? (std::max)(actorStillThreshold, 0.12f) : 0.35f;
+				const float turnWake = moveWake / 128.0f;
+				bool moved = false;
+				if (entry.palette.size() == palette.size() && !palette.empty()) {
+					if (walkingPlayer) {
+						// UNOFFICIAL 2026-12-25: Check both bone translation AND rotation for the 3rd-person player so
+						// swinging arms/torso/backpack during run animations never lag on odd ActorUpdateInterval frames.
+						for (size_t i = 0; i < palette.size() && !moved; i++) {
+							const int c = (int)(i % 4u), r = (int)((i % 12u) / 4u);
+							const float now = c == 3 ? (palette[i] + camNow[r]) : palette[i];
+							if (fabsf(now - entry.palette[i]) > (c == 3 ? moveWake : turnWake)) moved = true;
+						}
+					}
+					else {
+						for (size_t i = 3; i < palette.size() && !moved; i += 4) {
+							const int r = (int)((i % 12u) / 4u);
+							if (fabsf((palette[i] + camNow[r]) - entry.palette[i]) > moveWake) moved = true;
+						}
+					}
+				}
+				else if (entry.hasPoseRoot && hasRootNow) {
+					for (int r = 0; r < 3 && !moved; r++)
+						if (fabsf(rootNow[r] - entry.poseRoot[r]) > moveWake) moved = true;
+				}
+				if (moved) pose = true;
+			}
 			if (!pose) actorUpdates[2]++;
 			// UNOFFICIAL 2026-10-31 ActorStillSkip: no bone moved (world space) since its last pose: the structure stays. A rotation term
 			// moves a vertex by about its distance from the model's origin (a body: up to ~128 units), so it gets threshold / 128.
@@ -2586,6 +2625,8 @@ namespace {
 					actorUpdates[0]++;
 					// 2026-10-31: the camera this pose is relative to, and its world-space palette (ActorStillSkip)
 					entry.poseCamera[0] = cx; entry.poseCamera[1] = cy; entry.poseCamera[2] = cz;
+					entry.hasPoseRoot = hasRootNow;
+					if (hasRootNow) { entry.poseRoot[0] = rootNow[0]; entry.poseRoot[1] = rootNow[1]; entry.poseRoot[2] = rootNow[2]; }
 					if (actorStillSkip) {
 						entry.palette.resize(palette.size());
 						for (size_t i = 0; i < palette.size(); i++) {
@@ -2636,9 +2677,13 @@ namespace {
 			memset(instance.transform, 0, sizeof(instance.transform));
 			instance.transform[0][0] = instance.transform[1][1] = instance.transform[2][2] = 1.0f;	// posed in scene space already
 			// ... relative to the camera of its last pose (2026-10-31: frames without a pose kept the old offset and slid with the camera)
-			instance.transform[0][3] = entry.poseCamera[0] - cx;
-			instance.transform[1][3] = entry.poseCamera[1] - cy;
-			instance.transform[2][3] = entry.poseCamera[2] - cz;
+			// UNOFFICIAL 2026-12-18: if an unposed fallback frame occurs (budget/op cap), keep rigid root world translation aligned.
+			const float rootDx = (entry.hasPoseRoot && hasRootNow) ? (rootNow[0] - entry.poseRoot[0]) : 0.0f;
+			const float rootDy = (entry.hasPoseRoot && hasRootNow) ? (rootNow[1] - entry.poseRoot[1]) : 0.0f;
+			const float rootDz = (entry.hasPoseRoot && hasRootNow) ? (rootNow[2] - entry.poseRoot[2]) : 0.0f;
+			instance.transform[0][3] = entry.poseCamera[0] - cx + rootDx;
+			instance.transform[1][3] = entry.poseCamera[1] - cy + rootDy;
+			instance.transform[2][3] = entry.poseCamera[2] - cz + rootDz;
 			instance.geometryId = entry.id;
 			instance.customIndex = NVR_RT_CUSTOM_ACTOR | (walkingPlayer && playerHidden ? NVR_RT_CUSTOM_HIDDEN : 0u);	// (2026-11-07 hidden; 2026-11-19 actor tag)
 			instance.mask = (walkingPlayer && playerHidden) ? NVR_RT_MASK_HIDDEN : NVR_RT_MASK_ACTOR;
@@ -3153,12 +3198,17 @@ namespace {
 		const bool want = dispWantSetting && realTextures && hitTextures;
 		dispLand = want && DxvkCompute::DisplaceLandActive();
 		dispObjects = want && DxvkCompute::DisplaceObjectsActive();
+		DisplaceShadows::WantCaptureForRt = dispLand;
 		dispInstances = 0;
 		if (!dispLand && !dispObjects && !dispSentOn) return;
 		dispLandReach = dispLandReachCached;
 		dispObjectReach = dispObjectReachCached;
 		float blocks[NVR_RT_DISPLACE_BLOCKS][6];
 		memcpy(blocks, dispBlocksCached, sizeof(blocks));
+		// UNOFFICIAL 2026-12-18: match TerrainDisplace.tese / ObjectDisplace.tese IgnoreMipBias compensation under RenderScale / TAA
+		const float mipComp = DxvkCompute::DisplaceMipBias();
+		blocks[0][4] += mipComp;
+		blocks[2][4] += mipComp;
 		blocks[1][5] = dispLand ? 1.0f : 0.0f;
 		blocks[3][5] = dispObjects ? 1.0f : 0.0f;
 		blocks[4][0] = TheRenderManager->CameraForward.x;
@@ -3261,17 +3311,21 @@ namespace {
 					if (id < 0) pending = true; else ids[i] = (uint32_t)id;
 					anyTexture = anyTexture || id != 0;
 				}
-				// which layers have a height (the land pixel shader's LandHeight, c34-c35, as the world's land draws had it: DisplaceShadows'
-				// capture of them, when CastShadows took it); unknown: all
-				heightBits = (1u << layers) - 1u;
+				// UNOFFICIAL 2026-12-18: wait for DisplaceShadows::Captures to record this land draw's real LandHeight (c34-c35)
+				// instead of permanently baking all-bits-on (0x7F) when CastShadows is off or before the piece is drawn.
+				// Displacing non-heightmap layers in RT while TerrainDisplace.tese leaves them flat causes grazing low-sun
+				// self-shadow ovals that follow the player's displacement fade.
 				NiGeometryBufferData* data = geo->geomData->m_pkBuffData;
-				if (data && data->VBChip && data->VBChip[0] && data->VBChip[0]->VB) {
-					auto found = DisplaceShadows::Captures.find(DisplaceShadows::Key{ data->VBChip[0]->VB, (INT)data->BaseVertexIndex });
-					if (found != DisplaceShadows::Captures.end() && found->second.layers == (int)layers) {
-						heightBits = 0;
-						for (uint32_t i = 0; i < layers; i++) if (found->second.height[i] > 0.0f) heightBits |= 1u << i;
-					}
+				if (!data || !data->VBChip || !data->VBChip[0] || !data->VBChip[0]->VB) return;
+				auto found = DisplaceShadows::Captures.find(DisplaceShadows::Key{ data->VBChip[0]->VB, (INT)data->BaseVertexIndex });
+				if (found == DisplaceShadows::Captures.end() || found->second.layers != (int)layers) return;
+				for (uint32_t i = 0; i < layers; i++) {
+					NiSourceTexture* t = textures[i];
+					IDirect3DBaseTexture9* d3d = t && t->rendererData ? t->rendererData->dTexture : nullptr;
+					if (d3d != found->second.textures[i]) return;
 				}
+				heightBits = 0;
+				for (uint32_t i = 0; i < layers; i++) if (found->second.height[i] > 0.0f) heightBits |= 1u << i;
 			}
 			else {
 				const int id = TextureIdFor(heightMap->rendererData->dTexture);
@@ -3875,7 +3929,11 @@ namespace {
 				// UNOFFICIAL 2026-11-12 (audit item 12): the real grid (uGridsToLoad 7 and up: the outer loaded land lay under LOD slabs that
 				// passed this test, black slab shadows on it under path tracing); 5 = 2.5 cells, as before
 				static const float half = 0.5f * (float)SessionLog::GridsToLoad() * 4096.0f;
-				if (b && fabsf(b->Center.x - camera.x) < half + b->Radius && fabsf(b->Center.y - camera.y) < half + b->Radius) { farLandOverGrid++; continue; }
+				// UNOFFICIAL 2026-12-18: snap the loaded-grid overlap exclusion to the player's cell center (4096u grid)
+				// instead of continuous camera.x/y so FarLandLOD quads do not pop in/out mid-cell on step forward/back.
+				const float gridCenterX = (floorf(camera.x / 4096.0f) + 0.5f) * 4096.0f;
+				const float gridCenterY = (floorf(camera.y / 4096.0f) + 0.5f) * 4096.0f;
+				if (b && fabsf(b->Center.x - gridCenterX) < half + b->Radius && fabsf(b->Center.y - gridCenterY) < half + b->Radius) { farLandOverGrid++; continue; }
 			}
 			if (object->IsGeometry()) {
 				NiGeometry* g = static_cast<NiGeometry*>(object);
@@ -5295,6 +5353,7 @@ bool RtCore::UpdateGate(bool Exterior) {
 	return !first && TheCore.state == Core::Running;
 }
 const NvrRtShared* RtCore::Helper() { return TheCore.state == Core::Running ? TheCore.shared : nullptr; }
+bool RtCore::RecordingEarly() { return TheCore.submitOnly; }
 UInt32 RtCore::Instances() { return TheCore.instances; }
 const std::vector<RtCore::GlowLight>& RtCore::GlowLights() { return TheCore.frameGlows; }
 

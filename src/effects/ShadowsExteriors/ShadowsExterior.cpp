@@ -40,8 +40,13 @@ void ShadowsExteriorEffect::UpdateConstants() {
 
 	Constants.ShadowFade.x = 0; // Fade 1.0 == no shadows
 	if (TheShaderManager->GameState.isExterior) {
-		// the sun's shadows fade to 0 around sunrise and sunset (tightened deadband keeps early-night moonlight shadows crisp)
-		Constants.ShadowFade.x = smoothStep(0.32f, 0.08f, abs(TheShaderManager->GameState.dayLight - 0.5f));
+		// the sun's shadows fade to 0 across the sun<->moon direction swap (dayLight = 0.50).
+		// Keep a brief deadband right across the swap (0.47..0.54) so shadows never teleport, then ramp
+		// moonlight shadows & volumetric light back in over ~13 in-game minutes instead of ~38.
+		const float dlDelta = TheShaderManager->GameState.dayLight - 0.5f;
+		Constants.ShadowFade.x = dlDelta >= 0.0f
+			? smoothStep(0.22f, 0.04f, dlDelta)
+			: smoothStep(0.14f, 0.03f, -dlDelta);
 
 		TimeGlobals* timeGlobals = TimeGlobals::Get();
 		const float daysPassed = timeGlobals->GameDaysPassed ? timeGlobals->GameDaysPassed->data : 1.0f;
@@ -134,8 +139,8 @@ void ShadowsExteriorEffect::UpdateConstants() {
 				"The fade is 1 from %.2f to %.2f (dawn) and %.2f to %.2f (dusk), game hours.",
 				time && time->GameHour ? fmod(time->GameHour->data, 24.0f) : -1.0f, TheShaderManager->GameState.dayLight, Constants.ShadowFade.x,
 				Settings.Exteriors.SkipWhenFaded ? "on" : "off", SunFaded ? "SKIPPED" : "run",
-				riseBegin - 1.0f + 0.4f * (riseEnd - riseBegin), riseBegin - 1.0f + 0.6f * (riseEnd - riseBegin),
-				setEnd + 1.0f - 0.6f * (setEnd - setBegin), setEnd + 1.0f - 0.4f * (setEnd - setBegin));
+				riseBegin - 1.0f + 0.47f * (riseEnd - riseBegin), riseBegin - 1.0f + 0.54f * (riseEnd - riseBegin),
+				setEnd + 1.0f - 0.54f * (setEnd - setBegin), setEnd + 1.0f - 0.47f * (setEnd - setBegin));
 			loggedFadeState = fadeState;
 		}
 	}

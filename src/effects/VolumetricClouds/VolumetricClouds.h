@@ -29,6 +29,9 @@ public:
 		bool	JitterWrap;
 		bool	Stable;
 		float	Brightness;
+		float	MiddayBrightness;			// UNOFFICIAL: cloud brightness at midday / high noon (-1 = follow Brightness)
+		float	TwilightBrightness;			// UNOFFICIAL: cloud brightness at sunrise and sunset (-1 = follow Brightness)
+		float	NightBrightness;			// UNOFFICIAL: cloud brightness at night (-1 = follow Brightness)
 		float	EdgeSharpness, ShapeSmoothing, Turbulence, DetailSmoothness;
 		bool	HideGameClouds;
 		bool	GameTime;					// UNOFFICIAL: the wind follows the game's clock (waiting moves the clouds; the same time, the same sky)

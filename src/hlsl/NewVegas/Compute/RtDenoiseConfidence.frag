@@ -63,6 +63,9 @@ void main() {
     const int T = int(pc.confTile + 0.5);
     const ivec2 tile = ivec2(gl_FragCoord.xy);
     const vec2 size = 1.0 / pc.params.zw;
+    // UNOFFICIAL 2026-12-17: early-out entire tiles outside the active RenderRect before the 5x5 loop
+    const vec2 tileOriginUv = (vec2(tile * T) + 0.5) * pc.params.zw;
+    if (tileOriginUv.x > pc.rect.x || tileOriginUv.y > pc.rect.y) { o_conf = vec4(1.0, 0.0, 0.0, 0.0); return; }
     float n = 0.0, sumN = 0.0, sumN2 = 0.0, sumH = 0.0, invLen = 0.0;
     if (pc.move.w < 0.5) {
         for (int y = 0; y < T; y++)

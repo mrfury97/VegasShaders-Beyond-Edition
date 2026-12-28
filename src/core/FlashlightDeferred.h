@@ -466,8 +466,9 @@ namespace FlashlightDeferred {
 		else flags |= 1u << 8u;
 		if (Vm.on) flags |= 1u << 9u;
 		if (sceneIsLinear) flags |= 1u << 10u;
-		// UNOFFICIAL 2026-12-01 PBR v2 ([Shaders.PBR.Main] PbrV2, live): kFlagPbrV2 and the table PbrCore.glsl reads.
-		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 11u;
+		// UNOFFICIAL 2026-12-01 PBR v2 / 2026-12-24 PBR v3 ([Shaders.PBR.Main] PbrV2 / PbrV3, live): kFlagPbrV2 and the table PbrCore.glsl reads.
+		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+			TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) flags |= 1u << 11u;
 		const bool matPayloadLive = CapturedNormals::PayloadDrawn && CapturedNormals::MaterialPayloadTexture != nullptr;
 		if (matPayloadLive) flags |= 1u << 14u;
 		ID3D9NvrExt* ext = DxvkCompute::Extension();

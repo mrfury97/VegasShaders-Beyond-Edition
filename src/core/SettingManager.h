@@ -164,6 +164,7 @@ struct SettingsMainStruct
 		int		PositionX, PositionY;
 		int		TitleColumnSize, MainItemColumnSize, ItemColumnSize, RowSpace, RowsPerPage;
 		bool	UseNumpadForEditing;	// EntryUseNumpad
+		bool	ArtistMode;				// [Main.Menu.Developer] ArtistMode (unlocks slider & artistic bounds)
 	};
 
 	struct PurgerStruct {	// [Main.Purger.Main]

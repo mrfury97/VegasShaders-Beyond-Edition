@@ -146,9 +146,12 @@ void LUTEffect::RegisterTextures()
 void LUTEffect::UpdateSettings()
 {
 	const char* section = "Shaders.LUT.Main";
-	Settings.Strength       = TheSettingManager->GetSettingF(section, "Strength");
-	Settings.PreTonemapping = TheSettingManager->GetSettingI(section, "PreTonemapping");
-	Settings.HDRCompat      = TheSettingManager->GetSettingI(section, "HDRCompat");
+	Settings.Strength                 = TheSettingManager->GetSettingF(section, "Strength");
+	Settings.PreTonemapping           = TheSettingManager->GetSettingI(section, "PreTonemapping") != 0;
+	Settings.HDRCompat                = TheSettingManager->GetSettingI(section, "HDRCompat") != 0;
+	Settings.AfterImageAdjustDay      = TheSettingManager->GetSettingI(section, "AfterImageAdjustDay") != 0;
+	Settings.AfterImageAdjustNight    = TheSettingManager->GetSettingI(section, "AfterImageAdjustNight") != 0;
+	Settings.AfterImageAdjustInterior = TheSettingManager->GetSettingI(section, "AfterImageAdjustInterior") != 0;
 }
 
 bool LUTEffect::ShouldRender()
@@ -159,6 +162,62 @@ bool LUTEffect::ShouldRender()
 	if (Settings.Strength <= 0.0f) return false;
 	const bool exterior = TheShaderManager->GameState.isExterior;
 	return exterior ? !(DayNeutral && NightNeutral) : !InteriorNeutral;
+}
+
+bool LUTEffect::ShouldRenderEarly() const
+{
+	if (!Enabled || !Effect || Settings.PreTonemapping || Settings.Strength <= 0.0f) return false;
+	const bool exterior = TheShaderManager->GameState.isExterior;
+	if (!exterior) return !InteriorNeutral && !Settings.AfterImageAdjustInterior;
+	if (Settings.AfterImageAdjustDay == Settings.AfterImageAdjustNight)
+		return !(DayNeutral && NightNeutral) && !Settings.AfterImageAdjustDay;
+	const float t = TheShaderManager->GameState.transitionCurve;
+	const bool dayActive   = !DayNeutral && t > 1.0e-4f;
+	const bool nightActive = !NightNeutral && t < (1.0f - 1.0e-4f);
+	return (dayActive && !Settings.AfterImageAdjustDay) || (nightActive && !Settings.AfterImageAdjustNight);
+}
+
+bool LUTEffect::ShouldRenderLate() const
+{
+	if (!Enabled || !Effect || Settings.PreTonemapping || Settings.Strength <= 0.0f) return false;
+	const bool exterior = TheShaderManager->GameState.isExterior;
+	if (!exterior) return !InteriorNeutral && Settings.AfterImageAdjustInterior;
+	if (Settings.AfterImageAdjustDay == Settings.AfterImageAdjustNight)
+		return !(DayNeutral && NightNeutral) && Settings.AfterImageAdjustDay;
+	const float t = TheShaderManager->GameState.transitionCurve;
+	const bool dayActive   = !DayNeutral && t > 1.0e-4f;
+	const bool nightActive = !NightNeutral && t < (1.0f - 1.0e-4f);
+	return (dayActive && Settings.AfterImageAdjustDay) || (nightActive && Settings.AfterImageAdjustNight);
+}
+
+void LUTEffect::PreparePass(bool late)
+{
+	const bool exterior = TheShaderManager->GameState.isExterior;
+	const float t   = exterior ? TheShaderManager->GameState.transitionCurve : 0.0f;
+	const float hdr = Settings.HDRCompat ? 1.0f : 0.0f;
+
+	if (!exterior || Settings.AfterImageAdjustDay == Settings.AfterImageAdjustNight) {
+		Constants.Data    = D3DXVECTOR4(CellCount[0], Settings.Strength, CellCount[1], CellCount[2]);
+		Constants.Blend.x = t;
+		Constants.Blend.y = exterior ? 0.0f : 1.0f;
+		Constants.Blend.z = hdr;
+		return;
+	}
+
+	// Exterior split transition: Day and Night have opposite AfterImageAdjust flags.
+	// Run each slot in its chosen position weighted by its transition share so dawn/dusk blends smoothly.
+	const bool runDay = (Settings.AfterImageAdjustDay == late);
+	if (runDay) {
+		Constants.Data    = D3DXVECTOR4(CellCount[0], Settings.Strength * t, 0.0f, 0.0f);
+		Constants.Blend.x = 1.0f;
+		Constants.Blend.y = 0.0f;
+		Constants.Blend.z = hdr;
+	} else {
+		Constants.Data    = D3DXVECTOR4(0.0f, Settings.Strength * (1.0f - t), CellCount[1], 0.0f);
+		Constants.Blend.x = 0.0f;
+		Constants.Blend.y = 0.0f;
+		Constants.Blend.z = hdr;
+	}
 }
 
 void LUTEffect::UpdateConstants()

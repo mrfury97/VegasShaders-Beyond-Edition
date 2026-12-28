@@ -1,0 +1,85 @@
+#version 460
+// Experimental fork (RayEngine LightTree.h — Conty & Kulla 2018):
+// 1-workgroup bottom-up GPU binary heap LightTree over up to 128 emissive instances built by
+// RtEmissiveBuild.comp. Heap nodes 1..255 (1 = root, 128..255 = leaves e = 0..127), 8 words/node:
+//   [0..2] boxMin.xyz (camera-relative), [3] total power, [4..6] boxMax.xyz, [7] reserved (0).
+// Node 0 word [0] stores magic 0x54524545u ("TREE") when built this frame.
+// Compile: glslang -V --target-env vulkan1.2 -o RtEmissiveTree.spv RtEmissiveTree.comp
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 1, std140) uniform Pass {
+	vec4 params;   // x emissive instances, y scratch base / 4096
+} p;
+layout(set = 0, binding = 20, std430) buffer Scratch { uint words[]; } scratch;
+
+const uint kBlockWords = 32u, kMax = 128u, kTrianglesMax = 65536u, kTreeWords = 256u * 8u;
+const uint kTreeMagic = 0x54524545u;
+
+shared vec3 sMin[256], sMax[256];
+shared float sPow[256];
+
+float ReadF(uint w) { return uintBitsToFloat(scratch.words[w]); }
+
+void WriteNode(uint treeBase, uint idx, vec3 lo, float pw, vec3 hi) {
+	const uint at = treeBase + idx * 8u;
+	scratch.words[at + 0u] = floatBitsToUint(lo.x);
+	scratch.words[at + 1u] = floatBitsToUint(lo.y);
+	scratch.words[at + 2u] = floatBitsToUint(lo.z);
+	scratch.words[at + 3u] = floatBitsToUint(pw);
+	scratch.words[at + 4u] = floatBitsToUint(hi.x);
+	scratch.words[at + 5u] = floatBitsToUint(hi.y);
+	scratch.words[at + 6u] = floatBitsToUint(hi.z);
+	scratch.words[at + 7u] = 0u;
+}
+
+void main() {
+	const uint t = gl_LocalInvocationID.x;
+	const uint total = uint(scratch.words.length());
+	if (!(p.params.y >= 0.0) || p.params.y > float(total / 4096u)) return;
+	const uint base0 = uint(p.params.y + 0.5) * 4096u;
+	if (base0 + kMax * kBlockWords + kTrianglesMax + kTreeWords > total) return;
+	const uint treeBase = base0 + kMax * kBlockWords + kTrianglesMax;
+	const uint count = p.params.x > 0.0 ? min(uint(min(p.params.x, float(kMax)) + 0.5), kMax) : 0u;
+
+	const uint block = base0 + t * kBlockWords;
+	const bool usable = t < count && scratch.words[block] != 0u;
+	const float pw = usable ? ReadF(block + 1u) : 0.0;
+	const vec3 lo = usable ? vec3(ReadF(block + 20u), ReadF(block + 21u), ReadF(block + 22u)) : vec3(1.0e30);
+	const vec3 hi = usable ? vec3(ReadF(block + 23u), ReadF(block + 24u), ReadF(block + 25u)) : vec3(-1.0e30);
+
+	const uint leaf = 128u + t;
+	sMin[leaf] = lo;
+	sMax[leaf] = hi;
+	sPow[leaf] = pw;
+	WriteNode(treeBase, leaf, lo, pw, hi);
+	barrier();
+
+	for (uint level = 64u; level >= 1u; level >>= 1u) {
+		if (t < level) {
+			const uint idx = level + t;
+			const uint lc = idx << 1u, rc = lc | 1u;
+			const float lp = sPow[lc], rp = sPow[rc];
+			const float tp = lp + rp;
+			vec3 mLo = vec3(1.0e30), mHi = vec3(-1.0e30);
+			if (lp > 0.0 && rp > 0.0) {
+				mLo = min(sMin[lc], sMin[rc]);
+				mHi = max(sMax[lc], sMax[rc]);
+			} else if (lp > 0.0) {
+				mLo = sMin[lc]; mHi = sMax[lc];
+			} else if (rp > 0.0) {
+				mLo = sMin[rc]; mHi = sMax[rc];
+			}
+			sMin[idx] = mLo;
+			sMax[idx] = mHi;
+			sPow[idx] = tp;
+			WriteNode(treeBase, idx, mLo, tp, mHi);
+		}
+		barrier();
+	}
+
+	if (t == 0u) {
+		scratch.words[treeBase + 0u] = sPow[1] > 0.0 ? kTreeMagic : 0u;
+		scratch.words[treeBase + 3u] = floatBitsToUint(sPow[1]);
+	}
+}

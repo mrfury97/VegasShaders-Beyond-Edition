@@ -38,6 +38,14 @@ void VolumetricCloudsEffect::UpdateSettings() {
 	Settings.JitterWrap = TheSettingManager->GetSettingI(section, "JitterWrap") != 0;
 	Settings.Stable = TheSettingManager->GetSettingI(section, "Stable") != 0;
 	Settings.Brightness = std::clamp(TheSettingManager->GetSettingF(section, "Brightness"), 0.0f, 5.0f);
+	auto readTimeBrightness = [&](const char* key) {
+		SettingManager::Configuration::ConfigNode node;
+		return TheSettingManager->Config.FillNode(&node, section, key)
+			? std::clamp(node.FloatValue, -1.0f, 5.0f) : -1.0f;
+	};
+	Settings.MiddayBrightness = readTimeBrightness("MiddayBrightness");
+	Settings.TwilightBrightness = readTimeBrightness("TwilightBrightness");
+	Settings.NightBrightness = readTimeBrightness("NightBrightness");
 	Settings.EdgeSharpness = std::clamp(TheSettingManager->GetSettingF(section, "EdgeSharpness"), 1.0f, 8.0f);
 	Settings.ShapeSmoothing = std::clamp(TheSettingManager->GetSettingF(section, "ShapeSmoothing"), 0.0f, 3.0f);
 	Settings.Turbulence = std::clamp(TheSettingManager->GetSettingF(section, "Turbulence"), 0.0f, 2.0f);
@@ -299,6 +307,26 @@ static void TimeWeights(Sky* sky, float hour, float weights[6]) {
 	else blend(TESWeather::eTime_Sunset, TESWeather::eTime_Night, (hour - setMid) / (std::max)(d - setMid, 1e-3f));
 }
 
+static float CloudBrightnessForHour(Sky* sky, float hour, float dayBright, float middayBright, float twilightBright, float nightBright) {
+	if (!sky || !TheShaderManager->GameState.isExterior) return dayBright;
+	float w[6];
+	TimeWeights(sky, hour, w);
+	const float vals[4] = { dayBright, middayBright, twilightBright, nightBright };
+	const float ws[4] = { w[TESWeather::eTime_Day], w[4], w[TESWeather::eTime_Sunrise] + w[TESWeather::eTime_Sunset], w[TESWeather::eTime_Night] };
+	int first = -1, second = -1;
+	for (int i = 0; i < 4; i++) {
+		if (ws[i] > 0.0f) {
+			if (first < 0) first = i;
+			else second = i;
+		}
+	}
+	if (first < 0) return dayBright;
+	if (second < 0) return vals[first];
+	float t = std::clamp(ws[second] / (ws[first] + ws[second]), 0.0f, 1.0f);
+	t = t * t * (3.0f - 2.0f * t);
+	return vals[first] + (vals[second] - vals[first]) * t;
+}
+
 static float SrgbToLinear(float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
 
 // The weather's cloud colour at these time weights: its layers that show something (not empty, not sky\alpha.dds), each by how
@@ -527,7 +555,10 @@ void VolumetricCloudsEffect::UpdateConstants() {
 	Constants.Physical = D3DXVECTOR4(Settings.PhysicalMoonlight ? 1.0f : 0.0f, Settings.PhysicalSkyLight ? 1.0f : 0.0f, 0.0f, 0.0f);	// UNOFFICIAL
 	Constants.Wind = D3DXVECTOR4(wind.x, wind.y, wind.z, typeBias);
 	Constants.March = D3DXVECTOR4((float)marchSteps, Settings.MaxDistance, (float)frame, Settings.HazeDistance);
-	Constants.Layout.w = Settings.Brightness;
+	const float middayBrightness = Settings.MiddayBrightness >= 0.0f ? Settings.MiddayBrightness : Settings.Brightness;
+	const float twilightBrightness = Settings.TwilightBrightness >= 0.0f ? Settings.TwilightBrightness : Settings.Brightness;
+	const float nightBrightness = Settings.NightBrightness >= 0.0f ? Settings.NightBrightness : Settings.Brightness;
+	Constants.Layout.w = CloudBrightnessForHour(sky, TheShaderManager->ShaderConst.GameTime.y, Settings.Brightness, middayBrightness, twilightBrightness, nightBrightness);
 	Constants.Look = D3DXVECTOR4(Settings.EdgeSharpness, Settings.ShapeSmoothing, Settings.Turbulence, Settings.DetailSmoothness);
 	Constants.Detail = D3DXVECTOR4(Settings.FineDetail, Settings.FineDetailSize, (float)shadowMapSize, Settings.CumulusShape);
 	// UNOFFICIAL 2026-10-25 WeatherTint: the weather's cloud colour, its brightness taken out (the clouds keep the light they get

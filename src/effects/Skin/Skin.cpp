@@ -30,7 +30,8 @@ void SkinShaders::UpdateConstants() {
 	// Nothing occludes the sky the reflection samples, so indoors it would light skin from a sky it cannot see.
 	Constants.Look = D3DXVECTOR4(isExterior ? SkyReflection : 0.0f, wetness, Material.ShadowScatter, VanillaMatchedHighlights);
 	const bool softenIntAmb = !isExterior && LinearPreDecode::Gamma > 1.0f &&
-		TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+		(TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+		 TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0);
 	Constants.Color = D3DXVECTOR4(Material.Saturation, softenIntAmb ? 0.56f : 0.0f, 0.0f, 0.0f);
 
 	// The shader's own views only; the blur's views leave the skin drawn normally.

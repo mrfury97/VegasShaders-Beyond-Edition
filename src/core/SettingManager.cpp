@@ -839,6 +839,7 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.ShadowsExteriors.Deferred.SunNoonElevation", { 20.0f, 75.0f } },
 		{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f } },
 		{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunStrength", { 0.0f, 2.5f } },
+		{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunSaturation", { 0.0f, 2.0f } },
 		{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunAmbientBalance", { 0.25f, 1.0f } },
 		{ "Shaders.Flashlight.Deferred.BeamStrength", { 0.0f, 3.0f } },
 		{ "Shaders.Flashlight.Deferred.BeamAnisotropy", { 0.0f, 0.92f } },
@@ -1509,6 +1510,7 @@ void SettingManager::LoadSettings() {
 		SettingsMain.Menu.KeyEditing = GetSettingI(sec, "KeyEditing");
 		SettingsMain.Menu.UseNumpadForEditing = GetSettingI(sec, "EntryUseNumpad");
 		SettingsMain.Menu.MasterSwitchModifier = GetSettingI(sec, "MasterSwitchModifier");
+		SettingsMain.Menu.ArtistMode = GetSettingI("Main.Menu.Developer", "ArtistMode") != 0;
 	}
 
 	{

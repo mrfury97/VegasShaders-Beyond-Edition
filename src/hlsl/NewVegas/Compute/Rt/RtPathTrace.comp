@@ -687,14 +687,27 @@ vec3 FresnelF0(Surface s) {
 	if (s.kind == kKindHair) return clamp(s.albedo, vec3(0.004), vec3(0.04));
 	return mix(vec3(s.kind == kKindSkin ? 0.028 : s.f0), s.albedo, s.metal);
 }   // (skin: Skin.hlsl SKIN_F0; plain: 0.04 or ScreenHit's decoded FD_SV_F0)
-// (2026-11-07 ptaaa-denoiser) the specular albedo PTDenoiseSplit divides the specular light by: Karis' fit of the split-sum environment
-// BRDF (as DlssRRGuides.comp / Shaders/Includes/PBR.hlsl EnvBRDFApprox), clamped to 1. Only a demodulation factor (the show pass
-// multiplies the same stored value back), so its accuracy changes how much texture the denoiser sees, never the light.
+// Experimental fork (Wave 3): register-only 6-dot analytical fit to RayEngine's 16x16 exact split-sum GGX table
+// (replaces kSplitSum8[128] dynamic array to eliminate local-memory spills and speed up Vulkan pipeline compile).
 vec3 EnvBrdfApprox(vec3 f0, float rough, float nv) {
-	const vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-	const float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-	const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-	return clamp(f0 * ab.x + ab.y, vec3(0.0), vec3(1.0));
+	const float x = clamp(nv, 0.0, 1.0);
+	const float y = clamp(rough, 0.0, 1.0);
+	const float x2 = x * x, x3 = x2 * x, y2 = y * y, y3 = y2 * y;
+	const vec4 b0 = vec4(1.0, x, y, x2);
+	const vec4 b1 = vec4(x * y, y2, x3, x2 * y);
+	const vec4 b2 = vec4(x * y2, y3, x3 * y, x2 * y2);
+	const vec3 b3 = vec3(x * y3, x3 * y2, x2 * y3);
+	const float scale = clamp(
+		dot(b0, vec4(-0.025812, 3.635205, 1.720487, -4.398216)) +
+		dot(b1, vec4(-3.633159, -0.594492, 1.805396, 1.982297)) +
+		dot(b2, vec4(0.119069, -0.175382, 0.140461, -0.022668)) +
+		dot(b3, vec3(-0.338818, -0.340074, 0.453402)), 0.0, 1.0);
+	const float bias = clamp(
+		dot(b0, vec4(0.996391, -3.575405, -1.617755, 4.303923)) +
+		dot(b1, vec4(3.495932, 0.720172, -1.737669, -1.969354)) +
+		dot(b2, vec4(-0.980025, -0.044903, -0.088625, 0.562413)) +
+		dot(b3, vec3(0.104109, 0.025069, -0.193204)), 0.0, 1.0);
+	return clamp(f0 * scale + bias, vec3(0.01), vec3(1.0));
 }
 float GgxD(float nh, float a2) { float d = nh * nh * (a2 - 1.0) + 1.0; return a2 / (3.14159265 * d * d); }
 float SmithG1(float x, float a2) { return 2.0 * x / (x + sqrt(a2 + (1.0 - a2) * x * x)); }
@@ -1053,7 +1066,7 @@ const int kEmissiveRow = 50;   // RtEmissiveRow.h kRow (after the frame row)
 // reservoirs (and the emissive one clear of the cache); a region that does not is off this frame. Same answers wherever the host's layout
 // is right (core\RtPathTrace.cpp CacheBaseWords / EmissiveBaseWords). (tools/nvr-rt-playground sized its reservoirs for the old 4 words a
 // pixel: its cache's first entries lay under the second reservoir set, each pass writing over the other's words.)
-const uint kEmMax = 128u, kEmTriangles = 65536u, kEmWords = 128u * 32u + 65536u;   // RtEmissiveRow.h kMax, kTrianglesMax, kScratchWords
+const uint kEmMax = 128u, kEmTriangles = 65536u, kEmTreeWords = 256u * 8u, kEmWords = 128u * 32u + 65536u + kEmTreeWords;   // RtEmissiveRow.h kMax, kTrianglesMax, kTreeWords, kScratchWords
 const int kSplitBaseTexel = 300;   // UNOFFICIAL 2026-11-19 (Phase 3B): 3-pass PT split scratch base (4096-word pages)
 bool gScratchRestir = false, gScratchCache = false, gScratchSplit = false, gScratchSunSplit = false;
 uint gCacheBase = 0u, gCacheMask = 0u, gEmBase = 0u, gSplitTempBase = 0u, gSplitPayloadBase = 0u, gSunSplitBase = 0u;
@@ -1111,6 +1124,8 @@ void StoreSunSplit(ivec2 px, vec3 albedo) {
 int EmCount() { return gEmCount; }   // (hangfix: was the frame row's texel 22 .x, unchecked)
 uint EmBlock(int e) { return gEmBase + uint(e) * 32u; }
 uint EmList() { return gEmBase + kEmMax * 32u; }
+uint EmTree() { return gEmBase + kEmMax * 32u + kEmTriangles; }
+bool EmUseTree() { return gEmCount > 8 && scratch.words[EmTree()] == 0x54524545u; }
 float EmF(uint w) { return uintBitsToFloat(scratch.words[w]); }
 // (hangfix) a block's triangles and their place in the list: 1 .. kEmTriangles, the whole run inside the list (the trace's binary search
 // and its CDF reads stay in it)
@@ -1124,7 +1139,12 @@ float EmWeight(int e, vec3 hit, vec3 n) {
 	if (scratch.words[b] == 0u) return 0.0;
 	const vec3 l = vec3(EmF(b + 2u), EmF(b + 3u), EmF(b + 4u)) - p.origin.xyz - hit;
 	const float r = EmF(b + 5u), dist = length(l);
-	const float c = dist > r ? clamp(dot(n, l) / dist + r / dist, 0.0, 1.0) : 1.0;
+	// Experimental fork (RayEngine LightTree.h LIGHT_TREE_LOWEST_COSINE = 0.2):
+	// Cull spheres completely below the horizon, otherwise floor importance cosine at 0.2 so polished/wet
+	// floors still importance-sample grazing neon signs and distant emissives instead of starving them.
+	const float ndlPlusR = dot(n, l) + r;
+	if (dist > r && ndlPlusR <= 0.0) return 0.0;
+	const float c = dist > r ? clamp(max(ndlPlusR / dist, 0.2), 0.0, 1.0) : 1.0;
 	const float w = EmF(b + 1u) * c / max(dist * dist, r * r);
 	// (2026-11-11 pt-emissive-cost) PTEmissiveCut / PTEmissiveFloor: under the floor it is no candidate here (0 + 0: every weight as before)
 	return w >= gEmFloorBase + gEmFloorSun * max(dot(n, p.sunDir.xyz), 0.0) ? w : 0.0;
@@ -1188,20 +1208,85 @@ vec3 EmLe(uint g, uint prim, vec2 bary) {
 #endif
 	return le;
 }
+// Experimental fork (RayEngine LightTree.h — Conty & Kulla 2018):
+// AABB importance metric with exact backface culling + LIGHT_TREE_LOWEST_COSINE = 0.2 floor.
+float EmTreeImportance(uint node, vec3 hit, vec3 n) {
+	const uint at = EmTree() + node * 8u;
+	const float power = EmF(at + 3u);
+	if (!(power > 0.0)) return 0.0;
+	const vec3 lo = vec3(EmF(at + 0u), EmF(at + 1u), EmF(at + 2u)) - p.origin.xyz;
+	const vec3 hi = vec3(EmF(at + 4u), EmF(at + 5u), EmF(at + 6u)) - p.origin.xyz;
+	const vec3 bestCorner = mix(lo, hi, greaterThan(n, vec3(0.0)));
+	if (dot(bestCorner - hit, n) <= 0.0) return 0.0;
+	const vec3 cl = clamp(hit, lo, hi);
+	const vec3 dVec = cl - hit;
+	const vec3 halfExt = 0.5 * (hi - lo);
+	const float r2 = dot(halfExt, halfExt);
+	const float invD2 = 1.0 / max(dot(dVec, dVec), max(r2 * 0.25, 1.0));
+	const vec3 toC = 0.5 * (lo + hi) - hit;
+	const float distC = length(toC);
+	const float cosEst = distC > 1.0e-4 ? clamp(max((dot(n, toC) + sqrt(r2)) / distC, 0.2), 0.2, 1.0) : 1.0;
+	return power * cosEst * invD2;
+}
+
+float EmTreeProb(int e, vec3 hit, vec3 n) {
+	if (e < 0 || e >= EmCount() || scratch.words[EmBlock(e)] == 0u) return 0.0;
+	if (gEmFloor && !(EmWeight(e, hit, n) > 0.0)) return 0.0;
+	uint node = 128u + uint(e);
+	float pAcc = 1.0;
+	for (int lv = 0; lv < 7; lv++) {
+		const uint parent = node >> 1u;
+		const uint lc = parent << 1u, rc = lc | 1u;
+		const float lw = EmTreeImportance(lc, hit, n);
+		const float rw = EmTreeImportance(rc, hit, n);
+		const float sum = lw + rw;
+		if (!(sum > 0.0)) return 0.0;
+		const float pLeft = (lw > 0.0 && rw > 0.0) ? mix(lw / sum, 0.5, 0.125) : (lw > 0.0 ? 1.0 : 0.0);
+		pAcc *= (node == lc) ? pLeft : (1.0 - pLeft);
+		node = parent;
+	}
+	return pAcc;
+}
+
 // One emissive sample from a hit: instance, triangle, point (barycentrics quantized as the reservoirs keep them) and its density per unit
 // area; sets gEmTotal. false: nothing to sample
 bool EmPick(vec3 hit, vec3 n, out int e, out uint prim, out vec2 bary, out float pdfArea) {
 	e = -1; prim = 0u; bary = vec2(0.0); pdfArea = 0.0;
 	const int count = EmCount();
-	float total = 0.0, chosen = 0.0;
-	for (int k = 0; k < count; k++) {
-		const float w = EmWeight(k, hit, n);
-		if (!(w > 0.0)) continue;
-		total += w;
-		if (Rand() * total < w) { e = k; chosen = w; }
+	float instProb = 0.0;
+	if (EmUseTree()) {
+		const float rootImp = EmTreeImportance(1u, hit, n);
+		gEmTotal = rootImp;
+		if (!(rootImp > 0.0)) return false;
+		uint node = 1u;
+		float pAcc = 1.0;
+		for (int lv = 0; lv < 7; lv++) {
+			const uint lc = node << 1u, rc = lc | 1u;
+			const float lw = EmTreeImportance(lc, hit, n);
+			const float rw = EmTreeImportance(rc, hit, n);
+			const float sum = lw + rw;
+			if (!(sum > 0.0)) return false;
+			const float pLeft = (lw > 0.0 && rw > 0.0) ? mix(lw / sum, 0.5, 0.125) : (lw > 0.0 ? 1.0 : 0.0);
+			if (Rand() < pLeft) { node = lc; pAcc *= pLeft; }
+			else { node = rc; pAcc *= (1.0 - pLeft); }
+		}
+		const int leafE = int(node - 128u);
+		if (leafE < 0 || leafE >= count || scratch.words[EmBlock(leafE)] == 0u) return false;
+		if (gEmFloor && !(EmWeight(leafE, hit, n) > 0.0)) return false;
+		e = leafE;
+		instProb = pAcc;
+	} else {
+		float total = 0.0, chosen = 0.0;
+		for (int k = 0; k < count; k++) {
+			const float w = EmWeight(k, hit, n);
+			if (!(w > 0.0)) continue;
+			total += w;
+			if (Rand() * total < w) { e = k; chosen = w; }
+		}
+		gEmTotal = total;
+		if (e < 0) return false;
+		instProb = chosen / total;
 	}
-	gEmTotal = total;
-	if (e < 0) return false;
 	const uint b = EmBlock(e);
 	if (!EmListOk(b)) return false;   // (hangfix: a block whose run leaves the list gives no sample; the build never writes one)
 	const uint list = EmList() + scratch.words[b + 7u], tris = scratch.words[b + 6u];
@@ -1218,7 +1303,7 @@ bool EmPick(vec3 hit, vec3 n, out int e, out uint prim, out vec2 bary, out float
 	if (!(share > 0.0) || !EmTriangle(e, prim, g, a, bb, c)) return false;
 	const float area = 0.5 * length(cross(bb - a, c - a));
 	if (!(area > 0.0)) return false;
-	pdfArea = chosen / total * share / area;
+	pdfArea = instProb * share / area;
 	return true;
 }
 // The emissive light at a hit by one sample (no ReSTIR; EmPick drew it), MIS-weighted against the bounce ray (gEmMis) or in full, UNSHADOWED:
@@ -1260,7 +1345,8 @@ float EmPdfAt(uint instance, uint prim, vec3 dir, float t, vec3 prevHit, vec3 pr
 	if (!(area > 0.0)) return 0.0;
 	const float cy = abs(dot(x / (2.0 * area), dir));
 	if (cy <= 1.0e-6) return 0.0;
-	return EmWeight(e, prevHit, prevN) / prevTotal * share / area * t * t / cy;
+	const float instProb = EmUseTree() ? EmTreeProb(e, prevHit, prevN) : EmWeight(e, prevHit, prevN) / prevTotal;
+	return instProb * share / area * t * t / cy;
 }
 
 // ---- UNOFFICIAL 2026-11-07 PTRestirDI: ReSTIR DI for the lamps at the first hit (RT-PATH-TRACING.md section 47; Bitterli et al. 2020,

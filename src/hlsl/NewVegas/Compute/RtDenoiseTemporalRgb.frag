@@ -50,13 +50,14 @@ layout(push_constant) uniform Push {
 layout(set = 1, binding = 8) uniform texture2D t_conf;   // (test-after-110 merge: 8, after the soft mask on 7)
 float ConfidenceAt(vec2 at) {
     const vec2 grid = vec2(pc.confW, pc.confH);
+    const vec2 invGrid = 1.0 / grid;
     const vec2 f = at * (1.0 / pc.params.zw) / pc.confTile - 0.5;
     const vec2 t = floor(f), b = f - t;
     float c = 0.0;
     for (int k = 0; k < 4; k++) {
         const vec2 o = vec2(k & 1, k >> 1);
         const vec2 q = clamp(t + o, vec2(0.0), grid - 1.0);
-        c += textureLod(sampler2D(t_conf, NVR_SAMPLER(pc.samplerIndex)), (q + 0.5) / grid, 0.0).r *
+        c += textureLod(sampler2D(t_conf, NVR_SAMPLER(pc.samplerIndex)), (q + 0.5) * invGrid, 0.0).r *
             (o.x > 0.5 ? b.x : 1.0 - b.x) * (o.y > 0.5 ? b.y : 1.0 - b.y);
     }
     return clamp(c, 0.0, 1.0);
@@ -82,19 +83,26 @@ vec3 FireflyExcess(vec3 excess, vec3 kept) {
 // excess is not thrown away: o_d carries it (x this frame's blend weight) and RtDenoiseFirefly.frag spreads it over the 5 x 5 round,
 // into the history. So the light of rare bright paths (a glow panel only bounces find) is kept as a soft spread instead of white dots.
 // The anti-lag's fast history then takes the clamped sample (fed the raw one, a firefly pulled the long history up to it: a dot).
-float FireflyLimit(vec2 at, float viewZ, out bool actorNear) {
+// Experimental fork (Wave 3): single-pass 3x3 neighborhood scan feeds AntiFirefly, actorShadowNear, AND
+// HistoryClamp (m1/m2) simultaneously, saving 9 duplicate t_noisy fetches per pixel when both are active.
+float FireflyLimit(vec2 at, float viewZ, vec3 centerRgb, out bool actorNear, out vec3 clampM1, out vec3 clampM2) {
     float m1 = 0.0, m2 = 0.0, m3 = 0.0;
     int count = 0;
     actorNear = false;
+    clampM1 = centerRgb;
+    clampM2 = centerRgb * centerRgb;
+    const bool needClamp = pc.clampK > 0.0;
+    const float zTol = max(0.08 * viewZ, 6.0);
     const vec2 lo = 0.5 * pc.params.zw, hi = max(pc.rect.xy - 0.5 * pc.params.zw, lo);
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++)
             if (dx != 0 || dy != 0) {
                 const vec2 quv = clamp(at + vec2(dx, dy) * pc.params.zw, lo, hi);
+                const vec4 q = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0);
+                if (needClamp) { clampM1 += q.rgb; clampM2 += q.rgb * q.rgb; }
                 const float qLin = textureLod(sampler2D(t_depth, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0).r;
                 const float qZ = (qLin > 0.0 && qLin < 0.999) ? min(qLin * pc.forward.w, 60000.0) : 0.0;
-                if (viewZ > 0.0 && (qZ <= 0.0 || abs(qZ - viewZ) > max(0.08 * viewZ, 6.0))) continue;
-                const vec4 q = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0);
+                if (viewZ > 0.0 && (qZ <= 0.0 || abs(qZ - viewZ) > zTol)) continue;
                 const float ql = luma(q.rgb);
                 if (ql >= m1) { m3 = m2; m2 = m1; m1 = ql; }
                 else if (ql >= m2) { m3 = m2; m2 = ql; }
@@ -122,7 +130,7 @@ bool HistoryAt(vec2 prevUv, float expectedZ, float tolerance, out vec4 ha, out v
         const float w = (o.x > 0.5 ? b.x : 1.0 - b.x) * (o.y > 0.5 ? b.y : 1.0 - b.y);
         const vec2 q = t + o;
         if (w <= 0.0 || any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, size))) continue;
-        const vec2 quv = (q + 0.5) / size;
+        const vec2 quv = (q + 0.5) * pc.params.zw;
         const vec4 tb = textureLod(sampler2D(t_historyB, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0);
         if (!(abs(tb.g - expectedZ) <= tolerance)) continue;
         const vec4 ta = textureLod(sampler2D(t_historyA, NVR_SAMPLER(pc.samplerIndex)), quv, 0.0);
@@ -153,16 +161,24 @@ void main() {
     // UNOFFICIAL 2026-11-20: also detect moving-actor shadow blockers (t_noisy.a < 0) in the 3x3 neighbourhood with zero extra fetches when AntiFirefly is on
     bool actorShadowNear = noisySample.a < 0.0;
     float spatialLimit = 1.0e30;
+    bool haveClampStats = false;
+    vec3 clampM1 = vec3(0.0), clampM2 = vec3(0.0);
     if (NVR_FIREFLY_K > 0.0) {
         bool neighActor = false;
-        spatialLimit = FireflyLimit(uv, viewZ, neighActor);
+        spatialLimit = FireflyLimit(uv, viewZ, value, neighActor, clampM1, clampM2);
         actorShadowNear = actorShadowNear || neighActor;
-    } else if (!actorShadowNear) {
+        haveClampStats = pc.clampK > 0.0;
+    } else if (!actorShadowNear || pc.clampK > 0.0) {
+        clampM1 = value; clampM2 = value * value;
         const vec2 lo = 0.5 * pc.params.zw, hi = max(pc.rect.xy - 0.5 * pc.params.zw, lo);
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++)
-                if ((dx != 0 || dy != 0) && textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), clamp(uv + vec2(dx, dy) * pc.params.zw, lo, hi), 0.0).a < 0.0)
-                    actorShadowNear = true;
+                if (dx != 0 || dy != 0) {
+                    const vec4 q = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), clamp(uv + vec2(dx, dy) * pc.params.zw, lo, hi), 0.0);
+                    if (q.a < 0.0) actorShadowNear = true;
+                    if (pc.clampK > 0.0) { clampM1 += q.rgb; clampM2 += q.rgb * q.rgb; }
+                }
+        haveClampStats = pc.clampK > 0.0;
     }
     vec3 c = l > spatialLimit ? value * (spatialLimit / l) : value;
     float excessWeight = 1.0, fastWeight = 1.0;
@@ -216,14 +232,18 @@ void main() {
                     // longer there (a trailing shadow, a lamp's pool lagging); clamp it to what this frame's 3 x 3 neighbourhood allows,
                     // wide (clampK deviations: one noisy path a pixel has a wide spread) so a still picture keeps accumulating.
                     if (pc.clampK > 0.0) {
-                        vec3 m1 = vec3(0.0), m2 = vec3(0.0);
-                        const vec2 lo = 0.5 * pc.params.zw, hi = max(pc.rect.xy - 0.5 * pc.params.zw, lo);
-                        for (int dy = -1; dy <= 1; dy++)
-                            for (int dx = -1; dx <= 1; dx++) {
-                                const vec3 q3 = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), clamp(uv + vec2(dx, dy) * pc.params.zw, lo, hi), 0.0).rgb;
-                                m1 += q3; m2 += q3 * q3;
-                            }
-                        m1 /= 9.0; m2 /= 9.0;
+                        vec3 m1 = clampM1, m2 = clampM2;
+                        if (!haveClampStats) {
+                            m1 = value; m2 = value * value;
+                            const vec2 lo = 0.5 * pc.params.zw, hi = max(pc.rect.xy - 0.5 * pc.params.zw, lo);
+                            for (int dy = -1; dy <= 1; dy++)
+                                for (int dx = -1; dx <= 1; dx++)
+                                    if (dx != 0 || dy != 0) {
+                                        const vec3 q3 = textureLod(sampler2D(t_noisy, NVR_SAMPLER(pc.samplerIndex)), clamp(uv + vec2(dx, dy) * pc.params.zw, lo, hi), 0.0).rgb;
+                                        m1 += q3; m2 += q3 * q3;
+                                    }
+                        }
+                        m1 *= (1.0 / 9.0); m2 *= (1.0 / 9.0);
                         const vec3 dev = sqrt(max(m2 - m1 * m1, vec3(0.0)));
                         ha.rgb = clamp(ha.rgb, max(m1 - pc.clampK * dev, vec3(0.0)), m1 + pc.clampK * dev);
                     }

@@ -92,6 +92,7 @@ public:
 	static bool			EarlyPtWanted();									// env NVR_RT_EARLY_PT set (read once)
 	static bool			SubmitEarly(IDirect3DDevice9* Device, const User* user);	// true: signalled for this user alone and pending
 	static bool			EarlyPending();									// a Submit is open
+	static bool			RecordingEarly();								// true while SubmitEarly is recording passes (before world/CombineDepth)
 	static void			CollectEarly(IDirect3DDevice9* Device);			// waits for the pending frame + its copies; no-op when nothing is pending
 	// this user's Record went with this game frame's SubmitEarly (true from the submit to the frame's end, also after the collect):
 	// RtCore::Frame does not record it again

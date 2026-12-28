@@ -33,7 +33,8 @@ namespace RtEmissiveRow {
 	constexpr int		kRowFloats = kMax * kEntryFloats;	// 1024 texels (the lamp image is 1152 wide)
 	constexpr uint32_t	kTrianglesMax = 65536;	// the list's room
 	constexpr uint32_t	kBlockWords = 32;
-	constexpr uint32_t	kScratchWords = kMax * kBlockWords + kTrianglesMax;
+	constexpr uint32_t	kTreeWords = 256 * 8;	// Experimental fork: 256-node binary LightTree heap (8 words/node = 8 KB)
+	constexpr uint32_t	kScratchWords = kMax * kBlockWords + kTrianglesMax + kTreeWords;
 	constexpr int		kFrameTexel = 22;		// the frame row's texel: (count, the list's first scratch word / 4096)
 
 	struct Source {

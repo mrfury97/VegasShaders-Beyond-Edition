@@ -27,6 +27,8 @@ layout(location = 0) out vec4 o_a;
 layout(location = 1) out vec4 o_b;
 
 void main() {
+    const vec2 rectMax = (pc.size.z > 0.0 && pc.size.w > 0.0) ? pc.size.zw : vec2(1.0);
+    if (uv.x >= rectMax.x || uv.y >= rectMax.y) { o_a = vec4(0.0); o_b = vec4(0.0); return; }
     const vec4 ca = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0);
     const vec4 cb = textureLod(sampler2D(t_b, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0);
     o_b = cb;
@@ -35,7 +37,7 @@ void main() {
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             const vec2 at = uv + vec2(x, y) * pc.size.xy;
-            if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(1.0)))) continue;   // (the clamping sampler would count an edge texel twice)
+            if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, rectMax))) continue;   // (the clamping sampler would count an edge texel twice)
             const vec4 e = textureLod(sampler2D(t_excess, NVR_SAMPLER(pc.samplerIndex)), at, 0.0);
             if (dot(e, e) <= 0.0) continue;
             const float tbz = textureLod(sampler2D(t_b, NVR_SAMPLER(pc.samplerIndex)), at, 0.0).g;

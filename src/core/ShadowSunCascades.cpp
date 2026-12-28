@@ -553,6 +553,23 @@ void ShadowManager::RecalculateBillboardVectors(D3DXVECTOR3* SunDir) {
 	BillboardUp = NiVector4(up.x, up.y, up.z, 0.0f);
 }
 
+static bool IsMoverSphereInCascade(const D3DXVECTOR4& mover, const ShadowsExteriorEffect::ShadowMapSettings* ShadowMap, float pad) {
+	const NiFrustumPlanes* planes = &ShadowMap->ShadowMapFrustumPlanes;
+	for (UInt32 p = 0; p < NiFrustumPlanes::MaxPlanes; p++) {
+		if (!planes->IsPlaneActive(p)) continue;
+		const NiPlane& plane = planes->CullingPlanes[p];
+		const float distance = plane.Normal.x * mover.x + plane.Normal.y * mover.y + plane.Normal.z * mover.z - plane.Constant;
+		if (distance < -(mover.w + pad)) return false;
+	}
+	return true;
+}
+
+static float WrapAngleDiff(float a, float b) {
+	float d = fabsf(a - b);
+	if (d > 3.14159265f) d = fabsf(d - 6.2831853f);
+	return d;
+}
+
 /*
 * Renders the different shadow maps: Near, Far, Ortho.
 */
@@ -567,6 +584,7 @@ static int CollectProcessListMovers(Actor** out, int maxActors) {
 			for (UInt32 i = begin; i < end && n < maxActors; i++) {
 				Actor* actor = data[i];
 				if (!actor || !actor->IsActor() || (TESObjectREFR*)actor == (TESObjectREFR*)Player || (actor->flags & 0x800) != 0) continue;
+				if (actor->parentCell && actor->parentCell->IsInterior()) continue;
 				out[n++] = actor;
 			}
 		}
@@ -574,18 +592,32 @@ static int CollectProcessListMovers(Actor** out, int maxActors) {
 	return n;
 }
 
-// CachedDistantShadows: the characters (and the player) in the loaded cells, as world bound spheres.
+// CachedDistantShadows & NearCascadeInterval: the characters (and the player) in the loaded cells + process lists, as world bound spheres + motion state.
 void ShadowManager::CollectMovers(const D3DXVECTOR3& SunDir) {
 	FrameMovers.clear();
+	FrameMoverEntries.clear();
 	// How far a shadow reaches sideways per unit of height, for the current sun (capped for a sun near the horizon).
 	MoverShadowStretch = min(sqrtf(SunDir.x * SunDir.x + SunDir.y * SunDir.y) / max(SunDir.z, 0.1f), 10.0f);
 	auto add = [this](NiNode* node, const TESObjectREFR* ref) {
-		if (!node || node->m_flags & NiAVObject::APP_CULLED) return;
+		if (!node || !ref || (node->m_flags & NiAVObject::APP_CULLED) || (ref->flags & 0x800) != 0) return;
+		for (const FrameMoverEntry& existing : FrameMoverEntries)
+			if (existing.snap.ref == ref) return;
+		D3DXVECTOR4 sphere;
 		NiBound* bound = node->GetWorldBound();
 		if (bound && isfinite(bound->Radius) && isfinite(bound->Center.x) && isfinite(bound->Center.y) && isfinite(bound->Center.z) && bound->Radius <= 2000.0f)
-			FrameMovers.push_back(D3DXVECTOR4(bound->Center.x, bound->Center.y, bound->Center.z, bound->Radius));
-		else if (ref)	// exploded child bound (e.g. counter-scaled weapon anim node): keep a sane mover sphere at the actor's position
-			FrameMovers.push_back(D3DXVECTOR4(ref->pos.x, ref->pos.y, ref->pos.z + 64.0f, 128.0f));
+			sphere = D3DXVECTOR4(bound->Center.x, bound->Center.y, bound->Center.z, bound->Radius);
+		else	// exploded child bound (e.g. counter-scaled weapon anim node): keep a sane mover sphere at the actor's position
+			sphere = D3DXVECTOR4(ref->pos.x, ref->pos.y, ref->pos.z + 64.0f, 128.0f);
+		FrameMovers.push_back(sphere);
+		FrameMoverEntry entry;
+		entry.sphere = sphere;
+		entry.snap.ref = ref;
+		entry.snap.refPos = D3DXVECTOR3(ref->pos.x, ref->pos.y, ref->pos.z);
+		entry.snap.nodePos = D3DXVECTOR3(node->m_worldTransform.pos.x, node->m_worldTransform.pos.y, node->m_worldTransform.pos.z);
+		entry.snap.rot = D3DXVECTOR3(ref->rot.x, ref->rot.y, ref->rot.z);
+		entry.snap.boundCenter = D3DXVECTOR3(sphere.x, sphere.y, sphere.z);
+		entry.snap.boundRadius = sphere.w;
+		FrameMoverEntries.push_back(entry);
 	};
 	add(Player->GetNode(), Player);
 	if (!Player->GetWorldSpace()) return;
@@ -595,6 +627,62 @@ void ShadowManager::CollectMovers(const D3DXVECTOR3& SunDir) {
 		Actor* actor = actors[i];
 		add(actor->GetNode(), actor);
 	}
+}
+
+void ShadowManager::SnapshotNearCascadeMovers(ShadowsExteriorEffect::ShadowMapSettings* ShadowMap) {
+	NearCascadeMovers.clear();
+	if (ShadowMap && ShadowMap->Forms.Actors) {
+		for (const FrameMoverEntry& entry : FrameMoverEntries) {
+			if (IsMoverSphereInCascade(entry.sphere, ShadowMap, 64.0f))
+				NearCascadeMovers.push_back(entry.snap);
+		}
+	}
+	NearCascadeMoverSnapValid = true;
+}
+
+// NearCascadeInterval > 1 skips odd frames of MapNear while shifting ShadowCameraToLight by camera translation.
+// Static world geometry stays locked, but any moving/turning/animating actor (player or NPC) inside MapNear
+// leaves a 1-frame-old ghost caster in TESR_ShadowAtlas that self-shadows its own back at 30 Hz.
+// Refresh MapNear on skipped frames whenever any actor inside MapNear moved/rotated/changed bounds or entered/left,
+// or when the sun stepped or the camera whipped rapidly; keep skipping when everyone inside MapNear is still.
+bool ShadowManager::NearCascadeNeedsMoverRefresh(ShadowsExteriorEffect::ShadowMapSettings* ShadowMap, const D3DXVECTOR3& SunDir) const {
+	if (!ShadowMap) return false;
+	if (!NearCascadeMoverSnapValid) return true;
+	const D3DXVECTOR3 sunMoved = SunDir - CascadeRefreshSun[MapNear];
+	if (D3DXVec3LengthSq(&sunMoved) > 1e-8f) return true;
+	const D3DXVECTOR3 camera = WorldSceneGraph->camera->m_worldTransform.pos.toD3DXVEC3();
+	const D3DXVECTOR3 forward(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);
+	const D3DXVECTOR3 moved = camera - CascadeRefreshCamera[MapNear];
+	const float moveDist = D3DXVec3Length(&moved);
+	const float radius = ShadowMap->ShadowMapCascadeCenterRadius.w;
+	if (radius > 0.0f && moveDist > 0.12f * radius) return true;
+	if (D3DXVec3LengthSq(&CascadeRefreshForward[MapNear]) > 0.25f &&
+		D3DXVec3Dot(&forward, &CascadeRefreshForward[MapNear]) < 0.985f)
+		return true;
+	if (!ShadowMap->Forms.Actors) return false;
+	const float pad = moveDist + 64.0f;
+	size_t matched = 0;
+	for (const FrameMoverEntry& entry : FrameMoverEntries) {
+		if (!IsMoverSphereInCascade(entry.sphere, ShadowMap, pad)) continue;
+		const NearMoverSnapshot* prev = nullptr;
+		for (const NearMoverSnapshot& s : NearCascadeMovers) {
+			if (s.ref == entry.snap.ref) { prev = &s; break; }
+		}
+		if (!prev) return true;	// actor entered MapNear or became visible (e.g. 1st -> 3rd person)
+		matched++;
+		const D3DXVECTOR3 dRefPos = entry.snap.refPos - prev->refPos;
+		const D3DXVECTOR3 dNodePos = entry.snap.nodePos - prev->nodePos;
+		if (D3DXVec3LengthSq(&dRefPos) > 0.01f || D3DXVec3LengthSq(&dNodePos) > 0.01f) return true;
+		if (WrapAngleDiff(entry.snap.rot.x, prev->rot.x) > 0.004f ||
+			WrapAngleDiff(entry.snap.rot.y, prev->rot.y) > 0.004f ||
+			WrapAngleDiff(entry.snap.rot.z, prev->rot.z) > 0.004f)
+			return true;
+		const D3DXVECTOR3 dBound = entry.snap.boundCenter - prev->boundCenter;
+		if (D3DXVec3LengthSq(&dBound) > 0.1225f || fabsf(entry.snap.boundRadius - prev->boundRadius) > 0.5f)
+			return true;
+	}
+	if (matched != NearCascadeMovers.size()) return true;	// actor left MapNear or was culled/disabled
+	return false;
 }
 
 // Whether a character's shadow could come from this cascade. The planes are the ones from the cascade's last
@@ -633,9 +721,9 @@ void ShadowManager::LogSunShadowStats(bool cachedDistant) {
 	SunStats.Characters += (unsigned)FrameMovers.size();
 	if (++SunStats.Frames < 240) return;
 	const float perFrame = 100.0f / SunStats.Frames;
-	Logger::Log("CACHED DISTANT SHADOWS %u frames: redrawn %% of frames (scheduled + for characters): near %.0f, "
+	Logger::Log("CACHED DISTANT SHADOWS %u frames: redrawn %% of frames (scheduled + for characters): near %.0f + %.0f, "
 		"middle %.0f + %.0f, far %.0f + %.0f, LOD %.0f + %.0f; characters tracked %.1f",
-		SunStats.Frames, SunStats.Scheduled[MapNear] * perFrame,
+		SunStats.Frames, SunStats.Scheduled[MapNear] * perFrame, SunStats.ForCharacters[MapNear] * perFrame,
 		SunStats.Scheduled[MapMiddle] * perFrame, SunStats.ForCharacters[MapMiddle] * perFrame,
 		SunStats.Scheduled[MapFar] * perFrame, SunStats.ForCharacters[MapFar] * perFrame,
 		SunStats.Scheduled[MapLod] * perFrame, SunStats.ForCharacters[MapLod] * perFrame,

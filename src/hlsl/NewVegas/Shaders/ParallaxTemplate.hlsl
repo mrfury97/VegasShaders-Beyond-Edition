@@ -704,7 +704,7 @@ PS_OUTPUT main(PS_INPUT pin)
         PSLightColor[lightIndex] = float4(LinColor(PSLightColorIn[lightIndex].rgb), PSLightColorIn[lightIndex].a);
     #ifdef PAR_AMBIENT
         AmbientColor = float4(LinColor(AmbientColorIn.rgb), AmbientColorIn.a);
-        [branch] if (TESR_SharpSky.w > 0.5f && TESR_PBRExtraData.y <= 1.0e-4f && TESR_LinearLighting.x > 1.0f) {
+        [branch] if (TESR_SharpSky.w > 0.5f && TESR_SharpSky.w < 1.5f && TESR_PBRExtraData.y <= 1.0e-4f && TESR_LinearLighting.x > 1.0f) {
             const float ambLum = dot(max(AmbientColor.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
             if (ambLum > 1.0e-6f) {
                 const float3 softAmb = pow(max(AmbientColor.rgb, 0.0f), 0.56f);

@@ -13,6 +13,7 @@ public:
 	struct LUTSettingsStruct {
 		float Strength;
 		bool  PreTonemapping, HDRCompat;
+		bool  AfterImageAdjustDay, AfterImageAdjustNight, AfterImageAdjustInterior;
 	};
 
 	LUTStruct          Constants;
@@ -33,6 +34,15 @@ public:
 	bool	ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) override;
 	ExtPass	extPass;
 	bool ShouldRender() override;
+	// Post-tonemap placement helpers (ignored when PreTonemapping is on):
+	// ShouldRenderEarly() = true when any active LUT slot runs in the original pre-Cinema/ImageAdjust slot (ColoringLUT).
+	// ShouldRenderLate()  = true when any active LUT slot runs after Cinema + ImageAdjust.
+	// PreparePass(bool late): sets Constants.Data / Constants.Blend for the early or late post-tonemap pass
+	// (single pass when active slots share placement; smooth split crossfade during exterior day/night transitions
+	// when AfterImageAdjustDay != AfterImageAdjustNight).
+	bool ShouldRenderEarly() const;
+	bool ShouldRenderLate() const;
+	void PreparePass(bool late);
 
 	void ScanLUTFolder();
 

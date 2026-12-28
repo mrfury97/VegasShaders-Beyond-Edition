@@ -59,6 +59,7 @@ namespace DisplaceShadows {
 	inline std::unordered_map<Key, Capture, KeyHash> Captures;
 	inline unsigned WorldScenes = 0;
 	inline bool Capturing = false;		// BeginWorld .. EndWorld, while wanted
+	inline bool WantCaptureForRt = false;	// UNOFFICIAL 2026-12-18: capture LandHeight (c34-c35) for RT displaced land even when CastShadows is off
 	inline bool Hooked = false;			// our DrawIndexedPrimitive is in the device's table (or below another hook that went on top)
 	inline DWORD Thread = 0;
 	inline bool LoadTried = false, LoadFailed = false;	// the caster shaders (LoadShaders)
@@ -108,7 +109,9 @@ namespace DisplaceShadows {
 	inline void BeginWorld(IDirect3DDevice9* device) {
 		WorldScenes++;
 		Capturing = false;
-		if (!device || !TheShaderManager->GameState.isExterior || !DxvkCompute::DisplaceShadowsWanted() || !LoadTried || LoadFailed) return;
+		const bool wantShadows = DxvkCompute::DisplaceShadowsWanted() && LoadTried && !LoadFailed;
+		const bool wantRt = WantCaptureForRt && DxvkCompute::DisplaceLandActive();
+		if (!device || !TheShaderManager->GameState.isExterior || (!wantShadows && !wantRt)) return;
 		void** table = *(void***)device;
 		if (!Hooked) {
 			DWORD old = 0;

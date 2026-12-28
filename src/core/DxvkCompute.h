@@ -174,6 +174,7 @@ public:
 	// by the RT scene's displaced copies (DisplaceRtSlack is).
 	static float				DisplaceMaxStrength();
 	static bool					DisplaceObjectsActive();
+	static float				DisplaceMipBias();
 
 	// Marks every compute path off for the session (logged once with the reason).
 	static void					Fail(const char* Reason);

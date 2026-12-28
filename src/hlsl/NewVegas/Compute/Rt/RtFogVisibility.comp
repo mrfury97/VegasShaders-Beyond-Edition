@@ -44,12 +44,13 @@ layout(set = 0, binding = 1, std140) uniform Pass {
 	vec4 cloud;         // x strength, y map width (m), z map size (texels), w cloud base (m)
 	vec4 cloudCentre;   // xy the map's centre (m, on the cloud base), z metres per unit (1 / 70), w unused
 	vec4 cloudLight;    // xyz the light the map was drawn along (z >= 0.25), w unused
-	vec4 camera;        // xyz the camera's world position (units): the scene is camera relative
+	vec4 camera;        // xyz the camera's world position (units): the scene is camera relative; w > 0.5: binding 6 holds tileDepthImage
 } p;
-layout(set = 0, binding = 2, r16f) uniform writeonly image2D visibilityImage;
-layout(set = 0, binding = 3, r16f) uniform readonly image2D historyImage;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D visibilityImage;
+layout(set = 0, binding = 3, rg16f) uniform readonly image2D historyImage;
 layout(set = 0, binding = 4, r16f) uniform readonly image2D alphaAtlas;      // RtCore::AlphaAtlasImage() (or a stand-in, rays.w 0)
 layout(set = 0, binding = 5, rgba16f) uniform readonly image2D cloudImage;   // (rtvol2) the clouds' shadow map, red = sunlight let through (cloud.x > 0)
+layout(set = 0, binding = 6, r32f) uniform readonly image2D tileDepthImage;  // Experimental fork: per-column farthest linear depth (VolumetricLightTileDepth)
 #define RT_ALPHA_ATLAS alphaAtlas
 #include "RtAlpha.glsl"
 
@@ -116,8 +117,14 @@ float cloudTransmittance(vec3 position) {
 	return mix(1.0, mix(1.0, mix(mix(a, b, f.x), mix(c, d, f.x), f.y), inside), clamp(p.cloud.x, 0.0, 1.0));
 }
 
-// Last frame's value at a scene-space point (trilinear over its grid); false: the point was outside last frame's grid. moved: how far
-// the point lies from the cell `cell` of last frame's grid, in cells (0 for a still camera)
+// Helper: read one cell (r = visibility, g = 1 traced / 0 occluded-skipped) from historyImage
+vec2 historyLoad(ivec3 t, ivec2 size) {
+	t = clamp(t, ivec3(0), ivec3(size - 1, 63));
+	return imageLoad(historyImage, ivec2(t.z % 8, t.z / 8) * size + t.xy).rg;
+}
+
+// Last frame's value at a scene-space point: skipped-cell-aware trilinear + 1D Catmull-Rom sharpening
+// along X/Y/Z clamped to the 8-corner AABB (eliminates trilinear smearing on camera pans and stale occluded bleed).
 bool history(vec3 position, ivec3 cell, out float value, out float moved) {
 	value = 0.0;
 	moved = 0.0;
@@ -133,11 +140,33 @@ bool history(vec3 position, ivec3 cell, out float value, out float moved) {
 	const ivec3 base = ivec3(floor(g));
 	const vec3 f = g - vec3(base);
 	float sum = 0.0;
+	float lo = 1.0, hi = 0.0;
 	for (int c = 0; c < 8; c++) {
 		const ivec3 o = ivec3(c & 1, (c >> 1) & 1, c >> 2);
-		const ivec3 t = clamp(base + o, ivec3(0), ivec3(size - 1, 63));
 		const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * (o.z == 1 ? f.z : 1.0 - f.z);
-		sum += w * imageLoad(historyImage, ivec2(t.z % 8, t.z / 8) * size + t.xy).r;
+		if (w <= 1.0e-5) continue;
+		const vec2 h = historyLoad(base + o, size);
+		if (h.g < 0.5) return false;   // occluded/skipped cell last frame: use fresh rays instead of stale history
+		sum += w * h.r;
+		lo = min(lo, h.r);
+		hi = max(hi, h.r);
+	}
+	// Lightweight 6-tap axis Catmull-Rom sharpening correction (prevents multi-frame trilinear blur when camera moves)
+	if (moved > 0.02 && hi > lo + 1e-4) {
+		const ivec3 ctr = clamp(ivec3(round(g)), ivec3(0), ivec3(size - 1, 63));
+		float sharp = 0.0;
+		const vec3 w0 = -0.5 * f * (1.0 - f) * (1.0 - f);
+		const vec3 w3 = -0.5 * f * f * (1.0 - f);
+		const vec2 xm = historyLoad(ivec3(base.x - 1, ctr.yz), size);
+		const vec2 xp = historyLoad(ivec3(base.x + 2, ctr.yz), size);
+		if (xm.g > 0.5 && xp.g > 0.5) sharp += w0.x * (xm.r - sum) + w3.x * (xp.r - sum);
+		const vec2 ym = historyLoad(ivec3(ctr.x, base.y - 1, ctr.z), size);
+		const vec2 yp = historyLoad(ivec3(ctr.x, base.y + 2, ctr.z), size);
+		if (ym.g > 0.5 && yp.g > 0.5) sharp += w0.y * (ym.r - sum) + w3.y * (yp.r - sum);
+		const vec2 zm = historyLoad(ivec3(ctr.xy, base.z - 1), size);
+		const vec2 zp = historyLoad(ivec3(ctr.xy, base.z + 2), size);
+		if (zm.g > 0.5 && zp.g > 0.5) sharp += w0.z * (zm.r - sum) + w3.z * (zp.r - sum);
+		sum = clamp(sum + sharp, lo, hi);
 	}
 	value = sum;
 	return true;
@@ -152,13 +181,37 @@ void main() {
 	const ivec3 cell = ivec3(texel - tile * size, tile.y * 8 + tile.x);
 	const float near = gridDepth(float(cell.z), p.grid.w), far = gridDepth(float(cell.z) + 1.0, p.grid.w);
 
+	// Experimental fork (RayEngine FogTileDepth + FogLight F4e):
+	// 1) Skip all sun rays for froxels strictly behind the 3x3 widened max depth (with 1-slice trilinear safety margin).
+	// 2) Clamp jittered sample depth in front of this column's farthest surface so wall-straddling froxels never sample inside solids.
+	float sampleFar = far;
+	if (p.camera.w > 0.5) {
+		const float ownFarthest = imageLoad(tileDepthImage, cell.xy).r;
+		float nearFarthest = ownFarthest;
+		for (int dy = -1; dy <= 1; dy++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				if (dx == 0 && dy == 0) continue;
+				const ivec2 at = clamp(cell.xy + ivec2(dx, dy), ivec2(0), size - 1);
+				nearFarthest = max(nearFarthest, imageLoad(tileDepthImage, at).r);
+			}
+		}
+		const float cullDepth = cell.z > 0 ? gridDepth(float(cell.z) - 1.0, p.grid.w) : 0.0;
+		if (cullDepth > nearFarthest) {
+			imageStore(visibilityImage, texel, vec4(1.0, 0.0, 0.0, 0.0));
+			return;
+		}
+		if (ownFarthest < far) {
+			sampleFar = clamp(ownFarthest, near + 1.0, far);
+		}
+	}
+
 	float result = 1.0;
 	if (p.sun.w > 0.5) {
 		const int n = clamp(int(p.rays.x + 0.5), 1, 8);
 		float lit = 0.0;
 		for (int k = 0; k < n; k++) {
 			const vec3 o = cellPoint(k, n, cell);
-			const vec3 position = p.origin.xyz + viewRay((vec2(cell.xy) + o.xy) / p.grid.xy) * mix(near, far, o.z);
+			const vec3 position = p.origin.xyz + viewRay((vec2(cell.xy) + o.xy) / p.grid.xy) * mix(near, sampleFar, o.z);
 			float v = length(position - p.origin.xyz) > p.forward.w ? 1.0 : sunRay(position);
 			if (p.cloud.x > 0.0 && v > 0.0) v *= cloudTransmittance(position);	// (rtvol2) ExpandedClouds; cloud.x 0: as before
 			lit += v;
@@ -173,5 +226,5 @@ void main() {
 		if (history(p.origin.xyz + viewRay((vec2(cell.xy) + 0.5) / p.grid.xy) * gridDepth(float(cell.z) + 0.5, p.grid.w), cell, last, moved))
 			result = mix(result, last, mix(p.rays.y, min(p.rays.y, p.trace.w), clamp(moved, 0.0, 1.0)));
 	}
-	imageStore(visibilityImage, texel, vec4(result, 0.0, 0.0, 0.0));
+	imageStore(visibilityImage, texel, vec4(result, 1.0, 0.0, 0.0));
 }

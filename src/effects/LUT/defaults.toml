@@ -3,8 +3,11 @@ DayLUT          = 'neutral_lut.png'    # Filename of the day LUT in Data/Texture
 NightLUT        = 'neutral_lut.png'    # Filename of the night LUT.
 InteriorLUT     = 'neutral_lut.png'    # Filename of the interior LUT.
 Strength        = 1.0 # [0.0-1.0] Overall LUT blend strength (0.0 = no effect, 1.0 = full).
-PreTonemapping  = false                # Apply LUT before game tonemapping (HDR input). Requires HDR LUTs or HDRCompat mode.
-HDRCompat       = true                 # Normalize HDR input to LUT range using max-channel scale. Disable if using a converted float16 DDS HDR LUT.
+PreTonemapping           = false                # Apply LUT before game tonemapping (HDR input). Requires HDR LUTs or HDRCompat mode.
+HDRCompat                = true                 # Normalize HDR input to LUT range using max-channel scale. Disable if using a converted float16 DDS HDR LUT.
+AfterImageAdjustDay      = false                # UNOFFICIAL, live: apply the Day LUT after ImageAdjust & ToneMapping (matches ReShade post-grade order).
+AfterImageAdjustNight    = false                # UNOFFICIAL, live: apply the Night LUT after ImageAdjust & ToneMapping (matches ReShade post-grade order).
+AfterImageAdjustInterior = false                # UNOFFICIAL, live: apply the Interior LUT after ImageAdjust & ToneMapping (matches ReShade post-grade order).
 
 [_Shaders.LUT.Status]
 Enabled = true                         # Applies a color lookup table. Ships with a neutral LUT so the default is a no-op until you swap in your own.

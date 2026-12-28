@@ -76,9 +76,28 @@ vec3 GlowEncode(vec3 c) {
     vec3 s1 = sqrt(c), s2 = sqrt(s1), s3 = sqrt(s2);
     return max(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * c, vec3(0.0));
 }
+vec4 BloomSoftCapTap(vec4 c) {
+    // UNOFFICIAL 2026-12-24: Color-preserving soft-knee HDR ceiling on BloomDownFirst inputs
+    // (encoded ~1.65 == ~3.0 linear untouched; extreme metal specular spikes roll smoothly toward ~2.65 == ~8.5 linear
+    // so sharp PBR/metal sun reflections cannot explode into solid opaque floaty bloom clouds).
+    c.rgb = safeHdr3(c.rgb);
+    const float peak = max(c.r, max(c.g, c.b));
+    const float knee = 1.65;
+    if (peak <= knee) return c;
+    const float headroom = 1.0;
+    const float ex = peak - knee;
+    const float comp = knee + headroom * (ex / (ex + headroom));
+    return vec4(c.rgb * (comp / peak), c.a);
+}
+
 vec4 GlowTap(vec4 c, float threshold) {
     vec3 lin = safeHdr3(GlowLinear(safeHdr3(c.rgb)));
     lin *= 1.0 + pc.glow.z * GlowAmount(lin, threshold);
+    const float lPeak = max(lin.r, max(lin.g, lin.b));
+    if (lPeak > 4.0) {
+        const float ex = lPeak - 4.0;
+        lin *= (4.0 + 5.5 * (ex / (ex + 5.5))) / lPeak;
+    }
     lin = safeHdr3(lin);
     return vec4(pc.glowExtra.y > 0.0 ? lin : GlowEncode(lin), c.a);
 }
@@ -89,22 +108,22 @@ vec4 DownsampleFirst(texture2D buf, sampler smp, vec2 uv) {
     const float x = pc.resolution.z;
     const float y = pc.resolution.w;
 
-    vec4 a = tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y + 2.0 * y));
-    vec4 b = tap(buf, smp, vec2(uv.x, uv.y + 2.0 * y));
-    vec4 c = tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y + 2.0 * y));
+    vec4 a = BloomSoftCapTap(tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y + 2.0 * y)));
+    vec4 b = BloomSoftCapTap(tap(buf, smp, vec2(uv.x, uv.y + 2.0 * y)));
+    vec4 c = BloomSoftCapTap(tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y + 2.0 * y)));
 
-    vec4 d = tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y));
-    vec4 e = tap(buf, smp, vec2(uv.x, uv.y));
-    vec4 f = tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y));
+    vec4 d = BloomSoftCapTap(tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y)));
+    vec4 e = BloomSoftCapTap(tap(buf, smp, vec2(uv.x, uv.y)));
+    vec4 f = BloomSoftCapTap(tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y)));
 
-    vec4 g = tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y - 2.0 * y));
-    vec4 h = tap(buf, smp, vec2(uv.x, uv.y - 2.0 * y));
-    vec4 i = tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y - 2.0 * y));
+    vec4 g = BloomSoftCapTap(tap(buf, smp, vec2(uv.x - 2.0 * x, uv.y - 2.0 * y)));
+    vec4 h = BloomSoftCapTap(tap(buf, smp, vec2(uv.x, uv.y - 2.0 * y)));
+    vec4 i = BloomSoftCapTap(tap(buf, smp, vec2(uv.x + 2.0 * x, uv.y - 2.0 * y)));
 
-    vec4 j = tap(buf, smp, vec2(uv.x - x, uv.y + y));
-    vec4 k = tap(buf, smp, vec2(uv.x + x, uv.y + y));
-    vec4 l = tap(buf, smp, vec2(uv.x - x, uv.y - y));
-    vec4 m = tap(buf, smp, vec2(uv.x + x, uv.y - y));
+    vec4 j = BloomSoftCapTap(tap(buf, smp, vec2(uv.x - x, uv.y + y)));
+    vec4 k = BloomSoftCapTap(tap(buf, smp, vec2(uv.x + x, uv.y + y)));
+    vec4 l = BloomSoftCapTap(tap(buf, smp, vec2(uv.x - x, uv.y - y)));
+    vec4 m = BloomSoftCapTap(tap(buf, smp, vec2(uv.x + x, uv.y - y)));
 
     if (pc.glow.z > 0.0 || pc.glowExtra.y > 0.0) {
         float t = max(pc.glow.w, 0.002); // GlowBoost's threshold (a floor: a pitch-black cell)

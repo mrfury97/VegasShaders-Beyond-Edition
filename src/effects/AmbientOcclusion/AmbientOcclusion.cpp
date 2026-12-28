@@ -775,7 +775,8 @@ IDirect3DTexture9* AmbientOcclusionEffect::RtDenoisedGI(IDirect3DDevice9* Device
 	// UNOFFICIAL 2026-11-12 (sungi p4, STUDY F7 / phase 4) SunGI outdoors ([Shaders.AmbientOcclusion.RT] GIDenoiseSunGI, default true; off = the settings above
 	// only) and RoomGI indoors (GIDenoiseRoomGI, default true): Kernel 5, Iterations 3, guided by lit frame + albedo buffer, ObjectMotion, GIDenoiseTune.
 	const bool roomGiDenoise = RtAmbient::RoomGIIndoors() && RtAmbient::Current.GIDenoiseRoomGI;
-	if ((RtAmbient::SunGIOutdoors() && RtAmbient::Current.GIDenoiseSunGI) || roomGiDenoise) {
+	const bool extGiDenoise = !RtAmbient::InteriorNow && RtAmbient::Current.GIDenoiseSunGI;
+	if (extGiDenoise || roomGiDenoise) {
 		s.HistoryClamp = 1.5f;
 		// UNOFFICIAL 2026-12-24 (Refrain 2 GI opt): honor user's DenoiseKernel (3 = 9 taps/pass, ~2.5x cheaper than 5 = 25 taps/pass)
 		// instead of unconditionally forcing Kernel 5 on SunGI/RoomGI, while keeping all 3 guided A-Trous levels intact.
@@ -1003,8 +1004,12 @@ void AmbientOcclusionEffect::RtRecord(IDirect3DDevice9* Device) {
 		// UNOFFICIAL 2026-11-12 (sungi p5) in replace mode the sky light of the misses REPLACES the game's ambient, so it must come back at x1:
 		// AmbientLight multiplies the whole GI by GIStrength, so the misses' weight is 1 / that strength (capped at 3.5: gi.y > 5 is SkyMissSH's flag).
 		const float giStrengthNow = TheShaderManager->GameState.isExterior && rt.GIStrengthNight >= 0.0f ? std::lerp(rt.GIStrengthNight, rt.GIStrength, TheShaderManager->GameState.transitionCurve) : rt.GIStrength;
-		const float giSky = replaceSky ? std::clamp(1.0f / (std::max)(giStrengthNow, 0.05f), 0.0f, 3.5f) : !TheShaderManager->GameState.isExterior ? 0.0f : rt.GISkyNight < 0.0f ? rt.GISky : std::lerp(rt.GISkyNight, rt.GISky, TheShaderManager->GameState.transitionCurve);
-		c.gi = D3DXVECTOR4(rt.GIDistance, 1.0f + giSky, (float)RtGILamps(c), rt.GIAmbient);
+		const float invGiStrength = std::clamp(1.0f / (std::max)(giStrengthNow, 0.05f), 0.0f, 3.5f);
+		const float giSky = replaceSky ? invGiStrength : !TheShaderManager->GameState.isExterior ? 0.0f : rt.GISkyNight < 0.0f ? rt.GISky : std::lerp(rt.GISkyNight, rt.GISky, TheShaderManager->GameState.transitionCurve);
+		// UNOFFICIAL 2026-12-27: In SunGI / AmbientReplace mode normalize GIAmbient by 1 / GIStrength (same as giSky)
+		// so the 0..1 GIAmbient slider smoothly lifts shadow ambient without blowing out under high GIStrength (e.g. 12.5).
+		const float giAmbient = replaceSky ? (rt.GIAmbient * invGiStrength) : rt.GIAmbient;
+		c.gi = D3DXVECTOR4(rt.GIDistance, 1.0f + giSky, (float)RtGILamps(c), giAmbient);
 		c.gi2 = D3DXVECTOR4(rt.GIOffscreen, 0.05f, clampNow, (float)rt.Interleave);
 		// (GI v2) The game's lit frame, as it is now (the RT core's point: the world is drawn, NVR's effects are not yet), down to the
 		// trace grid: on-screen bounce hits take their light from it (RtAOTrace.comp ScreenLight).

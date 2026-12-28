@@ -8,7 +8,7 @@
 // -frame.y. One function so the three passes move the same point.
 #ifndef RT_MIRROR_JITTER_INCLUDED
 #define RT_MIRROR_JITTER_INCLUDED
-const float RtMirrorJitterRoughness = 0.03;   // (ReflectionsRayGen.frag mirrorPixel)
+const float RtMirrorJitterRoughness = 0.025;  // mirrors (0.02) jitter; water (clamped to 0.025) stays un-jittered and < 0.03 denoiser blur cutoff
 // the offset in texels for a mirror pixel of this roughness (0, 0 when off or not a mirror)
 vec2 RtMirrorJitter(float code, float roughness) {
     if (!(code > 0.5) || !(roughness < RtMirrorJitterRoughness)) return vec2(0.0);

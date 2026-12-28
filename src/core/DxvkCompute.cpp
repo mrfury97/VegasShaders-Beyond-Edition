@@ -1056,6 +1056,10 @@ static float DisplaceMipCompensation() {
 	return taa ? std::clamp(-taa->WorldMipBias(), 0.0f, 3.0f) : 0.0f;
 }
 
+float DxvkCompute::DisplaceMipBias() {
+	return DisplaceMipCompensation();
+}
+
 bool DxvkCompute::DisplaceDepthWanted() {
 	return DisplaceInterface && DisplaceRegistered[0] && DisplaceDepthShaders && DisplaceBase.Enable && DisplaceObjectBlend > 0.0f;
 }

@@ -1320,15 +1320,17 @@ void ShaderManager::PostStep_TonemapProbes(ChainContext& ctx) {
 }
 
 void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
-	// UNOFFICIAL 2026-10-14: neighbouring per-pixel passes in one. Coloring then the LUT (Coloring.fx.hlsl's ColoringLUT), and Cinema
-	// then the sky dither (Cinema.fx.hlsl's CinemaSkyDither) when nothing renders between them (image adjust idle, no body camera).
-	// Same maths; the colour is just not rounded to the buffer's precision in between.
-	const bool colorLUT = renders(Effects.Coloring) && renders(Effects.LUT) && !Effects.LUT->Settings.PreTonemapping &&
+	// UNOFFICIAL 2026-10-14: neighbouring per-pixel passes in one. Coloring then the LUT (Coloring.fx.hlsl's ColoringLUT)
+	// when the early post-tonemap LUT runs, and Cinema then the sky dither (Cinema.fx.hlsl's CinemaSkyDither) when nothing
+	// renders between them (image adjust, late post-tonemap LUT, body camera, dream all idle).
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
+	const bool lateLUT  = Effects.LUT && Effects.LUT->ShouldRenderLate();
+	const bool colorLUT = renders(Effects.Coloring) && earlyLUT &&
 		Effects.Coloring->Effect->GetTechniqueByName("ColoringLUT");
 	const bool bodycamRuns = !ctx.menuSafe && renders(Effects.Bodycam);
 	const bool dreamRuns = !ctx.menuSafe && renders(Effects.Dream);
 	const bool cinemaDither = renders(Effects.Cinema) && renders(Effects.SkyDither) && !renders(Effects.ImageAdjust) &&
-		!bodycamRuns && !dreamRuns && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
+		!lateLUT && !bodycamRuns && !dreamRuns && Effects.Cinema->Effect->GetTechniqueByName("CinemaSkyDither");
 	ctx.colorLUT = colorLUT;
 	ctx.cinemaDither = cinemaDither;
 }
@@ -1336,6 +1338,8 @@ void ShaderManager::PostStep_FusedPassPlan(ChainContext& ctx) {
 void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	const bool colorLUT = ctx.colorLUT;
 	const bool cinemaDither = ctx.cinemaDither;
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
+	const bool lateLUT  = Effects.LUT && Effects.LUT->ShouldRenderLate();
 	const bool menuSafe = ctx.menuSafe;
 	const bool pipboyDofAllowed = !menuSafe || (GameState.PipBoyIsOn && Effects.DepthOfField && Effects.DepthOfField->PipBoyDofActive());
 	const bool smaaDepthBlocked = menuSafe && Effects.SMAA && Effects.SMAA->Settings.Main.EdgeDetection >= SMAAEffect::INPUT_DEPTH;
@@ -1350,14 +1354,17 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 	// tests are the ones EffectRecord::Render applies. A wrong guess is repaired in FrameChain::Owns.
 	{
 		EffectRecord* const order[] = {
-			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring, Effects.LUT, Effects.DepthOfField,
-			Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
-			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust, Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
+			Effects.Rain, Effects.Snow, Effects.BloomLegacy, Effects.HeatHaze, Effects.Coloring,
+			(earlyLUT && !lateLUT) ? Effects.LUT : nullptr,
+			Effects.DepthOfField, Effects.MotionBlur, Effects.WaterLens, Effects.LowHF, Effects.DitherBuster,
+			Effects.SMAA, Effects.FXAA, Effects.Sharpening, Effects.Cinema, Effects.ImageAdjust,
+			lateLUT ? Effects.LUT : nullptr,
+			Effects.Bodycam, Effects.Dream, Effects.SkyDither, Effects.Debug,
 			TheCoverMap };	// UNOFFICIAL 2026-10-27: the cover map's debug view (PersistentDebugView), last
 		EffectRecord* last = nullptr;
 		for (EffectRecord* effect : order) {
 			if (!effect || !effect->Enabled || !effect->Effect || !effect->ShouldRender()) continue;
-			if (colorLUT && effect == Effects.LUT) continue;
+			if (colorLUT && !lateLUT && effect == Effects.LUT) continue;
 			if (cinemaDither && effect == Effects.SkyDither) continue;
 			if (effect == Effects.LUT && Effects.LUT->Settings.PreTonemapping) continue;
 			if (effect == Effects.SMAA && !smaaAllowed) continue;
@@ -1371,6 +1378,8 @@ void ShaderManager::PostStep_FinalEffect(ChainContext& ctx) {
 			}
 			last = effect;
 		}
+		// During an exterior split transition (both early and late LUT active), do not let the early pass claim FinalEffect.
+		if (last == Effects.LUT && earlyLUT && lateLUT) last = nullptr;
 		if (Effects.Debug && Effects.Debug->ClipViewActive()) last = Effects.Debug; // UNOFFICIAL: the clipping view draws after everything
 		Chain.SetFinalEffect(last);
 	}
@@ -1432,11 +1441,13 @@ void ShaderManager::PostStep_ColoringLUT(ChainContext& ctx) {
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	const bool colorLUT = ctx.colorLUT;
+	const bool earlyLUT = Effects.LUT && Effects.LUT->ShouldRenderEarly();
 	// screenspace coloring/blurring effects get rendered last
 	{
 		GpuProfileScope gpu(colorTimer, Device);
+		if (earlyLUT) Effects.LUT->PreparePass(false);
 		{ Effects.Coloring->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, colorLUT ? 1 : 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Coloring); }
-		if (!Effects.LUT->Settings.PreTonemapping && !colorLUT)
+		if (earlyLUT && !colorLUT)
 			{ Effects.LUT->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.LUT); }
 	}
 }
@@ -1575,6 +1586,12 @@ void ShaderManager::PostStep_ImageAdjust(ChainContext& ctx) {
 	{
 		GpuProfileScope gpu(imageAdjustTimer, Device);
 		{ Effects.ImageAdjust->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ImageAdjust); }
+	}
+	if (Effects.LUT && Effects.LUT->ShouldRenderLate()) {
+		static GpuTimer lutTimer("LUT (post-ImageAdjust)");
+		GpuProfileScope gpu(lutTimer, Device);
+		Effects.LUT->PreparePass(true);
+		{ Effects.LUT->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.LUT); }
 	}
 }
 

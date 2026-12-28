@@ -168,7 +168,9 @@ void PBRShaders::UpdateSettings() {
 	}
 	Constants.SharpSky.y = MetalSettings.Clearcoat;
 	Constants.SharpSky.z = MetalSettings.Pearlescence;
-	Constants.SharpSky.w = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0 ? 1.0f : 0.0f;
+	const bool pbrV3Init = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0;
+	const bool pbrV2Init = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	Constants.SharpSky.w = pbrV3Init ? 2.0f : (pbrV2Init ? 1.0f : 0.0f);
 
 	// UNOFFICIAL linear lighting (Includes/LinearLight.hlsl: ObjectTemplate, TerrainTemplate). Always compiled in for DeferredRenderer = 2;
 	// Gamma is live, and 1.0 or below floors to 2.2 in SettingManager::GetSettingF.
@@ -295,11 +297,21 @@ void PBRShaders::UpdateSettings() {
 void PBRShaders::ApplyLinearGamma() {
 	float gamma = 1.0f;
 	if (LinearSettings.Enabled) {
-		if (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) {
+		const bool pbrV3 = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0;
+		const bool pbrV2 = !pbrV3 && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+		if (pbrV2) {
 			gamma = 2.2f;	// PBR v2 Phase 1: lock physical linear sRGB decode/encode to 2.2 when PbrV2 is on
 		} else {
-			gamma = LinearSettings.NightGamma > 0.0f ?
+			const float userGamma = LinearSettings.NightGamma > 0.0f ?
 				TheShaderManager->GetTransitionValue(LinearSettings.Gamma, LinearSettings.NightGamma, LinearSettings.Gamma) : LinearSettings.Gamma;
+			gamma = userGamma;
+			if (pbrV3 && TheShaderManager->GameState.isExterior && userGamma > 2.2f) {
+				// UNOFFICIAL 2026-12-24 PBR v3: preserve the user's authored day Gamma (tc=1) and full-night NightGamma (tc=0)
+				// untouched, applying only a gentle twilight visibility ease during dawn/dusk transitions so dark slopes stay readable without washing out.
+				const float tc = std::clamp(TheShaderManager->GameState.transitionCurve, 0.0f, 1.0f);
+				const float twilight = 4.0f * tc * (1.0f - tc);
+				gamma = userGamma - (userGamma - 2.2f) * (0.45f * twilight);
+			}
 		}
 	}
 	Constants.Linear.x = gamma;
@@ -386,8 +398,9 @@ void PBRShaders::UpdateConstants() {
 	Constants.EnvCube = D3DXVECTOR4(cube ? MetalSettings.CubeReflections * cubeShare : 0.0f, cube ? MetalSettings.EnvCubeReflections * cubeShare : 0.0f,
 		(float)(reflections ? (reflections->cubeLevels - 1) : 7), 1.0f / (std::max)(cubeStrength, 1.0f));
 	IblEnvCube = (cube && reflections->Cubes.Env) ? static_cast<IDirect3DBaseTexture9*>(reflections->Cubes.Env) : nullptr;
+	const bool pbrV3Live = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0;
 	const bool pbrV2Live = TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
-	Constants.SharpSky.w = pbrV2Live ? 1.0f : 0.0f;
+	Constants.SharpSky.w = pbrV3Live ? 2.0f : (pbrV2Live ? 1.0f : 0.0f);
 	LinearPreDecode::SoftenAmbientChroma = false;
 
 	// UNOFFICIAL foliage translucency (see UpdateSettings), live.

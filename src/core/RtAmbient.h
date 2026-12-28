@@ -266,7 +266,8 @@ namespace RtAmbient {
 			Current.GIScreenAmbientOut = TheSettingManager->Config.FillNode(&node, s, "GIScreenAmbientOut") && node.BoolValue;
 			Current.GIValidate = !TheSettingManager->Config.FillNode(&node, s, "GIValidate") || node.BoolValue;
 			if (Current.SunGI && !InteriorNow) Current.GI = Current.RadianceCache = Current.CacheExteriors = true;
-			if (Current.SunGI && !InteriorNow) Current.GIAmbient = 0.0f;
+			// UNOFFICIAL 2026-12-27: Allow SunGI outdoors to honor the user's GIAmbient slider live (presets with
+			// GIAmbient = 0.0 stay unchanged; users can dial moderate ambient lift without losing SunGI contrast).
 			Current.RoomGI = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "RoomGI") && node.BoolValue;
 			Current.GIDenoiseRoomGI = !TheSettingManager->Config.FillNode(&node, s, "GIDenoiseRoomGI") || node.BoolValue;
 			Current.OcclusionOnD3D9 = !TheSettingManager->Config.FillNode(&node, s, "OcclusionOnD3D9") || node.BoolValue;	// UNOFFICIAL 2026-11-13

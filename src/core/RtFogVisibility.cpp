@@ -7,6 +7,8 @@
 #include "RtFogLampGrid.h"	// UNOFFICIAL 2026-11-12 LampHazeShadows: the lamps' pass constants and slots
 #include "RtDenoise.h"	// UNOFFICIAL 2026-11-07 (perf-history) HistoryClock
 #include "RtLampShadows.h"	// UNOFFICIAL 2026-11-13 RidersWithSameFrame: SameFrameTraced
+#include "DxvkCompute.h"
+#include "RenderRect.h"
 
 // UNOFFICIAL 2026-11-13 [Main.Main.RayTracing] RidersWithSameFrame (on; BUG FIX; a missing key: on). The two riders of this file trace
 // only while another RT effect traces (RtCore::OthersWant: a user whose Wants() is true at the RT point of the frame). The RT lamp
@@ -52,6 +54,15 @@ namespace {
 
 	int			shader = -1;
 	int			image[2] = { -1, -1 };	// the ping-pong pair: this frame's output, last frame's (the history)
+	// Experimental fork: per-column max depth for occluded froxel culling and wall-safe Z clamping (RayEngine FogTileDepth)
+	int			imageTileDepth = -1;
+	int			imageDummyR16 = -1;
+	int			imageDummyRgba16 = -1;
+	IDirect3DTexture9* tileDepthTex = nullptr;
+	IDirect3DSurface9* tileDepthSurf = nullptr;
+	unsigned	tileDepthCols = 0, tileDepthRows = 0;
+	ID3D9NvrExtPipeline* tileDepthPipe = nullptr;
+	bool		tileDepthTried = false;
 	unsigned	imageColumns = 0, imageRows = 0;
 	int			nextOut = 0;
 	RtFogGrid::View lastView;
@@ -101,8 +112,11 @@ namespace {
 
 	void Setup() {
 		RtFogGrid::Columns(TheRenderManager->width, TheRenderManager->height, imageColumns, imageRows);
-		image[0] = RtCore::AddImage("NVR RT fog visibility 0", imageColumns * 8, imageRows * 8, NVR_EXT_SHARED_R16F);
-		image[1] = RtCore::AddImage("NVR RT fog visibility 1", imageColumns * 8, imageRows * 8, NVR_EXT_SHARED_R16F);
+		image[0] = RtCore::AddImage("NVR RT fog visibility 0", imageColumns * 8, imageRows * 8, NVR_EXT_SHARED_RG16F);
+		image[1] = RtCore::AddImage("NVR RT fog visibility 1", imageColumns * 8, imageRows * 8, NVR_EXT_SHARED_RG16F);
+		imageTileDepth = RtCore::AddImage("NVR RT fog tile depth", imageColumns, imageRows, NVR_EXT_SHARED_R32F);
+		imageDummyR16 = RtCore::AddImage("NVR RT fog dummy r16f", 1, 1, NVR_EXT_SHARED_R16F);
+		imageDummyRgba16 = RtCore::AddImage("NVR RT fog dummy rgba16f", 1, 1, NVR_EXT_SHARED_RGBA16F);
 		// (rtvol2) ExpandedClouds: the volumetric clouds' shadow map, if it exists at the helper's start (as RtSunShadows' CloudShadows:
 		// clouds switched on later count from the next start). 256 x 256 RGBA16F by default: 0.5 MB.
 		imageCloud = -1;
@@ -189,10 +203,79 @@ namespace {
 			}
 		}
 
+		// Experimental fork: compute per-column max depth on DXVK side (VolumetricLightTileDepth.frag) and upload 128 KB R32F tile map.
+		// Skip when recording during SubmitEarly (before world/CombineDepth updates TESR_DepthBuffer).
+		bool tileDepthValid = false;
+		if (!RtCore::RecordingEarly() && imageTileDepth >= 0 && DxvkCompute::Available() && DxvkCompute::PassesOnRect()) {
+			if (!tileDepthPipe && !tileDepthTried) {
+				tileDepthTried = true;
+				std::vector<char> spirv;
+				if (DxvkCompute::LoadSpirv("VolumetricLightTileDepth", spirv)) {
+					const NVR_EXT_BINDING_DESC b[2] = {
+						{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+						{ 0, 0, NVR_EXT_BIND_SAMPLER,       0, NVR_EXT_VIEW_2D, FALSE, 32 }
+					};
+					NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
+					desc.pFragmentSpirv = spirv.data();
+					desc.FragmentSpirvSize = (UINT)spirv.size();
+					desc.BindingCount = 2;
+					desc.pBindings = b;
+					desc.PushConstantSize = 48;
+					desc.UsesSamplerHeap = TRUE;
+					desc.SamplerHeapSet = 0;
+					desc.SamplerHeapBinding = 0;
+					desc.ColorTargetCount = 1;
+					desc.Blend = NVR_EXT_BLEND_NONE;
+					desc.ColorWriteMask = 0xF;
+					desc.pDebugName = "VolumetricLightTileDepth";
+					if (FAILED(DxvkCompute::Extension()->CreateGraphicsPipeline(&desc, &tileDepthPipe))) tileDepthPipe = nullptr;
+				}
+			}
+			if (tileDepthPipe) {
+				if (!tileDepthTex || tileDepthCols != columns || tileDepthRows != rows) {
+					if (tileDepthSurf) { tileDepthSurf->Release(); tileDepthSurf = nullptr; }
+					if (tileDepthTex) { tileDepthTex->Release(); tileDepthTex = nullptr; }
+					TheTextureManager->InitTexture("TESR_RtFogTileDepth", &tileDepthTex, &tileDepthSurf, columns, rows, D3DFMT_R32F);
+					tileDepthCols = columns; tileDepthRows = rows;
+				}
+				auto depthIt = TheTextureManager->TextureNames.find("TESR_DepthBuffer");
+				IDirect3DBaseTexture9* depthTex = (depthIt != TheTextureManager->TextureNames.end() && depthIt->second) ? *depthIt->second : nullptr;
+				auto camIt = TheShaderManager->FindConstant("TESR_CameraData");
+				const float farZ = (camIt != TheShaderManager->ConstantsTable.end() && camIt->second)
+					? camIt->second->y : 200000.0f;
+				if (tileDepthSurf && depthTex && farZ > 1.0f) {
+					const UINT fw = TheRenderManager->width, fh = TheRenderManager->height;
+					const UINT rw = RenderRect::Width(fw), rh = RenderRect::Height(fh);
+					struct TileDepthPush { float grid[4]; float invFull[4]; UINT samplerIndex; UINT pad[3]; } tp = {};
+					tp.grid[0] = (float)columns; tp.grid[1] = (float)rows; tp.grid[2] = (float)rw; tp.grid[3] = (float)rh;
+					tp.invFull[0] = 1.0f / (float)fw; tp.invFull[1] = 1.0f / (float)fh; tp.invFull[2] = farZ; tp.invFull[3] = 0.0f;
+					NVR_EXT_RESOURCE_BINDING rb[2] = {};
+					rb[0].Slot = 0; rb[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; rb[0].pResource = depthTex;
+					rb[1].Slot = 0; rb[1].Type = NVR_EXT_BIND_SAMPLER; rb[1].pResource = DxvkCompute::PointClamp();
+					NVR_EXT_DRAW_DESC draw = {};
+					draw.pPipeline = tileDepthPipe;
+					draw.TargetCount = 1;
+					draw.Targets[0].pResource = tileDepthSurf;
+					draw.BindingCount = 2;
+					draw.pBindings = rb;
+					draw.pPushData = &tp;
+					draw.PushDataSize = sizeof(tp);
+					if (SUCCEEDED(DxvkCompute::Extension()->Draw(&draw)) && RtCore::CopyIn(imageTileDepth, tileDepthTex)) {
+						c.camera[3] = 1.0f;
+						tileDepthValid = true;
+					}
+				}
+			}
+		}
+
 		const int out = image[nextOut], hist = image[nextOut ^ 1];
-		const int images[4] = { out, hist, s.alphaTested ? atlas : hist,	// [2]: binding 4, a stand-in (never read) without alpha-tested casters
-			imageCloud };	// [3]: binding 5 (rtvol2), only passed while cloudsInTrace
-		if (!RtCore::AddPass(shader, images, cloudsInTrace ? 4 : 3, 0x1, &c, sizeof(c), (columns * 8 + 7) / 8, (rows * 8 + 7) / 8)) return;
+		const int alphaSlot = s.alphaTested ? atlas : (imageDummyR16 >= 0 ? imageDummyR16 : hist);
+		const int cloudSlot = cloudsInTrace ? imageCloud : (imageCloud >= 0 ? imageCloud : (imageDummyRgba16 >= 0 ? imageDummyRgba16 : hist));
+		const int images[5] = { out, hist, alphaSlot,	// [2]: binding 4 (r16f), stand-in when alpha-tested casters off
+			cloudSlot,	// [3]: binding 5 (rgba16f, rtvol2), only read while cloudsInTrace
+			tileDepthValid ? imageTileDepth : hist };	// [4]: binding 6 (r32f tile max-depth), only read while camera[3] > 0.5
+		const UINT imgCount = tileDepthValid ? 5u : (cloudsInTrace ? 4u : 3u);
+		if (!RtCore::AddPass(shader, images, imgCount, 0x1, &c, sizeof(c), (columns * 8 + 7) / 8, (rows * 8 + 7) / 8)) return;
 		if (!RtCore::CopyOut(out, light->Textures.RtVisibilitySurface, columns * 8, rows * 8)) return;
 		lastTracedFrame = frameNow;
 		lastView = now;
@@ -510,6 +593,11 @@ namespace RtFogVisibility {
 	}
 
 	void ReleaseResources() {
+		if (tileDepthSurf) { tileDepthSurf->Release(); tileDepthSurf = nullptr; }
+		if (tileDepthTex) { tileDepthTex->Release(); tileDepthTex = nullptr; }
+		DxvkCompute::Drop(tileDepthPipe);
+		tileDepthCols = tileDepthRows = 0;
+		tileDepthTried = false;
 		if (L.surface) { L.surface->Release(); L.surface = nullptr; }
 		if (L.texture) { L.texture->Release(); L.texture = nullptr; }
 		L.textureW = L.textureH = 0;

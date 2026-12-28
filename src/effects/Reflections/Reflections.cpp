@@ -429,11 +429,11 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xCC98FCDBu }, { "ReflectionsRTResolve", 0xCF75AEF1u }, { "ReflectionsRayGen", 0x9C74328Fu }, { "ReflectionsTemporal", 0xBBDA27A2u },
+		{ "ReflectionsComposite", 0xCC98FCDBu }, { "ReflectionsRTResolve", 0x936AEB84u }, { "ReflectionsRayGen", 0x1170409Eu }, { "ReflectionsTemporal", 0xBBDA27A2u },
 		{ "ReflectionsCapture", 0x0E38E01Bu }, { "ReflectionsFilter", 0xD4D2500Fu },
-		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
-		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x44557EC7u }, { "Rt\\ReflectionsRTTexGlow", 0x6E671285u },
-		{ "Rt\\ReflectionsRTAlphaTex", 0x518C1A10u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0xD95BE588u },
+		{ "RtReflDenoiseOursReproject", 0x1819F43Bu }, { "Rt\\ReflectionsRT", 0xB6E52AFEu },
+		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0x71F08972u }, { "Rt\\ReflectionsRTTexGlow", 0x496CF938u },
+		{ "Rt\\ReflectionsRTAlphaTex", 0xEA21A3D5u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0xC99885C1u },
 	};
 	char line[1024];
 	int n = sprintf_s(line, "UNOFFICIAL Reflections shader files (perf-reflfix4: silver mirror F0, rough metal's 5 x 5 tent, MirrorJitter; 2026-11-09: weapon mask):");
@@ -1594,7 +1594,8 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 // surroundings).
 bool ReflectionsEffect::PbrWantsCube() const {
 	const PBRShaders* pbr = TheShaderManager->Shaders.PBR;
-	const bool pbrV2 = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+	const bool pbrV2 = TheSettingManager && (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+		TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0);
 	return pbr && pbr->Enabled && (pbr->MetalSettings.CubeReflections > 0.0f || pbr->MetalSettings.EnvCubeReflections > 0.0f || pbrV2);
 }
 

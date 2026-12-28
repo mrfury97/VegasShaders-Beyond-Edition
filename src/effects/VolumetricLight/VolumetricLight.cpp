@@ -42,10 +42,17 @@ void VolumetricLightEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_VolumetricLightRt", &Constants.Rt);	// UNOFFICIAL 2026-11-07 (ptaaa-fog)
 }
 
+static float VolLightDayBlend() {
+	// Once SunDir switches to the moon (dayLight <= 0.50, where ShadowFade.x == 1 hides the swap),
+	// immediately use the full Night look instead of blending Day settings into early moonlight until 21:00.
+	const float t = std::clamp((TheShaderManager->GameState.dayLight - 0.50f) / 0.15f, 0.0f, 1.0f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
 float VolumetricLightEffect::GridDistance() const {	// UNOFFICIAL 2026-11-07 (ptaaa-fog): as UpdateConstants' Data.w
 	const float expanded = RtFogVisibility::ExpandedGridDistance();	// UNOFFICIAL 2026-11-13 (rtvol2) Expanded: its own reach
 	if (expanded > 0.0f) return expanded;
-	const float day = std::clamp(TheShaderManager->GameState.isDayTime, 0.0f, 1.0f);
+	const float day = VolLightDayBlend();
 	return std::lerp(Settings.Night.MaxDistance, Settings.Day.MaxDistance, day);
 }
 
@@ -59,7 +66,7 @@ void VolumetricLightEffect::ApplyExpandedLook() {
 	expandedComposite = false;
 	RtFogVisibility::Look look;
 	if (!RtFogVisibility::ExpandedLook(look)) return;
-	const float day = std::clamp(TheShaderManager->GameState.isDayTime, 0.0f, 1.0f);
+	const float day = VolLightDayBlend();
 	const float nightScale = Settings.Day.Density > 1.0e-6f ? std::lerp(Settings.Night.Density, Settings.Day.Density, day) / Settings.Day.Density : 1.0f;
 	Constants.Data.w = look.distance;
 	Constants.Data.z = look.density * nightScale * 0.001f;
@@ -88,7 +95,8 @@ void VolumetricLightEffect::RegisterTextures() {
 	Constants.GridLayout = D3DXVECTOR4((float)gw, (float)gh, 1.0f / (gw * 8), 1.0f / (gh * 8));
 	// UNOFFICIAL 2026-11-07 (ptaaa-fog) the traced sun visibility per cell, the same layout (core/RtFogVisibility.h; 1.8 MB at 1440p). Made
 	// whatever the settings (the RT core copies into it only while it traces; TESR_VolumetricLightRt.x 0 = never read)
-	TheTextureManager->InitTexture("TESR_RtFogVisibility", &Textures.RtVisibilityTexture, &Textures.RtVisibilitySurface, gw * 8, gh * 8, D3DFMT_R16F);
+	// G16R16F: .r = visibility [0,1], .g = 1 traced / 0 occluded-skipped (VolumetricLightTileDepth.frag)
+	TheTextureManager->InitTexture("TESR_RtFogVisibility", &Textures.RtVisibilityTexture, &Textures.RtVisibilitySurface, gw * 8, gh * 8, D3DFMT_G16R16F);
 }
 
 // UNOFFICIAL 2026-10-18: one line on what the march's history did since the last report (only when it drew; the froxel grid has none).
@@ -101,8 +109,8 @@ void VolumetricLightEffect::ReportHistory(const char* when) {
 }
 
 void VolumetricLightEffect::UpdateConstants() {
-	// Day and night looks, blended by the time of day (GameState.isDayTime: 1 day, 0 night, smooth through dawn/dusk).
-	const float day = std::clamp(TheShaderManager->GameState.isDayTime, 0.0f, 1.0f);
+	// Day and night looks, blended right above the sun<->moon swap (dayLight 0.50 -> 0.65) so early moonlight gets full Night look.
+	const float day = VolLightDayBlend();
 	const LookStruct& d = Settings.Day;
 	const LookStruct& n = Settings.Night;
 

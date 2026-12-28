@@ -14,10 +14,25 @@ layout(set = 0, binding = 16, rg16f) uniform readonly image2D stabPrev;      // 
 layout(set = 0, binding = 17, rg16f) uniform writeonly image2D stabNext;
 layout(set = 0, binding = 18, r32f) uniform readonly image2D prevDepth;
 
+// UNOFFICIAL 2026-12-17: 10x10 shared-memory tile (8x8 group + 1-px border) for 3x3 clamp (~5.8x less global bandwidth)
+shared float shIn[100];
+
 void main() {
 	ivec2 g = ivec2(gl_GlobalInvocationID.xy);
 	int layer = g.y / TILE_H;
 	ivec2 pixel = ivec2(g.x, g.y - layer * TILE_H);
+	int wgY0 = int(gl_WorkGroupID.y) * 8;
+	int wgLayer = wgY0 / TILE_H;
+	bool sameLayer = (wgLayer == (wgY0 + 7) / TILE_H) && (wgLayer < layers());
+	if (sameLayer) {
+		ivec2 tileBase = ivec2(int(gl_WorkGroupID.x) * 8 - 1, wgY0 - wgLayer * TILE_H - 1);
+		ivec2 wgOff = ivec2(0, wgLayer * TILE_H);
+		for (uint idx = gl_LocalInvocationIndex; idx < 100u; idx += 64u) {
+			ivec2 q = clamp(tileBase + ivec2(int(idx % 10u), int(idx / 10u)), ivec2(0), ivec2(TILE_W - 1, TILE_H - 1));
+			shIn[idx] = imageLoad(inImage, q + wgOff).x;
+		}
+		barrier();
+	}
 	if (g.x >= TILE_W || layer >= layers()) return;
 	ivec2 offset = ivec2(0, layer * TILE_H);
 	vec4 cur = imageLoad(inImage, g);
@@ -31,14 +46,6 @@ void main() {
 	// UNOFFICIAL 2026-11-20: SUN stores moving-actor recent countdown in cur.y (2..9 > 1.5; LAMPS stores m2 <= 1.0): skip stabilization lag on moving actor shadows
 	if (cur.y > 1.5) frames = 0.0;
 	if (!s.valid || frames < 0.5) { imageStore(stabNext, g, vec4(current, 0.0, 0.0, 0.0)); return; }
-
-	float lo = current, hi = current;
-	for (int y = -1; y <= 1; y++)
-		for (int x = -1; x <= 1; x++) {
-			ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), ivec2(TILE_W - 1, TILE_H - 1));
-			float v = imageLoad(inImage, q + offset).x;
-			lo = min(lo, v); hi = max(hi, v);
-		}
 
 	bool reset = p.prevForward.w < 0.5 || layerResetOf(layer);
 	vec3 move = p.prevRight.w > 0.5 ? imageLoad(motionImage, src).xyz : vec3(0.0);
@@ -63,6 +70,23 @@ void main() {
 	}
 	if (!(wsum > 0.05)) { imageStore(stabNext, g, vec4(current, 0.0, 0.0, 0.0)); return; }
 	h /= wsum;
+
+	float lo = current, hi = current;
+	if (sameLayer) {
+		ivec2 sl0 = ivec2(gl_LocalInvocationID.xy) + ivec2(1, 1);
+		for (int y = -1; y <= 1; y++)
+			for (int x = -1; x <= 1; x++) {
+				float v = shIn[(sl0.y + y) * 10 + (sl0.x + x)];
+				lo = min(lo, v); hi = max(hi, v);
+			}
+	} else {
+		for (int y = -1; y <= 1; y++)
+			for (int x = -1; x <= 1; x++) {
+				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), ivec2(TILE_W - 1, TILE_H - 1));
+				float v = imageLoad(inImage, q + offset).x;
+				lo = min(lo, v); hi = max(hi, v);
+			}
+	}
 	// (2026-11-16, port of mrfury97's d593ff599; DenoiserFixes, history.w 1) as the temporal stage: fewer frames the faster the surface moves
 	if (p.history.w > 0.5) frames = min(frames, max(1.0, frames / (1.0 + 0.5 * length(prevPixel - (vec2(pixel) + 0.5)))));
 	float n = min(h.y + 1.0, frames);

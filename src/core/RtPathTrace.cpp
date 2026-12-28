@@ -297,6 +297,7 @@ namespace {
 	unsigned long long SunSplitNeedWords(UINT w, UINT h) { return 3ull * w * h; }
 	RtEmissiveRow::State emissiveState;
 	int			shaderEmissive = -1;	// RtEmissiveBuild.spv
+	int			shaderEmissiveTree = -1;// Experimental fork: RtEmissiveTree.spv (1-workgroup binary LightTree)
 	int			emissiveCount = 0;	// this frame's
 	float		emissiveFloorBase = 0.0f;	// (2026-11-11 pt-emissive-cost) this frame's weight floor (frame row texel 289.y; RtEmissiveBuild.comp params.z)
 	struct EmissiveConstants { float params[4]; };	// RtEmissiveBuild.comp's block	// (2026-11-07) PTRestirDI: last frame's camera, rect, lamps (RtRestirRow.h, shared with tools/nvr-rt-host)
@@ -1516,6 +1517,9 @@ namespace {
 				// 8388608 tells the trace the list was not rebuilt this frame (RtPathTrace.comp LoadScratchLayout: no emissive light), so it
 				// never walks last frame's blocks against this frame's records
 				if (!RtCore::AddPass(shaderEmissive, emImages, 2, 0u, &ec, sizeof(ec), (UINT)emissiveCount, 1)) { emissiveCount = 0; c.accum[3] = (float)(flags | 8388608u); }
+				else if (emissiveCount > 8 && shaderEmissiveTree >= 0 && RtCore::PassesLeft() >= (2u + (cache ? 1u : 0u))) {
+					RtCore::AddPass(shaderEmissiveTree, emImages, 2, 0u, &ec, sizeof(ec), 1u, 1u);
+				}
 			}
 			// (2026-11-07 ptaaa-denoiser) PTDenoiseSplit: + the specular image (pass image 15, written; the mean images carry its albedo)
 			const bool split = (flags & 4194304u) != 0u;
@@ -2200,6 +2204,7 @@ namespace RtPathTrace {
 		shaderSunDenoise = RtCore::AddShader("RtShadowDenoise");
 		shaderCache = RtCore::AddShader("RtPathTraceCache");	// (2026-11-07) PTRadianceCache's resolve pass
 		shaderEmissive = RtCore::AddShader("RtEmissiveBuild");	// (2026-11-07 ptaaa-emissive) PTEmissive's light list
+		shaderEmissiveTree = RtCore::AddShader("RtEmissiveTree");	// Experimental fork: GPU binary emissive LightTree
 		shaderGI = RtCore::AddShader("RtPathTraceGI");		// (2026-11-04 d) PTRestirGI
 		shaderReuse = RtCore::AddShader("RtRestirGI");
 		RtCore::AddUser(ptUser);	// (ptUser: Order 1, set up last)

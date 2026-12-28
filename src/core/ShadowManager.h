@@ -121,7 +121,22 @@ public:
 	bool					SunAtlasDrawn = false; // UNOFFICIAL 2026-10-16 SkipWhenFaded: the atlas holds a full draw since it was (re)made
 	// ReducedQuality CachedDistantShadows: characters near the player this frame (bound centre, radius), and per sun
 	// cascade where the camera was at its last redraw and whether a character was inside it then.
-	std::vector<D3DXVECTOR4>	FrameMovers;
+	struct NearMoverSnapshot {
+		const TESObjectREFR* ref;
+		D3DXVECTOR3 refPos;
+		D3DXVECTOR3 nodePos;
+		D3DXVECTOR3 rot;
+		D3DXVECTOR3 boundCenter;
+		float boundRadius;
+	};
+	struct FrameMoverEntry {
+		D3DXVECTOR4 sphere;
+		NearMoverSnapshot snap;
+	};
+	std::vector<D3DXVECTOR4>		FrameMovers;
+	std::vector<FrameMoverEntry>	FrameMoverEntries;
+	std::vector<NearMoverSnapshot>	NearCascadeMovers;
+	bool							NearCascadeMoverSnapValid = false;
 	D3DXVECTOR3				CascadeRefreshCamera[4] = {};
 	bool					CascadeHadMover[4] = {};
 	// UNOFFICIAL 2026-10-31 SunCacheByChange (root plan A1): per cascade at its last redraw, the camera's forward, the sun and the
@@ -145,6 +160,8 @@ public:
 	void					CollectMovers(const D3DXVECTOR3& SunDir);
 	bool					MoversInCascade(int cascade, ShadowsExteriorEffect::ShadowMapSettings* ShadowMap, float InnerDepth);
 	void					OnDeviceLost();
+	bool					NearCascadeNeedsMoverRefresh(ShadowsExteriorEffect::ShadowMapSettings* ShadowMap, const D3DXVECTOR3& SunDir) const;
+	void					SnapshotNearCascadeMovers(ShadowsExteriorEffect::ShadowMapSettings* ShadowMap);
 
 private:
 	bool					CheckShaderFlags(NiGeometry*);	// false: no shader property, or one that casts no shadow (refraction, decals)

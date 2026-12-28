@@ -788,7 +788,8 @@ namespace DeferredLamps {
 
 		ComputeConstants cb = {};
 		const bool exterior = TheShaderManager && TheShaderManager->GameState.isExterior;
-		const bool pbrV2On = TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0;
+		const bool pbrV2On = TheSettingManager && (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+			TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0);
 		float intSdBumped = 0.0f, intSdCavity = 0.0f;
 		const bool intSdOn = !exterior && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() &&
 			ReadIntShadowDetail(intSdBumped, intSdCavity);
@@ -1179,7 +1180,8 @@ namespace DeferredLamps {
 		const bool exteriorCell = TheShaderManager && TheShaderManager->GameState.isExterior;
 		float applySdBumped = 0.0f, applySdCavity = 0.0f;
 		const bool intFullScreenApply = !exteriorCell && !Vm.on && DebugView == 0 && CapturedNormals::V2CompiledIn() && ComputePossible() &&
-			((TheSettingManager && TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0) || ReadIntShadowDetail(applySdBumped, applySdCavity));
+			((TheSettingManager && (TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0 ||
+				TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0)) || ReadIntShadowDetail(applySdBumped, applySdCavity));
 		if (!binds && !intDir.active && !(intFullScreenApply && CapturedNormals::Drawn)) return;
 		const bool skipDraw = DebugView == 6 || MaterialRules::gDebugViewActive.load(std::memory_order_relaxed);	// the records' tangent-frame view ([Shaders.ShadowsInteriors.Forward] DebugView 6), or MaterialRules DebugView: no lamps over it
 		// any deferred handle still bound goes back to its forward one (draws after the list must light their lamps)

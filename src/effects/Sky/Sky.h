@@ -19,6 +19,7 @@ public:
 		bool ColorLook = true;	// UNOFFICIAL 2026-10-28 [Shaders.Sky.Main] ColorLook: false = every sky colour setting above stands aside
 		bool PhysicalSun = true;
 		float PhysicalSunStrength = 1.0f;
+		float PhysicalSunSaturation = 1.0f;
 		float PhysicalSunAmbientBalance = 0.60f;
 	};
 	SettingsStruct Settings;

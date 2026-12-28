@@ -2674,6 +2674,9 @@ void ShadowManager::RenderShadowMaps() {
 	// Quantize sun direction angle to reduce shimmer by a large factor.
 	D3DXVECTOR3 sunDir = fx->CalculateSmoothedSunDir();
 
+	if (!exteriorCell || !sunShadowsOn || sunDir.z <= 0.0f)
+		NearCascadeMoverSnapValid = false;
+
 	if (exteriorCell && (sunShadowsOn || TheShaderManager->orthoRequired || TheShaderManager->orthoSkyRequired)) {
 
 		// Update cascade depths based on current camera.
@@ -2730,6 +2733,7 @@ void ShadowManager::RenderShadowMaps() {
 		const bool skipCascades = sunShadowsOn && fx->SunFaded && SunAtlasDrawn && fx->FadedCascadesUnread();
 		if (skipCascades) {
 			SunCascadesSkipped = true;
+			NearCascadeMoverSnapValid = false;
 			if (sunDir.z > 0.0f) dataConst->z = 0;	// as the cascade pass leaves it
 		}
 		else if (SunCascadesSkipped) {
@@ -2838,7 +2842,8 @@ void ShadowManager::RenderShadowMaps() {
 			const int layerMargin = std::clamp(TheSettingManager->GetSettingI("Main.Main.ReducedQuality", "SunLayersMargin"), 8, 512);
 			const unsigned layerMaxAge = (unsigned)max(TheSettingManager->GetSettingI("Main.Main.ReducedQuality", "SunLayersMaxAge"), 1);
 			LayerTreesMoving = TheSettingManager->GetSettingI("Main.Main.ReducedQuality", "SunLayersTreesMoving") != 0;
-			if (cachedDistant) CollectMovers(sunDir);
+			const bool nearMoverCheck = TheSettingManager->SettingsMain.Main.NearCascadeInterval > 1;
+			if (cachedDistant || nearMoverCheck) CollectMovers(sunDir);
 			// UNOFFICIAL 2026-10-21 (sunshadow): SunCascadeOneWalk schedules every cascade first (the schedule of one does not depend
 			// on another's draw), walks once for all that redraw, then draws them in the same order. Without it each cascade is
 			// scheduled, walked and drawn in turn, as before. SunCascadeSkipFlat: a flat cascade is cleared, not walked or drawn.
@@ -2962,6 +2967,10 @@ void ShadowManager::RenderShadowMaps() {
 				CascadeRefreshForward[i] = D3DXVECTOR3(TheRenderManager->CameraForward.x, TheRenderManager->CameraForward.y, TheRenderManager->CameraForward.z);	// SunCacheByChange
 				CascadeRefreshSun[i] = sunDir;
 				CascadeHadMover[i] = cascadeCached[i] && MoversInCascade(i, sm, cascadeInner[i]);
+				if (i == MapNear) {
+					if (nearMoverCheck) SnapshotNearCascadeMovers(sm);
+					else NearCascadeMoverSnapValid = false;
+				}
 			};
 			for (int i = MapNear; i < MapOrtho; i++) {
 				ShadowsExteriorEffect::ShadowMapSettings* sm = &fx->ShadowMaps[i];
@@ -3057,6 +3066,11 @@ void ShadowManager::RenderShadowMaps() {
 					else if (i == MapFar) {
 						CascadeMoverAge[i]++;
 					}
+				}
+				else if (i == MapNear && nearMoverCheck && NearCascadeNeedsMoverRefresh(sm, sunDir)) {
+					update = true;
+					SunStats.ForCharacters[i]++;
+					cascadeWhy[i] = "character";
 				}
 				if (byChange && cachedCascade) { if (update) CascadeAge[i] = 0; else { CascadeAge[i]++; SunCacheReasons[i][4]++; } }
 				if (update) {

@@ -14,6 +14,26 @@ float Phase(float cosT, float g) {
     return (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-4), 1.5);
 }
 
+// Jendersie & d'Eon (2023) approximate Mie phase function for 20 um cloud droplets (HG + Draine),
+// returned in VS's 4*pi-normalized Phase() convention and clamped to prevent horizon sun-peak whiteouts.
+float PhaseDraine4Pi(float cosT, float g, float alpha) {
+    float g2 = g * g;
+    float d = max(1.0 + g2 - 2.0 * g * cosT, 1e-4);
+    return (1.0 - g2) / (d * sqrt(d)) * (1.0 + alpha * cosT * cosT) / (1.0 + alpha * (1.0 + 2.0 * g2) * (1.0 / 3.0));
+}
+
+float PhaseMie4Pi(float cosT) {
+    // Pre-evaluated constants for 20 um droplets (Jendersie & d'Eon 2023):
+    // gHg = exp(-0.0990567 / (20 - 1.67154)) = 0.99461, gDraine = 0.62583, alpha = 27.674, wDraine = 0.49811
+    const float gHg = 0.994610;
+    const float gDraine = 0.625831;
+    const float alpha = 27.6740;
+    const float wDraine = 0.498110;
+    float mie = (1.0 - wDraine) * Phase(cosT, gHg) + wDraine * PhaseDraine4Pi(cosT, gDraine, alpha);
+    // Clamp tight forward peak (1.5 deg from sun: ~23/sr -> ~289 in 4*pi units, softened to 18.0 to match VS sun exposure)
+    return min(mie, 18.0);
+}
+
 vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towers) {
     float steps = max(Steps * stepScale, 4.0);
     // (2026-10-25 Towering, as the .fx) the storm techniques march with at least the 64 steps the D3D9 loop allows. UNOFFICIAL 2026-10-27
@@ -82,9 +102,13 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
     float lightRise = max(light.z, 0.1);
 
     vec3 wind = vec3(cb.wind.xy, 0.0);
-    // cosT and Forward are invariant along the ray: precompute the 3-octave Henyey-Greenstein phase weights once.
-    const float ph0 = 0.5 * (Phase(cosT, Forward) + Phase(cosT, -0.3));
-    const float ph1 = 0.25 * (Phase(cosT, Forward * 0.5) + Phase(cosT, -0.15));
+    // cosT and Forward are invariant along the ray: precompute multi-scattering phase weights once.
+    // Blend Jendersie & d'Eon (2023) Mie-Draine droplet lobe with VS's Forward-parameterized dual-HG
+    // so preset brightness stays balanced while backlit rims gain authentic silver lining & glory.
+    const float mie4Pi = PhaseMie4Pi(cosT);
+    const float mieMix = 0.35 * saturate(Forward);
+    const float ph0 = mix(0.5 * (Phase(cosT, Forward) + Phase(cosT, -0.3)), 0.5 * mie4Pi, mieMix);
+    const float ph1 = mix(0.25 * (Phase(cosT, Forward * 0.5) + Phase(cosT, -0.15)), 0.25 * (0.65 * mie4Pi + 0.35), mieMix);
     const float ph2 = 0.125 * (Phase(cosT, Forward * 0.25) + Phase(cosT, -0.075));
     vec3 scattered = vec3(0.0);
     float transmittance = 1.0;
@@ -162,7 +186,9 @@ vec4 MarchRay(vec3 dir, float jitter, float stepScale, bool fixedExit, bool towe
         vec3 ambient = mix(ambientBottom, ambientTop, saturate(hb));
         if (towers) ambient = mix(ambient, vec3(luma(ambient) * 1.15), 0.7 * Towering * saturate((hb - 0.5) / 1.5));
         float lowLight = mix(1.0, mix(0.75, 1.0, smoothstep(0.0, 0.2, hb)), Cumulus);
-        vec3 radiance = (sun * cachedSunLight * mix(0.5, 1.0, powder) + ambient) * lowLight;
+        // Subtle crevice darkening in thin wisps so cloud lumps retain crisp 3D outline contrast
+        float thinContrast = 1.0 - 0.18 * (1.0 - min(density * 1.5, 1.0));
+        vec3 radiance = (sun * cachedSunLight * mix(0.5, 1.0, powder) + ambient) * (lowLight * thinContrast);
         float stepTransmittance = exp(-sigma * taken);
         float w = transmittance * (1.0 - stepTransmittance);
         scattered += w * radiance;

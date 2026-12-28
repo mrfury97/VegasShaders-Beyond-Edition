@@ -48,6 +48,62 @@ layout(location = 1) out vec4 o_b;
 const float kernel[3] = float[3](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
 const float kernel3[2] = float[2](1.0 / 2.0, 1.0 / 4.0);   // the 3 x 3 kernel (Settings.Kernel 3): 9 taps instead of 25
 
+#define ATROUS_RGB_TAP(OX, OY, KW, DIST) { \
+    const vec2 tapUv = clamp(uv + vec2(float(OX), float(OY)) * stepPx, lo, hi); \
+    const vec4 tb = textureLod(sampler2D(t_b, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0); \
+    if (tb.g > 0.0) { \
+        const float dz = abs(tb.g - z); \
+        if (soft0) { \
+            const float softW = clamp(1.0 - dz * invSoftZ, 0.0, 1.0); \
+            const vec4 ta = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0); \
+            const float w = (KW) * softW; \
+            sum += ta.rgb * w; moment += tb.r * w; weights += w; \
+        } else if (dz <= depthCut) { \
+            float gt = -1.0; \
+            bool ok = true; \
+            if (useGuide && guideInB) { \
+                gt = tb.b; \
+                ok = (g0Valid == (gt >= 0.0)); \
+            } \
+            if (ok) { \
+                const vec3 tn = safeNormalize3(textureLod(sampler2D(t_normals, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).xyz * 2.0 - 1.0); \
+                const float nd = dot(n, tn); \
+                if (nd > minCos) { \
+                    if (useGuide && !guideInB) { \
+                        gt = GuideShade(tapUv); \
+                        ok = (g0Valid == (gt >= 0.0)); \
+                    } \
+                    if (ok) { \
+                        float w = (KW) * exp2((-dz * LOG2E) / (depthScale * (DIST) + 1.0e-3)); \
+                        if (effNormalPower > 0.0) w *= pow(max(nd, 0.0), effNormalPower); \
+                        if (spec) { \
+                            const float rt = textureLod(sampler2D(t_guideFrame, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).g; \
+                            w *= specScale * exp2(-abs(rt - r0) * invRoughDenom * LOG2E); \
+                            if (mirror) { \
+                                const float ht = textureLod(sampler2D(t_guideAlbedo, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).a; \
+                                w = !(ht < 0.0) ? 0.0 : (ht > -0.9 || h0 > -0.9) ? (ht > -0.9 && h0 > -0.9 ? w : 0.0) \
+                                    : w * exp2((-abs(ht - h0) * LOG2E) / (mirrorScale * (DIST) + 2.0)); \
+                            } \
+                        } \
+                        if (useGuide && g0Valid && gt >= 0.0) w *= exp2((-abs(gt - g0) * LOG2E) / (pc.guideSigma * 0.5 * (gt + g0) + 1.0e-4)); \
+                        const vec4 ta = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0); \
+                        const float lt = luma(ta.rgb); \
+                        float invSigmaT = invValSigma; \
+                        if (symmetric) { \
+                            const float tapVar = max(tb.r - lt * lt, 0.0) / (useMeanOf ? clamp(ta.a, 1.0, pc.size.z) : 1.0); \
+                            invSigmaT = 1.0 / (pc.params.w * 0.5 * (ownSigma + sqrt(tapVar + boost)) + 1.0e-3); \
+                        } \
+                        w *= mix(exp2(-abs(lt - l) * invSigmaT * LOG2E), 1.0, fresh); \
+                        sum += ta.rgb * w; \
+                        moment += tb.r * w; \
+                        weights += w; \
+                    } \
+                } \
+            } \
+        } \
+    } \
+}
+
 void main() {
     const vec2 rectMax = (pc.specular >> 6u) != 0u
         ? vec2(float((pc.specular >> 6u) & 0x1FFFu), float((pc.specular >> 19u) & 0x1FFFu)) * (1.0 / 8191.0)
@@ -60,92 +116,70 @@ void main() {
     if (z <= 0.0) { o_a = ca; o_b = cb; return; }
     const float l = luma(ca.rgb);
     const float variance = max(cb.r - l * l, 0.0);
-    // (2026-11-07 ptaaa-denoiser) size.z >= 2 (Settings.MeanVariance): the brightness test uses the variance of the accumulated MEAN of up
-    // to size.z frames (the per-path variance / min(history length, size.z)), not of one path: a converged thin shadow (a chain-link
-    // wire's) is an edge again instead of noise to smooth away (host ptdisocclusion: 2 frames keep 83 % of a 1-pixel shadow line, was 61 %)
-    const float meanOf = pc.size.z > 1.5 ? clamp(ca.a, 1.0, pc.size.z) : 1.0;
+    const bool useMeanOf = pc.size.z > 1.5;
+    const float meanOf = useMeanOf ? clamp(ca.a, 1.0, pc.size.z) : 1.0;
     const float valueSigma = pc.params.w * sqrt(variance / meanOf + (ca.a < 4.0 ? 0.05 : 0.0)) + 1.0e-3;
     const float rawSlope = max(abs(dFdx(z)), abs(dFdy(z)));
     const float zSlope = min(rawSlope, 0.05 * z) * pc.params.x + 1.0e-2 * z;
     const bool spec = (pc.specular & 1u) != 0u;
-    // (ptaaa-denoiser) bit 1 (with AntiFirefly): the brightness test's tolerance from both pixels' deviations (their mean), not the
-    // centre's only: with the centre's alone a bright, noisy pixel took its dim neighbours in while they shut it out, and the picture
-    // darkened where the light is heavy-tailed (rare bright paths; host ptfirefly through the a-trous: the room 1.037 -> 0.898 of the
-    // reference, the analytic case 1.001 -> 0.912; with this 1.040 / 1.008. The mean of the two variances overshot: 1.056 / 1.019)
     const bool symmetric = (pc.specular & 2u) != 0u;
     const float boost = ca.a < 4.0 ? 0.05 : 0.0, ownVar = variance / meanOf;
-    // UNOFFICIAL 2026-11-13 (rtgi-review B2) specular bit 3 (Settings.GuideOnce, in the passes after the first): the guide's value is in B's blue, written
-    // there by the pass before (below): this texel's and each tap's come with the B reads already made, in place of 2 more texture reads and a pow
-    // per tap. The first pass reads the guide's textures as before (B's blue is the temporal pass's fast history then).
     const bool guideInB = (pc.specular & 8u) != 0u;
-    const float g0 = pc.guideSigma > 0.0 && !spec ? (guideInB ? cb.b : GuideShade(uv)) : -1.0;
-    // UNOFFICIAL 2026-11-16 (rtgi-review) specular bit 4 (Settings.Soft bit 2, with the guide): a texel the albedo buffer has no texel for (the guide
-    // is -1 there: grass, drawn by the game's own shader) is a SOFT surface: its blades sit each at their own depth and normal, so no tap passed the
-    // tests below and every grass texel kept its own value. Round a soft texel every tap within 25 % of its depth counts, whatever its normal and
-    // brightness. Solid texels: as before (they still shut soft taps out by depth and normal).
-    const bool soft0 = (pc.specular & 16u) != 0u && pc.guideSigma > 0.0 && !spec && g0 < 0.0;
+    const bool useGuide = pc.guideSigma > 0.0 && !spec;
+    const float g0 = useGuide ? (guideInB ? cb.b : GuideShade(uv)) : -1.0;
+    const bool soft0 = (pc.specular & 16u) != 0u && useGuide && g0 < 0.0;
     const float r0 = spec ? textureLod(sampler2D(t_guideFrame, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).g : 1.0;
     const float spread = spec ? smoothstep(0.05, 0.4, r0) : 1.0;
     const float normalPower = spec ? pc.params.z * mix(8.0, 1.0, spread) : pc.params.z;
-    // (pt-mirrors) bit 2: a marked mirror pixel (its raw hit distance < 0) is smoothed in reflection space (above)
     const float h0 = spec && (pc.specular & 4u) != 0u ? textureLod(sampler2D(t_guideAlbedo, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).a : 0.0;
     const bool mirror = h0 < 0.0;
-    if (spec && spread <= 0.0 && !mirror) { o_a = ca; o_b = cb; return; }   // (ptaaa-denoiser) a mirror: left as the temporal pass made it (no taps read)
-    // (ptaaa-denoiser) the history fix: 1 at one frame of history, 0 from historyFix + 1 frames on
+    if (spec && spread <= 0.0 && !mirror) { o_a = ca; o_b = cb; return; }
     const float fresh = pc.historyFix > 0.0 ? clamp((pc.historyFix + 1.0 - ca.a) / pc.historyFix, 0.0, 1.0) : 0.0;
     const float effNormalPower = fresh > 0.0 ? mix(normalPower, min(normalPower, 10.0), fresh) : normalPower;
 
-    const int reach = pc.size.w > 0.5 ? 1 : 2;
-    const float w0 = reach == 1 ? kernel3[0] * kernel3[0] : kernel[0] * kernel[0];
+    const bool k3 = pc.size.w > 0.5;
+    const float w0 = k3 ? (0.5 * 0.5) : ((3.0 / 8.0) * (3.0 / 8.0));
     vec3 sum = ca.rgb * w0;
     float moment = cb.r * w0, weights = w0;
     const float ownSigma = sqrt(ownVar + boost);
-    for (int y = -reach; y <= reach; y++) {
-        for (int x = -reach; x <= reach; x++) {
-            if (x == 0 && y == 0) continue;
-            const vec2 tapUv = clamp(uv + vec2(x, y) * pc.params.x * pc.size.xy, 0.5 * pc.size.xy, rectMax - 0.5 * pc.size.xy);
-            const vec4 tb = textureLod(sampler2D(t_b, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0);
-            if (tb.g <= 0.0) continue;
-            if (!soft0 && abs(tb.g - z) > max(0.15 * z, 12.0)) continue;
-            const vec4 ta = textureLod(sampler2D(t_a, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0);
-            float w = reach == 1 ? kernel3[abs(x)] * kernel3[abs(y)] : kernel[abs(x)] * kernel[abs(y)];
-            if (soft0) {   // (2026-11-16 Settings.Soft) the loose depth test alone
-                w *= clamp(1.0 - abs(tb.g - z) / (0.25 * z + 1.0e-3), 0.0, 1.0);
-                sum += ta.rgb * w; moment += tb.r * w; weights += w;
-                continue;
+    const vec2 lo = 0.5 * pc.size.xy;
+    const vec2 hi = max(rectMax - lo, lo);
+    const vec2 stepPx = pc.params.x * pc.size.xy;
+    const float depthCut = max(0.15 * z, 12.0);
+    const float invSoftZ = 1.0 / (0.25 * z + 1.0e-3);
+    const float depthScale = pc.params.y * zSlope;
+    const float minCos = effNormalPower > 0.0 ? exp2(-15.0 / effNormalPower) : -2.0;
+    const float invValSigma = 1.0 / valueSigma;
+    const float invRoughDenom = 1.0 / (0.05 + 0.25 * r0);
+    const float mirrorScale = 0.03 * -h0 * pc.params.x;
+    const float specScale = mirror ? 1.0 : spread;
+    const bool g0Valid = g0 >= 0.0;
+    const float LOG2E = 1.44269504;
+    if (k3) {
+        // Compile-time specialized 3x3 (8 non-center taps): zero array indexing, zero sqrt
+        for (int y = -1; y <= 1; y++) {
+            const float ky = (y == 0) ? 0.5 : 0.25;
+            for (int x = -1; x <= 1; x++) {
+                if (x == 0 && y == 0) continue;
+                const float kw = ((x == 0) ? 0.5 : 0.25) * ky;
+                const float dist = (x != 0 && y != 0) ? 1.41421356 : 1.0;
+                ATROUS_RGB_TAP(x, y, kw, dist)
             }
-            const vec3 tn = safeNormalize3(textureLod(sampler2D(t_normals, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).xyz * 2.0 - 1.0);
-            const float nd = dot(n, tn);
-            if (nd <= 0.0 && effNormalPower > 0.0) continue;
-            w *= exp(-abs(tb.g - z) / (pc.params.y * zSlope * length(vec2(x, y)) + 1.0e-3));
-            w *= pow(max(nd, 0.0), effNormalPower);
-            if (spec) {
-                const float rt = textureLod(sampler2D(t_guideFrame, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).g;
-                w *= (mirror ? 1.0 : spread) * exp(-abs(rt - r0) / (0.05 + 0.25 * r0));
-                if (mirror) {   // (pt-mirrors) only marked taps, their reflected hit at a like distance
-                    const float ht = textureLod(sampler2D(t_guideAlbedo, NVR_SAMPLER(pc.samplerIndex)), tapUv, 0.0).a;
-                    // (a hit not known on either side, -0.5: no hit test; one known, one not: no tap)
-                    w = !(ht < 0.0) ? 0.0 : (ht > -0.9 || h0 > -0.9) ? (ht > -0.9 && h0 > -0.9 ? w : 0.0)
-                        : w * exp(-abs(ht - h0) / (0.03 * -h0 * pc.params.x * length(vec2(x, y)) + 2.0));
-                }
+        }
+    } else {
+        // Compile-time specialized 5x5 (24 non-center taps): zero array indexing, zero sqrt
+        for (int y = -2; y <= 2; y++) {
+            const int ay = abs(y);
+            const float ky = kernel[ay];
+            for (int x = -2; x <= 2; x++) {
+                if (x == 0 && y == 0) continue;
+                const int ax = abs(x);
+                const float kw = kernel[ax] * ky;
+                const float dist = sqrt(float(x * x + y * y));
+                ATROUS_RGB_TAP(x, y, kw, dist)
             }
-            const float lt = luma(ta.rgb);
-            float sigmaT = valueSigma;
-            if (symmetric) {
-                const float tapVar = max(tb.r - lt * lt, 0.0) / (pc.size.z > 1.5 ? clamp(ta.a, 1.0, pc.size.z) : 1.0);
-                sigmaT = pc.params.w * 0.5 * (ownSigma + sqrt(tapVar + boost)) + 1.0e-3;
-            }
-            w *= mix(exp(-abs(lt - l) / sigmaT), 1.0, fresh);   // (ptaaa-denoiser: the history fix)
-            if (pc.guideSigma > 0.0 && !spec) {
-                const float gt = guideInB ? tb.b : GuideShade(tapUv);
-                if ((g0 >= 0.0) != (gt >= 0.0)) continue;
-                if (g0 >= 0.0 && gt >= 0.0) w *= exp(-abs(gt - g0) / (pc.guideSigma * 0.5 * (gt + g0) + 1.0e-4));
-            }
-            sum += ta.rgb * w;
-            moment += tb.r * w;
-            weights += w;
         }
     }
     o_a = vec4((weights > 0.0 && !any(isnan(sum)) && !any(isinf(sum))) ? sum / weights : ca.rgb, ca.a);
-    o_b = vec4((weights > 0.0 && !isnan(moment) && !isinf(moment)) ? moment / weights : cb.r, z, pc.guideSigma > 0.0 && !spec ? g0 : 0.0, 0.0);   // (b: 2026-11-13 B2, the guide for the next pass)
+    o_b = vec4((weights > 0.0 && !isnan(moment) && !isinf(moment)) ? moment / weights : cb.r, z, useGuide ? g0 : 0.0, 0.0);
 }

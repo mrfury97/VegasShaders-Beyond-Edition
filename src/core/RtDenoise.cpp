@@ -45,6 +45,7 @@ namespace RtDenoise {
 		ID3D9NvrExtPipeline* atrousRgb = nullptr;
 		ID3D9NvrExtPipeline* temporalSpec = nullptr;	// (2026-11-07 ptaaa-denoiser) Settings.Specular
 		ID3D9NvrExtPipeline* fireflyPipe = nullptr;		// (2026-11-07 ptaaa-denoiser) Settings.AntiFirefly
+		ID3D9NvrExtPipeline* guidePrepPipe = nullptr;	// (2026-12-17) 1-tap GuideShade pre-pass for RtDenoiseAtrousRgb Pass 0
 		ID3D9NvrExtPipeline* confPipe = nullptr;		// (2026-11-15 rt-denoise-inputs) Settings.Confidence: RtDenoiseConfidence.frag
 		ID3D9NvrExtPipeline* temporalRgbConf = nullptr;	// and the RGB temporal pass' -conf variant
 		bool confTried = false;
@@ -334,6 +335,7 @@ namespace RtDenoise {
 			atrous = Make("RtDenoiseAtrous", 3, 48);
 			temporalRgb = Make("RtDenoiseTemporalRgb", 8, sizeof(TemporalPush), 3, 0xFu, offsetof(TemporalPush, samplerIndex));	// (2026-11-16: + the soft mask, Settings.Soft)	// (2026-11-07: + the captured normals, PeopleHistory; ptaaa-denoiser: + the firefly excess target)
 			fireflyPipe = Make("RtDenoiseFirefly", 3, sizeof(FireflyPush), 2);	// (2026-11-07 ptaaa-denoiser) AntiFirefly's spread (a missing .spv: AntiFirefly off)
+			guidePrepPipe = Make("RtDenoiseGuidePrep", 3, 32, 1);	// (2026-12-17) 1-tap GuideShade pre-pass (missing .spv: Pass 0 computes inline)
 			backbonePipe = Make("RtBackbone", 3, 160);
 			atrousRgb = Make("RtDenoiseAtrousRgb", 5, 48, 2);	// (2026-11-07: + the guide frame and albedo)
 		}
@@ -420,6 +422,11 @@ namespace RtDenoise {
 		AtrousPush a = {};
 		a.params[1] = S.DepthSigma; a.params[2] = S.NormalPower; a.params[3] = S.ValueSigma;
 		a.size[0] = 1.0f / w; a.size[1] = 1.0f / h; a.size[2] = S.Ids ? 1.0f : rgb && S.MeanVariance > 1.0f ? S.MeanVariance : 0.0f; a.size[3] = S.Kernel == 3 ? 1.0f : 0.0f;	// (2026-11-07 ptaaa-denoiser: size.z >= 2 = MeanVariance, RGB mode)
+		if (scaleX < 0.9999f || scaleY < 0.9999f) {
+			const UInt32 rx = (UInt32)ceilf(std::clamp(scaleX, 0.0f, 1.0f) * 8191.0f);
+			const UInt32 ry = (UInt32)ceilf(std::clamp(scaleY, 0.0f, 1.0f) * 8191.0f);
+			a.specular = (rx << 6) | (ry << 19);
+		}
 		const int iterations = (std::max)(0, (std::min)(S.Iterations, 5));
 		const UInt32 last = d->frame & 1, now = (d->frame + 1) & 1;
 		bool ok = true;
@@ -521,6 +528,7 @@ namespace RtDenoise {
 				IDirect3DSurface9* historyB = Surface(d->historyB[now]);
 				FireflyPush f = {};
 				f.size[0] = 1.0f / w; f.size[1] = 1.0f / h;
+				f.size[2] = scaleX; f.size[3] = scaleY;
 				IUnknown* images[3] = { d->chain[0], d->scratchB, d->chainB[0] };
 				ok = history && historyB && Draw(fireflyPipe, history, images, 3, &f, sizeof(f), historyB);
 				if (history) history->Release();
@@ -529,19 +537,37 @@ namespace RtDenoise {
 			IDirect3DTexture9* sourceA = d->history[now];
 			IDirect3DTexture9* sourceB = d->historyB[now];
 			IDirect3DSurface9* scratch = Surface(d->scratchB);
+			const bool guide = rgb && !spec && S.Guide && S.GuideAlbedo && S.GuideSigma > 0.0f;
+			bool guidePrepped = false;
+			if (ok && guide && S.GuideOnce && guidePrepPipe) {
+				IDirect3DSurface9* prepB = Surface(d->chainB[1]);
+				struct GuidePrepPush { float rect[4]; UInt32 samplerIndex, pad0, pad1, pad2; } gp = {};
+				if (scaleX < 0.9999f || scaleY < 0.9999f) {
+					gp.rect[0] = (float)(UInt32)ceilf(std::clamp(scaleX, 0.0f, 1.0f) * 8191.0f) / 8191.0f;
+					gp.rect[1] = (float)(UInt32)ceilf(std::clamp(scaleY, 0.0f, 1.0f) * 8191.0f) / 8191.0f;
+				} else {
+					gp.rect[0] = 1.0f;
+					gp.rect[1] = 1.0f;
+				}
+				IUnknown* gpImages[3] = { sourceB, (IUnknown*)S.Guide, (IUnknown*)S.GuideAlbedo };
+				if (prepB && Draw(guidePrepPipe, prepB, gpImages, 3, &gp, sizeof(gp))) {
+					sourceB = d->chainB[1];
+					guidePrepped = true;
+				}
+				if (prepB) prepB->Release();
+			}
 			for (int i = 0; ok && i < (std::max)(iterations, 1); i++) {
 				const bool lastPass = i == (std::max)(iterations, 1) - 1;
 				IDirect3DSurface9* targetA = lastPass ? nullptr : Surface(d->chain[i & 1]);
 				IDirect3DSurface9* targetB = lastPass ? nullptr : Surface(d->chainB[i & 1]);
 				a.params[0] = iterations ? (float)(1 << i) : 0.0f;
 				// (2026-11-07) the guide: the game's frame and the first surface's colour (stand-ins and sigma 0 when not given)
-				const bool guide = rgb && !spec && S.Guide && S.GuideAlbedo && S.GuideSigma > 0.0f;
 				a.guideSigma = guide ? S.GuideSigma : 0.0f;
 				a.specular = (spec ? 1u : 0u) | (rgb && S.AntiFirefly > 0.0f && fireflyPipe ? 2u : 0u);	// (2026-11-07 ptaaa-denoiser) bit 0 specular mode (the roughness in the guide frame's slot), bit 1 the symmetric test (AntiFirefly)
 				const bool mirrorSurface = spec && S.MirrorSurface;	// (2026-11-09 pt-mirrors) bit 2: the marked mirrors smoothed (the raw image's hit distance in the guide albedo's slot)
 				if (mirrorSurface) a.specular |= 4u;
 				if (guide && (S.Soft & 2)) a.specular |= 16u;	// UNOFFICIAL 2026-11-16 (rtgi-review) bit 4: Settings.Soft, texels without an albedo texel are one soft surface
-				if (guide && S.GuideOnce && i > 0) a.specular |= 8u;	// UNOFFICIAL 2026-11-13 (rtgi-review B2) bit 3: the guide's value is in B's blue (the pass before wrote it)
+				if (guide && S.GuideOnce && (guidePrepped || i > 0)) a.specular |= 8u;	// UNOFFICIAL 2026-11-13 (rtgi-review B2) + 2026-12-17 GuidePrep: guide is already in B.b on Pass 0 too
 				if (scaleX < 0.9999f || scaleY < 0.9999f) {	// bits 6..18 / 19..31: active RenderRect scale (13-bit ceil unorm; 0 = full 1.0)
 					const UInt32 rx = (UInt32)ceilf(std::clamp(scaleX, 0.0f, 1.0f) * 8191.0f);
 					const UInt32 ry = (UInt32)ceilf(std::clamp(scaleY, 0.0f, 1.0f) * 8191.0f);
@@ -595,6 +621,7 @@ namespace RtDenoise {
 		DxvkCompute::Drop(fireflyPipe);
 		DxvkCompute::Drop(confPipe);
 		DxvkCompute::Drop(temporalRgbConf);
+		DxvkCompute::Drop(guidePrepPipe);
 		tried = specTried = confTried = false;
 		DxvkCompute::Drop(backbonePipe);
 		DxvkCompute::Drop(backbone[0]);

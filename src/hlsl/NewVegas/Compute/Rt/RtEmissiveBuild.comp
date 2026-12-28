@@ -43,7 +43,7 @@ bool RtTriangleInArena(uint g, uint prim) {
 	return true;
 }
 const int kEmissiveRow = 50;      // RtEmissiveRow.h kRow
-const uint kBlockWords = 32u, kMax = 128u, kTrianglesMax = 65536u;   // RtEmissiveRow.h
+const uint kBlockWords = 32u, kMax = 128u, kTrianglesMax = 65536u, kTreeWords = 256u * 8u;   // RtEmissiveRow.h
 
 vec2 Entry(int e, int texel) { return imageLoad(lampImage, ivec2(8 * e + texel, kEmissiveRow)).rg; }
 
@@ -60,7 +60,8 @@ void main() {
 	const uint total = uint(scratch.words.length());
 	if (!(p.params.y >= 0.0) || p.params.y > float(total / 4096u)) return;
 	const uint base0 = uint(p.params.y + 0.5) * 4096u;
-	if (base0 + kMax * kBlockWords + kTrianglesMax > total) return;
+	if (base0 + kMax * kBlockWords + kTrianglesMax + kTreeWords > total) return;
+	if (e == 0 && t == 0) scratch.words[base0 + kMax * kBlockWords + kTrianglesMax] = 0u;   // clear tree magic until RtEmissiveTree runs
 	const uint block = base0 + uint(e) * kBlockWords, list = base0 + kMax * kBlockWords;
 	const vec4 r0 = vec4(Entry(e, 0), Entry(e, 1)), r1 = vec4(Entry(e, 2), Entry(e, 3)), r2 = vec4(Entry(e, 4), Entry(e, 5));
 	const vec2 e6 = Entry(e, 6), e7 = Entry(e, 7);
@@ -182,5 +183,8 @@ void main() {
 		scratch.words[block + 7u] = first;
 		const vec4 rows[3] = vec4[3](r0, r1, r2);
 		for (int r = 0; r < 3; r++) for (int k = 0; k < 4; k++) scratch.words[block + 8u + uint(r * 4 + k)] = floatBitsToUint(rows[r][k]);
+		// Experimental fork: store camera-relative AABB in free words 20..25 for RtEmissiveTree.comp
+		scratch.words[block + 20u] = floatBitsToUint(sLo[0].x); scratch.words[block + 21u] = floatBitsToUint(sLo[0].y); scratch.words[block + 22u] = floatBitsToUint(sLo[0].z);
+		scratch.words[block + 23u] = floatBitsToUint(sHi[0].x); scratch.words[block + 24u] = floatBitsToUint(sHi[0].y); scratch.words[block + 25u] = floatBitsToUint(sHi[0].z);
 	}
 }

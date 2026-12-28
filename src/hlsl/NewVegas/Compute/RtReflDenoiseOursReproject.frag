@@ -39,7 +39,7 @@ History Gather(vec2 rectUv, bool inFrustum, Surface s, float expectedZ, float zT
         float gz = abs(g.x);
         if (gWeapon != s.weapon) continue;
         float w = (o.x == 1 ? b.x : 1.0 - b.x) * (o.y == 1 ? b.y : 1.0 - b.y);
-        float nDotMin = s.weapon ? 0.75 : 0.9;
+        float nDotMin = s.weapon ? 0.72 : mix(0.90, 0.68, smoothstep(0.05, 0.35, s.roughness));
         bool same = abs(gz - expectedZ) < zTolerance && dot(OctDecodeN(g.zw), s.n) > nDotMin && abs(g.y - s.roughness) < 0.05 + 0.25 * s.roughness;
         vec4 m = Fetch(t_in1, q);
         if (virtualTest) same = same && abs(m.z - hit) < 0.25 * hit + 10.0;   // the same reflected thing (its hit distance)
@@ -89,6 +89,7 @@ void main() {
     float cCount = 0.0;
     float nbrLin1 = 0.0, nbrLin2 = 0.0, nbrN = 0.0;
     float aMin = signal.a, aMax = signal.a;
+    int ffStride = (s.roughness > 0.28) ? 2 : 1;
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++) {
             ivec2 q = clamp(px + ivec2(x, y), ivec2(0), max(ACTIVE_GRID - 1, ivec2(0)));
@@ -106,19 +107,43 @@ void main() {
             if (v.a > 1.0e-4) {
                 vec3 tc = max(v.rgb / v.a, vec3(0.0));
                 cM1 += tc; cM2 += tc * tc; cCount += 1.0;
-                float tl = dot(tc / max(1.0 - dot(tc, lumaW), minTameDenom), lumaW);
-                nbrLin1 += tl; nbrLin2 += tl * tl; nbrN += 1.0;
+            }
+            // For firefly statistics, step by ffStride (2 when RoughShare 2x2 ray borrowing may be active)
+            // so a 2x2 block sharing one outlier ray cannot poison its own 3x3 mean/sigma.
+            ivec2 fq = (ffStride == 1) ? q : clamp(px + ivec2(x, y) * ffStride, ivec2(0), max(ACTIVE_GRID - 1, ivec2(0)));
+            vec2 frq = (ffStride == 1) ? rq : Fetch(t_ray, fq).xy;
+            if (frq.x > 0.0) {
+                bool fqw;
+                StripRoughness(frq.y, fqw);
+                if (fqw == s.weapon) {
+                    vec4 fv = (ffStride == 1) ? v : Fetch(t_signal, fq);
+                    if (Finite(fv) && fv.a >= 0.0) {
+                        float tl = 0.0;
+                        if (fv.a > 1.0e-4) {
+                            vec3 ftc = max(fv.rgb / fv.a, vec3(0.0));
+                            vec3 tLin = ftc / max(1.0 - dot(ftc, lumaW), minTameDenom);
+                            tl = max(dot(tLin, lumaW), 0.60 * max(tLin.r, max(tLin.g, tLin.b)));
+                        }
+                        nbrLin1 += tl; nbrLin2 += tl * tl; nbrN += 1.0;
+                    }
+                }
             }
         }
-    if (pc.params3.z > 0.0 && signal.a > 1.0e-4 && nbrN >= 3.0) {
+    if (pc.params3.z > 0.0 && signal.a > 1.0e-4 && nbrN >= 2.0) {
         vec3 curC = max(signal.rgb / signal.a, vec3(0.0));
         vec3 curLin = curC / max(1.0 - dot(curC, lumaW), minTameDenom);
-        float curLinL = dot(curLin, lumaW);
+        float curLinE = max(dot(curLin, lumaW), 0.60 * max(curLin.r, max(curLin.g, curLin.b)));
         float meanL = nbrLin1 / nbrN;
         float sigL = sqrt(max(nbrLin2 / nbrN - meanL * meanL, 0.0));
-        float capL = meanL + pc.params3.z * max(sigL, 0.25);
-        if (curLinL > capL) {
-            curLin *= capL / max(curLinL, 1.0e-4);
+        // On glossy/rough surfaces (r >= 0.03, where GGX scatters rays across a cone), tighten the firefly floor
+        // tightly to neighborhood energy so isolated 1-SPP hits on bright distant lights (Lucky 38, Strip neon, lamps)
+        // cannot burn through dark roads/surfaces as static, while real solid reflections (high meanL) stay untouched.
+        float roughFf = smoothstep(0.022, 0.08, s.roughness);
+        float sigFloor = mix(0.15, max(meanL * 0.40, 0.006), roughFf);
+        float ffMult = mix(pc.params3.z, min(pc.params3.z, 1.50), roughFf);
+        float capL = meanL + ffMult * max(sigL, sigFloor);
+        if (curLinE > capL) {
+            curLin *= capL / max(curLinE, 1.0e-4);
             curC = curLin / (1.0 + dot(curLin, lumaW));
             signal.rgb = curC * signal.a;
         }
@@ -171,12 +196,13 @@ void main() {
     // virtual share: all of it on smooth surfaces, none past roughness 0.5 (a wide lobe's image moves more with the surface)
     float vShare = vOk * (sOk > 0.0 ? 1.0 - smoothstep(0.1, 0.5, s.roughness) : 1.0);
     if (sOk + vOk <= 0.0) return;   // disoccluded: this frame's sample alone
-    if (s.roughness < 0.08 && !s.weapon && vOk <= 0.0) return;   // reject surface-only fallback on smooth mirrors
+    if (s.roughness < 0.03 && !s.weapon && vOk <= 0.0) return;   // reject surface-only fallback only on true near-mirrors
     vec4 history = mix(hs.value, hv.value, vShare);
     vec4 hm = mix(hs.moments, hv.moments, vShare);
 
     // history length cap by roughness; un-premultiplied Tame history clamp + anti-lag against this frame's 3 x 3 neighbourhood
     float maxN = mix(pc.params3.y, pc.params.x, smoothstep(MirrorRoughness, 0.25, s.roughness));
+    if (!s.weapon && vOk <= 0.0 && s.roughness < 0.12) maxN = min(maxN, mix(6.0, pc.params.x, smoothstep(0.03, 0.12, s.roughness)));
     if (s.weapon) maxN = min(maxN, 6.0);
     float n = min(hm.y + 1.0, maxN);
     m1 /= max(c, 1.0); m2 /= max(c, 1.0);
@@ -198,7 +224,8 @@ void main() {
         history = vec4(0.0);
     }
     float stray = luma(abs(history - m1).rgb), allowed = pc.params3.x * luma(sigma.rgb) + 0.05 * luma(m1.rgb) + 0.01;
-    if (stray > allowed) n = max(1.0, n * allowed / stray);
+    float minAntilagN = mix(1.0, 4.0, smoothstep(0.04, 0.15, s.roughness) * (1.0 - smoothstep(0.15, 0.45, stray)));
+    if (stray > allowed) n = max(minAntilagN, n * allowed / stray);
     float a = 1.0 / n;
     o_accum = mix(history, signal, a);
     o_average = o_accum;

@@ -679,20 +679,34 @@ void SkyShaders::UpdateSettings() {
 	const auto tintChannel = [skySection](const char* key, float fallback) { return (std::max)(SettingOr(skySection, key, fallback), 0.0f); };
 	Settings.TintDay = D3DXVECTOR4(tintChannel("TintDayR", 1.0f), tintChannel("TintDayG", 1.0f), tintChannel("TintDayB", 1.0f), 1.0f);
 	Settings.TintNight = D3DXVECTOR4(tintChannel("TintNightR", 1.0f), tintChannel("TintNightG", 1.0f), tintChannel("TintNightB", 1.0f), 1.0f);
-	Settings.MoonBrightness = std::clamp(SettingOr(skySection, "MoonBrightness", 1.0f), 0.0f, 4.0f);
+	const bool artistMode = TheSettingManager && TheSettingManager->SettingsMain.Menu.ArtistMode;
+	Settings.MoonBrightness = artistMode
+		? std::clamp(SettingOr(skySection, "MoonBrightness", 1.0f), 0.0f, 32.0f)
+		: std::clamp(SettingOr(skySection, "MoonBrightness", 1.0f), 0.0f, 4.0f);
 	// UNOFFICIAL 2026-10-26 horizon tint, gradient height, saturation, brightness-keeping tints (applied in UpdateConstants)
 	Settings.TintHorizonDay = D3DXVECTOR4(tintChannel("TintHorizonDayR", 1.0f), tintChannel("TintHorizonDayG", 1.0f), tintChannel("TintHorizonDayB", 1.0f), 1.0f);
 	Settings.TintHorizonNight = D3DXVECTOR4(tintChannel("TintHorizonNightR", 1.0f), tintChannel("TintHorizonNightG", 1.0f), tintChannel("TintHorizonNightB", 1.0f), 1.0f);
 	Settings.TintGradientHeight = std::clamp(SettingOr(skySection, "TintGradientHeight", 0.3f), 0.01f, 1.0f);
-	Settings.SaturationDay = std::clamp(SettingOr(skySection, "SaturationDay", 1.0f), 0.0f, 2.0f);
-	Settings.SaturationNight = std::clamp(SettingOr(skySection, "SaturationNight", 1.0f), 0.0f, 2.0f);
+	Settings.SaturationDay = artistMode
+		? std::clamp(SettingOr(skySection, "SaturationDay", 1.0f), -4.0f, 8.0f)
+		: std::clamp(SettingOr(skySection, "SaturationDay", 1.0f), 0.0f, 2.0f);
+	Settings.SaturationNight = artistMode
+		? std::clamp(SettingOr(skySection, "SaturationNight", 1.0f), -4.0f, 8.0f)
+		: std::clamp(SettingOr(skySection, "SaturationNight", 1.0f), 0.0f, 2.0f);
 	Settings.TintKeepsBrightness = SettingOr(skySection, "TintKeepsBrightness", 1.0f) != 0.0f;
 	Settings.ColorLook = SettingOr(skySection, "ColorLook", 1.0f) != 0.0f;	// UNOFFICIAL 2026-10-28 (missing key = on)
 
 	const char* const deferredSunSection = "Shaders.ShadowsExteriors.Deferred";
 	Settings.PhysicalSun = BoolSettingOr(deferredSunSection, "PhysicalSun", true);
-	Settings.PhysicalSunStrength = std::clamp(SettingOr(deferredSunSection, "PhysicalSunStrength", 1.0f), 0.0f, 2.5f);
-	Settings.PhysicalSunAmbientBalance = std::clamp(SettingOr(deferredSunSection, "PhysicalSunAmbientBalance", 0.60f), 0.25f, 1.0f);
+	Settings.PhysicalSunStrength = artistMode
+		? std::clamp(SettingOr(deferredSunSection, "PhysicalSunStrength", 1.0f), -2.0f, 16.0f)
+		: std::clamp(SettingOr(deferredSunSection, "PhysicalSunStrength", 1.0f), 0.0f, 2.5f);
+	Settings.PhysicalSunSaturation = artistMode
+		? std::clamp(SettingOr(deferredSunSection, "PhysicalSunSaturation", 1.0f), -4.0f, 4.0f)
+		: std::clamp(SettingOr(deferredSunSection, "PhysicalSunSaturation", 1.0f), 0.0f, 2.0f);
+	Settings.PhysicalSunAmbientBalance = artistMode
+		? std::clamp(SettingOr(deferredSunSection, "PhysicalSunAmbientBalance", 0.60f), 0.0f, 4.0f)
+		: std::clamp(SettingOr(deferredSunSection, "PhysicalSunAmbientBalance", 0.60f), 0.25f, 1.0f);
 
 	// UNOFFICIAL physical sky (Effects/Includes/Atmosphere.hlsl). Enabled is read at startup too (ShaderRecord compiles it in).
 	auto& physical = PhysicalSettings;
@@ -740,8 +754,32 @@ void SkyShaders::UpdateMoonlight() {
 
 	float mulR = nightScale, mulG = nightScale, mulB = nightScale;
 	const ShaderManager* const sm = TheShaderManager;
-	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.15f) {
-		const float dayT = std::clamp((sm->GameState.dayLight - 0.15f) / 0.55f, 0.0f, 1.0f);
+	// UNOFFICIAL 2026-12-28 EarlyMoonlightRamp: vanilla FNV ramps sunDirectional linearly 0 -> 1 over the full hour
+	// after sunset (20:00 -> 21:00, dayLight 0.50 -> 0.00), which becomes t^2.2 in linear PBR & volumetric light and
+	// leaves the first ~40 in-game minutes after sunset pitch black even with the moon high in the sky. Reshape the
+	// early-night / pre-dawn crawl into a smooth gamma-compensated ~24-minute ease (0% at dayLight=0.50 -> 100% by
+	// dayLight=0.30, matching exact vanilla output at full night dayLight=0.00).
+	if (sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.0f && sm->GameState.dayLight < 0.5f) {
+		const float t = std::clamp(1.0f - 2.0f * sm->GameState.dayLight, 0.0f, 1.0f);
+		if (t > 0.005f) {
+			const float u = std::clamp(t / 0.40f, 0.0f, 1.0f);
+			const float s = u * u * (3.0f - 2.0f * u);
+			const float target = powf(s, 0.50f);
+			if (target > t) {
+				float earlyBoost = std::clamp(target / t, 1.0f, 3.5f);
+				const float peak = (std::max)(gameColor.r, (std::max)(gameColor.g, gameColor.b));
+				if (peak > 1.0e-4f) {
+					const float safeCap = (std::max)(peak, 0.42f);
+					earlyBoost = (std::min)(earlyBoost, safeCap / peak);
+				}
+				mulR *= earlyBoost;
+				mulG *= earlyBoost;
+				mulB *= earlyBoost;
+			}
+		}
+	}
+	if (Settings.PhysicalSun && sm && sm->GameState.isExterior && sm->GameState.dayLight > 0.50f) {
+		const float dayT = std::clamp((sm->GameState.dayLight - 0.50f) / 0.35f, 0.0f, 1.0f);
 		const float dayW = dayT * dayT * (3.0f - 2.0f * dayT);
 		const float clearW = std::clamp(1.0f - RainState::Factor() * 0.85f, 0.15f, 1.0f);
 		const float gameLuma = PhysAtmosphere::Luma(D3DXVECTOR3(gameColor.r, gameColor.g, gameColor.b));
@@ -758,16 +796,29 @@ void SkyShaders::UpdateMoonlight() {
 			const D3DXVECTOR3 gChrom = (gameLuma > 1.0e-4f)
 				? D3DXVECTOR3(gameColor.r / gameLuma, gameColor.g / gameLuma, gameColor.b / gameLuma)
 				: D3DXVECTOR3(1.0f, 1.0f, 1.0f);
-			const D3DXVECTOR3 outChrom = gChrom + (tChrom - gChrom) * (0.55f * w);
+			const D3DXVECTOR3 physChrom = gChrom + (tChrom - gChrom) * (0.55f * w);
+			D3DXVECTOR3 outChrom = physChrom;
+			const float sat = Settings.PhysicalSunSaturation;
+			if (fabsf(sat - 1.0f) > 1.0e-5f) {
+				const D3DXVECTOR3 satChrom(
+					(std::max)(1.0f + (physChrom.x - 1.0f) * sat, 0.0f),
+					(std::max)(1.0f + (physChrom.y - 1.0f) * sat, 0.0f),
+					(std::max)(1.0f + (physChrom.z - 1.0f) * sat, 0.0f));
+				const float satLuma = (std::max)(PhysAtmosphere::Luma(satChrom), 1.0e-4f);
+				const D3DXVECTOR3 normSatChrom = satChrom * (1.0f / satLuma);
+				outChrom = physChrom + (normSatChrom - physChrom) * w;
+			}
+			const bool artistMode = TheSettingManager && TheSettingManager->SettingsMain.Menu.ArtistMode;
 			const float elevAtten = powf(std::clamp(tLuma / tRefLuma, 0.15f, 1.25f), 0.35f);
-			const float boost = 1.0f + (std::clamp((1.0f + 0.55f * Settings.PhysicalSunStrength) * elevAtten, 0.55f, 2.4f) - 1.0f) * w;
-			const float targetR = std::clamp(gameLuma * boost * outChrom.x, 0.0f, 3.0f);
-			const float targetG = std::clamp(gameLuma * boost * outChrom.y, 0.0f, 3.0f);
-			const float targetB = std::clamp(gameLuma * boost * outChrom.z, 0.0f, 3.0f);
+			const float boost = 1.0f + (std::clamp((1.0f + 0.55f * Settings.PhysicalSunStrength) * elevAtten, artistMode ? 0.0f : 0.55f, artistMode ? 12.0f : 2.4f) - 1.0f) * w;
+			const float targetCap = artistMode ? 16.0f : 3.0f;
+			const float targetR = std::clamp(gameLuma * boost * outChrom.x, 0.0f, targetCap);
+			const float targetG = std::clamp(gameLuma * boost * outChrom.y, 0.0f, targetCap);
+			const float targetB = std::clamp(gameLuma * boost * outChrom.z, 0.0f, targetCap);
 			mulR = nightScale * (gameColor.r > 1.0e-4f ? (targetR / gameColor.r) : boost);
 			mulG = nightScale * (gameColor.g > 1.0e-4f ? (targetG / gameColor.g) : boost);
 			mulB = nightScale * (gameColor.b > 1.0e-4f ? (targetB / gameColor.b) : boost);
-			physicalSunAmbientMul = 1.0f + (std::clamp(Settings.PhysicalSunAmbientBalance, 0.25f, 1.0f) - 1.0f) * w;
+			physicalSunAmbientMul = 1.0f + (std::clamp(Settings.PhysicalSunAmbientBalance, artistMode ? 0.0f : 0.25f, artistMode ? 4.0f : 1.0f) - 1.0f) * w;
 		}
 	}
 

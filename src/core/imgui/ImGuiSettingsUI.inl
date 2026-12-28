@@ -950,13 +950,17 @@ static std::string& SessionValue(const char* section, const char* key, const cha
 
 // A drag box that also takes the +/- keys while the mouse is over it. Returns whether the value changed.
 static bool DragWithStepKeys(const char* id, float* value, float speed, const char* format, float lo = 0.0f, float hi = 0.0f, bool limited = false) {
-	bool changed = limited
+	const bool clampNow = limited && !gMenu.artistMode;
+	bool changed = clampNow
 		? ImGui::DragFloat(id, value, speed, lo, hi, format, ImGuiSliderFlags_AlwaysClamp)
 		: ImGui::DragFloat(id, value, speed, 0.0f, 0.0f, format);
-	if (changed && limited) *value = std::isfinite(*value) ? ImClamp(*value, lo, hi) : lo;
+	if (changed) {
+		if (!std::isfinite(*value)) *value = clampNow ? lo : 0.0f;
+		else if (clampNow) *value = ImClamp(*value, lo, hi);
+	}
 	if (ImGui::IsItemHovered() && (gMenu.plusKey || gMenu.minusKey)) {
 		*value += gMenu.plusKey ? gMenu.step : -gMenu.step;
-		if (limited) *value = ImClamp(*value, lo, hi);
+		if (clampNow) *value = ImClamp(*value, lo, hi);
 		changed = true;
 	}
 	return changed;
@@ -2584,6 +2588,7 @@ static const std::unordered_map<std::string, FloatRange> kFloatSliders = {
 	{ "Shaders.ShadowsExteriors.Deferred.SunNoonElevation", { 20.0f, 75.0f, "%.1f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.SunAzimuthOffset", { -180.0f, 180.0f, "%.0f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunStrength", { 0.0f, 2.5f, "%.2f" } },
+	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunSaturation", { 0.0f, 2.0f, "%.2f" } },
 	{ "Shaders.ShadowsExteriors.Deferred.PhysicalSunAmbientBalance", { 0.25f, 1.0f, "%.2f" } },
 	{ "Shaders.Flashlight.Deferred.BeamStrength", { 0.0f, 3.0f, "%.2f" } },
 	{ "Shaders.Flashlight.Deferred.BeamAnisotropy", { 0.0f, 0.92f, "%.2f" } },
@@ -2720,29 +2725,47 @@ static bool DrawFloatSetting(SettingRow& row, bool isShader) {
 	// effect, and the lower end starts above 1.0. Only an edit writes. NightGamma keeps its stored value (0 must stay reachable, and
 	// a drag up from 0 passes through (0, 1.0]); its row's note tells the floor.
 	bool night = false;
-	if (LinearGammaFloored(node.Section, node.Key, night) && !night) {
+	const bool hardGammaFloor = LinearGammaFloored(node.Section, node.Key, night) && !night;
+	if (hardGammaFloor) {
 		if (value <= 1.0f) value = 2.2f;
 		if (limited) lo = ImMax(lo, 1.01f);
 	}
-	if (limited) value = std::isfinite(value) ? ImClamp(value, lo, hi) : lo;
+	// UNOFFICIAL 2026-12-24 Artist Mode: unlock slider bounds (allows sliding negative and past normal caps, plus arbitrary typed/dragged values)
+	const bool artistUnlocked = gMenu.artistMode && !hardGammaFloor;
+	const bool clampToRange = limited && !artistUnlocked;
+	if (!std::isfinite(value)) value = limited ? lo : 0.0f;
+	else if (clampToRange) value = ImClamp(value, lo, hi);
+
+	float sliderLo = lo;
+	float sliderHi = hi;
+	if (limited && artistUnlocked) {
+		const float span = ImMax(hi - lo, 1.0f);
+		sliderLo = (lo >= 0.0f) ? -span : (lo - span * 2.0f);
+		sliderHi = hi + span * 2.0f;
+		if (value < sliderLo) sliderLo = value;
+		if (value > sliderHi) sliderHi = value;
+	}
 
 	bool edited = false;
 	bool hovered = false;
 	auto sliderWithBox = [&](const char* fmt) {
 		const float numW = ImGui::GetFontSize() * 4.8f;
 		const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+		const ImGuiSliderFlags sliderFlags = artistUnlocked ? ImGuiSliderFlags_None : ImGuiSliderFlags_AlwaysClamp;
 		if (row.controlW > numW + gap + 48.0f) {
 			ImGui::SetNextItemWidth(row.controlW - numW - gap);
-			edited |= ImGui::SliderFloat("##v", &value, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+			edited |= ImGui::SliderFloat("##v", &value, sliderLo, sliderHi, "", sliderFlags);
 			hovered |= ImGui::IsItemHovered();
 			ImGui::SameLine(0.0f, gap);
 			ImGui::SetNextItemWidth(numW);
 			const float step = ImMax((hi - lo) * 0.002f, 0.001f);
-			edited |= ImGui::DragFloat("##num", &value, step, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+			edited |= artistUnlocked
+				? ImGui::DragFloat("##num", &value, step, 0.0f, 0.0f, fmt)
+				: ImGui::DragFloat("##num", &value, step, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
 			hovered |= ImGui::IsItemHovered();
 		} else {
 			ImGui::SetNextItemWidth(row.controlW);
-			edited |= ImGui::SliderFloat("##v", &value, lo, hi, fmt, ImGuiSliderFlags_AlwaysClamp);
+			edited |= ImGui::SliderFloat("##v", &value, sliderLo, sliderHi, fmt, sliderFlags);
 			hovered |= ImGui::IsItemHovered();
 		}
 	};
@@ -2766,13 +2789,14 @@ static bool DrawFloatSetting(SettingRow& row, bool isShader) {
 		hovered = ImGui::IsItemHovered();
 	}
 	if (edited) {
-		if (limited) value = std::isfinite(value) ? ImClamp(value, lo, hi) : lo;
+		if (!std::isfinite(value)) value = limited ? lo : 0.0f;
+		else if (clampToRange) value = ImClamp(value, lo, hi);
 		Store(node, value);
 	}
 
 	if (hovered && !modes && (gMenu.plusKey || gMenu.minusKey)) {
 		value += gMenu.plusKey ? gMenu.step : -gMenu.step;
-		if (limited) value = ImClamp(value, lo, hi);
+		if (clampToRange) value = ImClamp(value, lo, hi);
 		Store(node, value);
 	}
 	if (isShader && DevOptionsShown() && !modes) {	// UNOFFICIAL 2026-10-25
@@ -2780,7 +2804,7 @@ static bool DrawFloatSetting(SettingRow& row, bool isShader) {
 			ImGui::SameLine();
 			if (!ImGui::SmallButton(button)) continue;
 			value += button[0] == '+' ? gMenu.step : -gMenu.step;
-			if (limited) value = ImClamp(value, lo, hi);
+			if (clampToRange) value = ImClamp(value, lo, hi);
 			Store(node, value);
 		}
 	}
