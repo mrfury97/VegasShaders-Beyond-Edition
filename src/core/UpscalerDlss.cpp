@@ -322,30 +322,35 @@ namespace {
 		~DlssUpscaler() override {}	// nothing at DLL unload: the helper exits with the game by itself
 
 		const char* Name() const override {
-			if (state != Running || activeMode == NVR_DLSS_MODE_LATEWARP_ONLY) return "FSR 3.1 (DLSS not running)";
+			if (state != Running || activeMode == NVR_DLSS_MODE_LATEWARP_ONLY || activeMode == NVR_DLSS_MODE_FG_ONLY) return "FSR 3.1 (DLSS not running)";
 			return passThrough ? "DLSS helper pass-through test (no DLSS)" : "NVIDIA DLSS (64-bit helper)";
 		}
 		IDirect3DTexture9*	Output() const override { return usedSelf ? output.Texture : Upscaler::Fsr31()->Output(); }
-		bool				Failed() const override { return (state == Running && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY) ? false : Upscaler::Fsr31()->Failed(); }
+		bool				Failed() const override { return (state == Running && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && activeMode != NVR_DLSS_MODE_FG_ONLY) ? false : Upscaler::Fsr31()->Failed(); }
 		bool				Evaluate(IDirect3DDevice9* Device, const Upscaler::Inputs& In) override;
 		void				SetLatewarpWanted(bool Wanted);
 		bool				ReadLatewarpRawMouse(int64_t& outX, int64_t& outY) const;
 		void				WarmupLatewarp(IDirect3DSurface9* RenderTarget, bool DlssWanted);
-		void				OnDlssDisabled(bool FrameWarpWanted);
+		void				OnDlssDisabled(bool FrameWarpWanted, bool FrameGenWanted);
 		bool				EvaluateLatewarp(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 								IDirect3DTexture9* ViewModelDepth, UINT ViewModelActiveW, UINT ViewModelActiveH,
 								bool ReversedDepth, bool MaskFirstPerson, const float M[16], const float InvM[16]);
 		void				SetFrameGenWanted(bool Wanted);
-		bool				FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg) const;
+		bool				FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg, UInt32* OutCapabilities) const;
+		bool				FeedFrameGenMotionAndDepth(IDirect3DDevice9* Device, IDirect3DBaseTexture9* DepthTex, IDirect3DBaseTexture9* MotionTex,
+								UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY);
 		void				SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd);
 		bool				ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us) const;
-		bool				CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
+		bool				CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared = true);
+		bool				CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface);
+		bool				MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex);
 		bool				EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const Upscaler::FrameGenInputs& In,
 								IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent);
 		void				WaitFrameGenBackpressure(UInt32 MaxQueuedBundles);
 		void				ReleaseResources() override {
 			if (state != Idle || process || output.Texture || maskTex.Texture || maskPipeline ||
-				lwColorTex.Texture || lwOutTex.Texture || lwMaskTex.Texture || lwMaskPipeline) {
+				lwColorTex.Texture || lwOutTex.Texture || lwMaskTex.Texture || lwMaskPipeline ||
+				fgHudlessMergePipe || fgPostHudTex.Texture || fgMergedHudlessTex.Texture) {
 				Stop("its resources were released");
 				DxvkCompute::Drop(maskPipeline);
 				maskTried = false;
@@ -368,13 +373,14 @@ namespace {
 		}
 
 		bool	IsOff() const { return dlssOff; }
+		bool	IsStandaloneMode() const { return (state == Starting || state == Running) && (activeMode == NVR_DLSS_MODE_LATEWARP_ONLY || activeMode == NVR_DLSS_MODE_FG_ONLY); }
 		// a frame went to FSR 2 by the setting: DLSS's history is stale (and FSR 2's textures are freed again once DLSS has run 600 frames)
 		void	MarkUnused() { dlssNeedsReset = true; runningFrames = 0; fsrFreed = false; watch.Gap(); }
 		void	SetOptions(bool test, int jitterFlip, bool cpuWait, bool highPriority, bool exactInputs, int failTest) {
 			if (test != passThrough && (state != Idle || dlssOff)) {
 				// Another mode: the helper is started again (FSR 2 in between). UNOFFICIAL 2026-10-30: also after the other mode turned
 				// itself off for the session (real DLSS on a GTX card gives up: the pass-through test can still run there).
-				if (state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY) {
+				if (state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && activeMode != NVR_DLSS_MODE_FG_ONLY) {
 					Stop(test ? "HelperTest turned on" : "HelperTest turned off");
 					state = Idle;
 				}
@@ -389,12 +395,12 @@ namespace {
 			}
 			// UNOFFICIAL 2026-10-30 (top-left picture report): HelperExactInputs as the two above; HelperFailTest (test only) also from Off,
 			// so a test list can fail the helper in each way in turn.
-			if (exactInputs != helperExactInputs && state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY) {
+			if (exactInputs != helperExactInputs && state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && activeMode != NVR_DLSS_MODE_FG_ONLY) {
 				Stop(exactInputs ? "HelperExactInputs turned to 1 (the helper copies the render rectangle)" : "HelperExactInputs turned to 0 (DLSS reads the rectangle in place)");
 				state = Idle;
 			}
 			if (failTest != helperFailTest) {
-				if (state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY) { Stop("HelperFailTest changed"); state = Idle; }
+				if (state != Idle && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && activeMode != NVR_DLSS_MODE_FG_ONLY) { Stop("HelperFailTest changed"); state = Idle; }
 				else if (dlssOff) Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS helper: HelperFailTest %d: the helper is tried again.", failTest);
 				dlssOff = false;
 			}
@@ -413,7 +419,7 @@ namespace {
 			if (options.Wanted != rr.Wanted) {
 				// Turned off while this start has no RR images (nvngx_dlssd.dll was missing): the helper is already what an RR-off
 				// start makes, so it goes on.
-				if ((state == Starting || state == Running) && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && (options.Wanted || rrImages)) {
+				if ((state == Starting || state == Running) && activeMode != NVR_DLSS_MODE_LATEWARP_ONLY && activeMode != NVR_DLSS_MODE_FG_ONLY && (options.Wanted || rrImages)) {
 					Stop(options.Wanted ? "RayReconstruction turned on" : "RayReconstruction turned off");
 					state = Idle;
 				}
@@ -537,6 +543,8 @@ namespace {
 		UInt64		fgPrevAsyncFrame = 0;
 		UInt64		fgLastExpectedPub = 0;
 		UInt64		fgHudlessFrame = 0;
+		UInt64		fgPreHudFrame = 0;
+		UInt64		fgPostHudFrame = 0;
 		UInt64		fgMvecFrame = 0;
 		UINT		fgMvecW = 0;
 		UINT		fgMvecH = 0;
@@ -544,6 +552,10 @@ namespace {
 		float		fgLastJitterY = 0.0f;
 		Tex			fgBackbufferTex;
 		Tex			fgHudlessTex;
+		Tex			fgPostHudTex;
+		Tex			fgMergedHudlessTex;
+		ID3D9NvrExtPipeline*	fgHudlessMergePipe = nullptr;
+		bool					fgHudlessMergeTried = false;
 		Tex			fgOutTex[NVR_DLSS_FG_MAX_OUTPUTS];
 		ID3D9NvrExtSharedImage*	fgBackbufferImage = nullptr;
 		ID3D9NvrExtSharedImage*	fgHudlessImage = nullptr;
@@ -552,12 +564,14 @@ namespace {
 		bool	MakeMask(const Upscaler::Inputs& In);
 		bool	RecordMask(const Upscaler::Inputs& In);
 		bool	MakeLatewarpResources(UINT dispW, UINT dispH);
-		bool	MakeFgResources(UINT dispW, UINT dispH);
+		bool	MakeFgResources(UINT dispW, UINT dispH, bool fgOnly = false);
 		bool	RecordLatewarpMask(IDirect3DTexture9* ViewModelDepth, UINT vmW, UINT vmH, UINT dispW, UINT dispH, bool ReversedDepth);
 		bool	TurnOff(const char* why);
 		bool	TurnOffLatewarp(const char* why);
+		bool	TurnOffFg(const char* why);
 		bool	Start(const Upscaler::Inputs& In);
 		bool	StartLatewarpOnly(UINT dispW, UINT dispH);
+		bool	StartFgOnly(UINT dispW, UINT dispH, UINT inW, UINT inH);
 		void	Stop(const char* why);
 		void	Poll();
 		bool	Record(IDirect3DDevice9* Device, const Upscaler::Inputs& In);
@@ -589,6 +603,18 @@ namespace {
 			state = Idle;
 		}
 		lwOff = true;
+		return false;
+	}
+
+	bool DlssUpscaler::TurnOffFg(const char* why) {
+		if (!fgOff) {
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: [Shaders.TAA.FrameGen]: %s; standalone AMD FSR 3.1.4 Frame Generation disabled for this session.", why);
+		}
+		if (activeMode == NVR_DLSS_MODE_FG_ONLY) {
+			Stop(nullptr);
+			state = Idle;
+		}
+		fgOff = true;
 		return false;
 	}
 
@@ -724,15 +750,15 @@ namespace {
 				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Reflex 2 Frame Warp inactive: nvngx_latewarp.dll is not next to NvrDlssHelper.exe (DLSS runs normally).");
 			}
 		}
-		// UNOFFICIAL 2026-12-26 protocol 8: allocate DLSS 4 Frame Generation shared images only when FrameGen is wanted
+		// UNOFFICIAL 2026-12-26 protocol 9: allocate Frame Generation shared images only when FrameGen is wanted
 		// (avoids ~640-830 MB idle VRAM + 20 NT handles when FrameGen is off; live toggle restarts the helper cleanly once).
 		fgImages = false;
 		if (!passThrough && !fgOff && fgWanted) {
-			if (FileExists(helperDir + L"\\nvngx_dlssg.dll")) {
-				fgImages = MakeFgResources(In.DisplayWidth, In.DisplayHeight);
+			if (FileExists(helperDir + L"\\nvngx_dlssg.dll") || FileExists(helperDir + L"\\amd_fidelityfx_vk.dll")) {
+				fgImages = MakeFgResources(In.DisplayWidth, In.DisplayHeight, false);
 			} else if (!fgDllReported) {
 				fgDllReported = true;
-				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation inactive: nvngx_dlssg.dll is not next to NvrDlssHelper.exe (DLSS runs normally).");
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation inactive: neither nvngx_dlssg.dll nor amd_fidelityfx_vk.dll is next to NvrDlssHelper.exe (DLSS runs normally).");
 			}
 		}
 		ID3D9NvrExtSharedFence** fences[2] = { &inputsReady, &outputReady };
@@ -789,7 +815,7 @@ namespace {
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
 		QueryPerformanceCounter(&stepT[3]);	// the shared-memory block
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (CreateProcess: Win32 error %lu)", GetLastError());
 			return TurnOff(why);
 		}
@@ -1056,6 +1082,12 @@ namespace {
 		if (fgBackbufferTex.Texture) { fgBackbufferTex.Texture->Release(); fgBackbufferTex.Texture = nullptr; }
 		if (fgHudlessTex.Surface) { fgHudlessTex.Surface->Release(); fgHudlessTex.Surface = nullptr; }
 		if (fgHudlessTex.Texture) { fgHudlessTex.Texture->Release(); fgHudlessTex.Texture = nullptr; }
+		if (fgPostHudTex.Surface) { fgPostHudTex.Surface->Release(); fgPostHudTex.Surface = nullptr; }
+		if (fgPostHudTex.Texture) { fgPostHudTex.Texture->Release(); fgPostHudTex.Texture = nullptr; }
+		if (fgMergedHudlessTex.Surface) { fgMergedHudlessTex.Surface->Release(); fgMergedHudlessTex.Surface = nullptr; }
+		if (fgMergedHudlessTex.Texture) { fgMergedHudlessTex.Texture->Release(); fgMergedHudlessTex.Texture = nullptr; }
+		DxvkCompute::Drop(fgHudlessMergePipe);
+		fgHudlessMergeTried = false;
 		fgImages = false;
 		fgFailed = false;
 		fgReported = 0;
@@ -1063,6 +1095,8 @@ namespace {
 		fgPrevAsyncFrame = 0;
 		fgLastExpectedPub = 0;
 		fgHudlessFrame = 0;
+		fgPreHudFrame = 0;
+		fgPostHudFrame = 0;
 		fgMvecFrame = 0;
 		fgMvecW = fgMvecH = 0;
 		activeMode = NVR_DLSS_MODE_DLSS;
@@ -1100,6 +1134,7 @@ namespace {
 		LogHelperMessage();
 		auto failMode = [&](const char* why) {
 			if (activeMode == NVR_DLSS_MODE_LATEWARP_ONLY) TurnOffLatewarp(why);
+			else if (activeMode == NVR_DLSS_MODE_FG_ONLY) TurnOffFg(why);
 			else TurnOff(why);
 		};
 		if (state == Starting) {
@@ -1110,10 +1145,11 @@ namespace {
 				rrNeedsReset = true;	// UNOFFICIAL 2026-10-30 (RR)
 				reported = 0;
 				const char* desc = activeMode == NVR_DLSS_MODE_LATEWARP_ONLY ? "NVIDIA Reflex 2 Frame Warp (standalone)" :
-					(passThrough ? "pass-through test: the picture is only stretched, with a marker" : "NVIDIA DLSS");
+					(activeMode == NVR_DLSS_MODE_FG_ONLY ? "AMD FSR 3.1.4 Frame Generation (standalone)" :
+					(passThrough ? "pass-through test: the picture is only stretched, with a marker" : "NVIDIA DLSS"));
 				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS helper ready after %llu ms (%s)%s.",
 					(unsigned long long)(GetTickCount64() - startTick), desc,
-					activeMode == NVR_DLSS_MODE_LATEWARP_ONLY ? "" : "; it upscales from the next frame on");
+					(activeMode == NVR_DLSS_MODE_LATEWARP_ONLY || activeMode == NVR_DLSS_MODE_FG_ONLY) ? "" : "; it upscales from the next frame on");
 			}
 			else if (helperState == NVR_DLSS_STATE_FAILED || helperState == NVR_DLSS_STATE_EXITED) failMode("the helper gave up (its message is above)");
 			else if (InterlockedCompareExchange(&tripped, 0, 0)) failMode(tripReason);
@@ -1386,9 +1422,9 @@ namespace {
 		if (dlssOff) return FallBack(Device, In);
 		if (!In.Color || !In.Depth || !In.Motion || !In.RenderWidth || !In.RenderHeight || !In.DisplayWidth || !In.DisplayHeight ||
 			In.RenderWidth > In.InputWidth || In.RenderHeight > In.InputHeight) return FallBack(Device, In);
-		if ((state == Starting || state == Running) && activeMode == NVR_DLSS_MODE_LATEWARP_ONLY) {
-			// Live upgrade from standalone FrameWarp to combined DLSS + FrameWarp.
-			Stop("switching from FrameWarp-only to DLSS + FrameWarp");
+		if ((state == Starting || state == Running) && (activeMode == NVR_DLSS_MODE_LATEWARP_ONLY || activeMode == NVR_DLSS_MODE_FG_ONLY)) {
+			// Live upgrade from standalone FrameWarp or standalone FSR FrameGen to combined DLSS helper.
+			Stop(activeMode == NVR_DLSS_MODE_FG_ONLY ? "switching from FSR FrameGen-only to DLSS + FrameGen" : "switching from FrameWarp-only to DLSS + FrameWarp");
 			state = Idle;
 		}
 		if (state == Idle) {
@@ -1625,7 +1661,7 @@ namespace {
 		cmdLine += helperHighPriority ? L" --gpu-priority high" : L" --gpu-priority normal";
 		STARTUPINFOW si = { sizeof(si) };
 		PROCESS_INFORMATION pi = {};
-		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
 			sprintf_s(why, "NvrDlssHelper.exe could not be started (Win32 error %lu)", GetLastError());
 			return TurnOffLatewarp(why);
 		}
@@ -1748,8 +1784,10 @@ namespace {
 		if (activeMode == NVR_DLSS_MODE_LATEWARP_ONLY) Poll();
 	}
 
-	void DlssUpscaler::OnDlssDisabled(bool FrameWarpWanted) {
-		if (FrameWarpWanted && activeMode == NVR_DLSS_MODE_LATEWARP_ONLY && (state == Starting || state == Running)) return;
+	void DlssUpscaler::OnDlssDisabled(bool FrameWarpWanted, bool FrameGenWanted) {
+		// FrameGen takes precedence over standalone FrameWarp (matches NvrDlssHelper dispatch priority).
+		if (FrameGenWanted && activeMode == NVR_DLSS_MODE_FG_ONLY && (state == Starting || state == Running)) return;
+		if (!FrameGenWanted && FrameWarpWanted && activeMode == NVR_DLSS_MODE_LATEWARP_ONLY && (state == Starting || state == Running)) return;
 		ReleaseResources();
 	}
 
@@ -1851,7 +1889,7 @@ namespace {
 		return true;
 	}
 
-	bool DlssUpscaler::MakeFgResources(UINT dispW, UINT dispH) {
+	bool DlssUpscaler::MakeFgResources(UINT dispW, UINT dispH, bool fgOnly) {
 		auto cleanup = [&]() {
 			DxvkCompute::Drop(fgBackbufferImage);
 			DxvkCompute::Drop(fgHudlessImage);
@@ -1864,12 +1902,16 @@ namespace {
 			if (fgBackbufferTex.Texture) { fgBackbufferTex.Texture->Release(); fgBackbufferTex.Texture = nullptr; }
 			if (fgHudlessTex.Surface) { fgHudlessTex.Surface->Release(); fgHudlessTex.Surface = nullptr; }
 			if (fgHudlessTex.Texture) { fgHudlessTex.Texture->Release(); fgHudlessTex.Texture = nullptr; }
+			if (fgPostHudTex.Surface) { fgPostHudTex.Surface->Release(); fgPostHudTex.Surface = nullptr; }
+			if (fgPostHudTex.Texture) { fgPostHudTex.Texture->Release(); fgPostHudTex.Texture = nullptr; }
+			if (fgMergedHudlessTex.Surface) { fgMergedHudlessTex.Surface->Release(); fgMergedHudlessTex.Surface = nullptr; }
+			if (fgMergedHudlessTex.Texture) { fgMergedHudlessTex.Texture->Release(); fgMergedHudlessTex.Texture = nullptr; }
 		};
 		// UNOFFICIAL 2026-12-26: Use 32-bit SDR RGBA8 (32 MB each vs 64 MB RGBA16F) since FNV FrameGen runs SDR (ColorBuffersHdr=false),
 		// and lazy-allocate fgHudlessTex + fgOutTex[0..2] only if actually needed (non-ReShade HUDLess capture or OverlayPresenter=false).
 		TheTextureManager->InitTexture("TESR_FrameGenBackbuffer", &fgBackbufferTex.Texture, &fgBackbufferTex.Surface, dispW, dispH, D3DFMT_A8R8G8B8);
 		if (!fgBackbufferTex.Surface) {
-			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation: could not allocate backbuffer texture (%ux%u).", dispW, dispH);
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation: could not allocate backbuffer texture (%ux%u).", dispW, dispH);
 			cleanup();
 			return false;
 		}
@@ -1877,15 +1919,16 @@ namespace {
 		const NVR_EXT_SHARED_IMAGE_DESC hlDesc = { dispW, dispH, NVR_EXT_SHARED_RGBA8, "NVR FrameGen hudless" };
 		if (FAILED(share->CreateSharedImage(&bbDesc, &fgBackbufferImage)) || !fgBackbufferImage ||
 			FAILED(share->CreateSharedImage(&hlDesc, &fgHudlessImage)) || !fgHudlessImage) {
-			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation: shared input image creation failed.");
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation: shared input image creation failed.");
 			cleanup();
 			return false;
 		}
-		for (UInt32 i = 0; i < NVR_DLSS_FG_MAX_OUTPUTS; ++i) {
+		const UInt32 outCount = fgOnly ? 1u : (UInt32)NVR_DLSS_FG_MAX_OUTPUTS;
+		for (UInt32 i = 0; i < outCount; ++i) {
 			static const char* kOutNames[NVR_DLSS_FG_MAX_OUTPUTS] = { "NVR FrameGen output 0", "NVR FrameGen output 1", "NVR FrameGen output 2" };
 			const NVR_EXT_SHARED_IMAGE_DESC oDesc = { dispW, dispH, NVR_EXT_SHARED_RGBA8, kOutNames[i] };
 			if (FAILED(share->CreateSharedImage(&oDesc, &fgOutImage[i])) || !fgOutImage[i]) {
-				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation: shared output image %u failed.", i);
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation: shared output image %u failed.", i);
 				cleanup();
 				return false;
 			}
@@ -1893,22 +1936,249 @@ namespace {
 		return true;
 	}
 
+	bool DlssUpscaler::StartFgOnly(UINT dispW, UINT dispH, UINT inW, UINT inH) {
+		SessionLog::StageScope stage("DLSS helper: start (AMD FSR 3.1.4 Frame Generation standalone)");
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext || !DxvkCompute::Available()) return TurnOffFg("no Vegas Shaders DXVK");
+		if (FAILED(ext->QueryInterface(__uuidof(ID3D9NvrExtShare), (void**)&share)) || !share) {
+			share = nullptr;
+			return TurnOffFg("this Vegas Shaders DXVK d3d9.dll cannot share images (fork patch 1.7-dlss or newer needed)");
+		}
+		NVR_EXT_SHARE_INFO info = {};
+		share->GetShareInfo(&info);
+		if (!info.Supported) return TurnOffFg("the Vulkan driver cannot share images and semaphores between processes");
+
+		const std::wstring game = GameDir();
+		const std::wstring candidates[] = { game, game + L"\\Data\\NVSE\\Plugins\\NvrDlss" };
+		std::wstring exe;
+		for (const std::wstring& dir : candidates) {
+			if (FileExists(dir + L"\\NvrDlssHelper.exe")) { helperDir = dir; exe = dir + L"\\NvrDlssHelper.exe"; break; }
+		}
+		if (exe.empty()) return TurnOffFg("NvrDlssHelper.exe was not found (game folder or Data\\NVSE\\Plugins\\NvrDlss)");
+		if (!FileExists(helperDir + L"\\amd_fidelityfx_vk.dll"))
+			return TurnOffFg("amd_fidelityfx_vk.dll is not next to NvrDlssHelper.exe");
+
+		activeMode = NVR_DLSS_MODE_FG_ONLY;
+		imageCount = 3; // indices 1 (DEPTH) and 2 (MOTION) populated; index 0 (COLOR) unused
+		rrImages = false;
+		maskReady = false;
+		lwImages = false;
+
+		char why[320];
+		const NVR_EXT_SHARED_IMAGE_DESC depthDesc  = { inW, inH, NVR_EXT_SHARED_R32F,  kImageNames[NVR_DLSS_IMAGE_DEPTH] };
+		const NVR_EXT_SHARED_IMAGE_DESC motionDesc = { inW, inH, NVR_EXT_SHARED_RG16F, kImageNames[NVR_DLSS_IMAGE_MOTION] };
+		HRESULT hr = share->CreateSharedImage(&depthDesc, &images[NVR_DLSS_IMAGE_DEPTH]);
+		if (FAILED(hr) || !images[NVR_DLSS_IMAGE_DEPTH]) {
+			sprintf_s(why, "shared depth image failed (%s)", HrText(hr).c_str());
+			return TurnOffFg(why);
+		}
+		hr = share->CreateSharedImage(&motionDesc, &images[NVR_DLSS_IMAGE_MOTION]);
+		if (FAILED(hr) || !images[NVR_DLSS_IMAGE_MOTION]) {
+			sprintf_s(why, "shared motion image failed (%s)", HrText(hr).c_str());
+			return TurnOffFg(why);
+		}
+		fgImages = MakeFgResources(dispW, dispH, true);
+		if (!fgImages) return TurnOffFg("could not allocate shared Frame Generation images");
+
+		ID3D9NvrExtSharedFence** fences[2] = { &inputsReady, &outputReady };
+		for (UInt32 i = 0; i < 2; i++) {
+			hr = share->CreateSharedFence(0, fences[i]);
+			if (FAILED(hr)) {
+				sprintf_s(why, "the shared semaphore '%s' could not be made (%s)", i ? "output ready" : "inputs ready", HrText(hr).c_str());
+				return TurnOffFg(why);
+			}
+		}
+		inputWidth = inW; inputHeight = inH; displayWidth = dispW; displayHeight = dispH;
+
+		static volatile LONG sFgSeq = 0;
+		wchar_t base[112];
+		swprintf_s(base, L"Local\\NvrDlssFg-%lu-%llu-%ld", GetCurrentProcessId(), (unsigned long long)GetTickCount64(), InterlockedIncrement(&sFgSeq));
+		mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(NvrDlssShared), base);
+		shared = mapping ? (NvrDlssShared*)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(NvrDlssShared)) : nullptr;
+		frameEvent = CreateEventW(nullptr, FALSE, FALSE, (std::wstring(base) + NVR_DLSS_EVENT_FRAME_SUFFIX).c_str());
+		statusEvent = CreateEventW(nullptr, FALSE, FALSE, (std::wstring(base) + NVR_DLSS_EVENT_STATUS_SUFFIX).c_str());
+		if (!shared || !frameEvent || !statusEvent) return TurnOffFg("its shared-memory block could not be made");
+		memset(shared, 0, sizeof(NvrDlssShared));
+		shared->magic = NVR_DLSS_MAGIC;
+		shared->version = NVR_DLSS_PROTOCOL_VERSION;
+		shared->size = sizeof(NvrDlssShared);
+		shared->mode = NVR_DLSS_MODE_FG_ONLY;
+		shared->parentPid = GetCurrentProcessId();
+		shared->vendorId = info.VendorId;
+		memcpy(shared->deviceLuid, info.DeviceLUID, 8);
+		shared->deviceLuidValid = info.DeviceLUIDValid ? 1u : 0u;
+		memcpy(shared->deviceUuid, info.DeviceUUID, 16);
+		memcpy(shared->driverUuid, info.DriverUUID, 16);
+		shared->displayWidth = displayWidth;
+		shared->displayHeight = displayHeight;
+		shared->inputWidth = inputWidth;
+		shared->inputHeight = inputHeight;
+		shared->imageCount = imageCount;
+		shared->features = NVR_DLSS_FEATURE_FG;
+
+		std::wstring cmdLine = L"\"" + exe + L"\" --shm " + base;
+		cmdLine += helperCpuWait ? L" --wait cpu" : L" --wait gpu";
+		cmdLine += helperHighPriority ? L" --gpu-priority high" : L" --gpu-priority normal";
+		STARTUPINFOW si = { sizeof(si) };
+		PROCESS_INFORMATION pi = {};
+		if (!CreateProcessW(exe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS, nullptr, helperDir.c_str(), &si, &pi)) {
+			sprintf_s(why, "NvrDlssHelper.exe could not be started (Win32 error %lu)", GetLastError());
+			return TurnOffFg(why);
+		}
+		CloseHandle(pi.hThread);
+		process = pi.hProcess;
+
+		auto give = [&](const char* what, HRESULT created, HANDLE local, uint64_t& remote) {
+			if (FAILED(created) || !local) {
+				sprintf_s(why, "the %s's handle could not be made (%s)", what, HrText(created).c_str());
+				return false;
+			}
+			DWORD exitCode = 0;
+			if (GetExitCodeProcess(process, &exitCode) && exitCode != STILL_ACTIVE) {
+				CloseHandle(local);
+				sprintf_s(why, "NvrDlssHelper.exe exited right after it started (exit code %lu)", exitCode);
+				return false;
+			}
+			HANDLE target = nullptr;
+			if (!DuplicateHandle(GetCurrentProcess(), local, process, &target, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
+				sprintf_s(why, "the %s's handle could not be given to the helper (Win32 error %lu)", what, GetLastError());
+				return false;
+			}
+			remote = (uint64_t)(uintptr_t)target;
+			return true;
+		};
+		auto fillDesc = [&](ID3D9NvrExtSharedImage* img, NvrDlssImageDesc& d, const char* name) {
+			NVR_EXT_SHARED_IMAGE_INFO infoImg = {};
+			img->GetInfo(&infoImg);
+			d.allocationSize = infoImg.AllocationSize;
+			d.memoryTypeIndex = infoImg.MemoryTypeIndex;
+			d.vkFormat = infoImg.VkFormat;
+			d.width = infoImg.Width;
+			d.height = infoImg.Height;
+			d.usage = infoImg.Usage;
+			d.flags = infoImg.Flags;
+			d.tiling = infoImg.Tiling;
+			d.layout = infoImg.Layout;
+			d.handleType = infoImg.HandleType;
+			d.dedicated = infoImg.Dedicated ? 1u : 0u;
+			HANDLE h = nullptr;
+			const HRESULT hrc = img->CreateHandle(&h);
+			return give(name, hrc, h, d.handle);
+		};
+		if (!fillDesc(images[NVR_DLSS_IMAGE_DEPTH], shared->images[NVR_DLSS_IMAGE_DEPTH], "shared image 'NVR FG depth'") ||
+			!fillDesc(images[NVR_DLSS_IMAGE_MOTION], shared->images[NVR_DLSS_IMAGE_MOTION], "shared image 'NVR FG motion'") ||
+			!fillDesc(fgBackbufferImage, shared->fgBackbuffer, "shared image 'NVR FrameGen backbuffer'") ||
+			!fillDesc(fgHudlessImage, shared->fgHudless, "shared image 'NVR FrameGen hudless'") ||
+			!fillDesc(fgOutImage[0], shared->fgOutputs[0], "shared image 'NVR FrameGen output 0'"))
+			return TurnOffFg(why);
+		HANDLE handle = nullptr;
+		hr = inputsReady->CreateHandle(&handle);
+		if (!give("'inputs ready' semaphore", hr, handle, shared->semInputsReady)) return TurnOffFg(why);
+		handle = nullptr;
+		hr = outputReady->CreateHandle(&handle);
+		if (!give("'output ready' semaphore", hr, handle, shared->semOutputReady)) return TurnOffFg(why);
+
+		MemoryBarrier();
+		shared->fgVkPresenterActive = NvrVkSwapProxy::IsActive() ? 1u : 0u;
+		shared->setupDone = 1;
+		SetEvent(frameEvent);
+
+		frame = 0;
+		fgFailed = false;
+		fgReported = 0;
+		fgSent = 0;
+		fgPrevAsyncFrame = 0;
+		fgLastExpectedPub = 0;
+		InterlockedExchange64(&lastRecorded, 0);
+		InterlockedExchange(&watchStop, 0);
+		InterlockedExchange(&tripped, 0);
+		HANDLE watchProc = nullptr;
+		if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &watchProc, 0, FALSE, DUPLICATE_SAME_ACCESS))
+			return TurnOffFg("its watchdog handle could not be duplicated");
+		outputReady->AddRef();
+		auto* watchArgs = new DlssWatchdogArgs{ this, watchProc, outputReady };
+		watchdog = CreateThread(nullptr, 64 * 1024, WatchdogMain, watchArgs, 0, nullptr);
+		if (!watchdog) {
+			delete watchArgs;
+			outputReady->Release();
+			CloseHandle(watchProc);
+			return TurnOffFg("its watchdog thread could not be started");
+		}
+		startTick = GetTickCount64();
+		state = Starting;
+		lastSerial = 0;
+		Logger::Log("UNOFFICIAL Vegas Shaders DXVK: AMD FSR 3.1.4 Frame Generation standalone helper started (%ls): inputs %ux%u, display %ux%u, GPU %s (vendor 0x%04X).",
+			exe.c_str(), inputWidth, inputHeight, displayWidth, displayHeight, info.DeviceName, info.VendorId);
+		return true;
+	}
+
+	bool DlssUpscaler::FeedFrameGenMotionAndDepth(IDirect3DDevice9* Device, IDirect3DBaseTexture9* DepthTex, IDirect3DBaseTexture9* MotionTex,
+		UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY)
+	{
+		(void)Device;
+		if (!fgWanted || fgOff || !DepthTex || !MotionTex || !RenderW || !RenderH || !InputW || !InputH || !DisplayW || !DisplayH)
+			return false;
+		// Combined DLSS helper already copies Depth + Motion every frame inside Exchange().
+		if ((state == Starting || state == Running) && activeMode == NVR_DLSS_MODE_DLSS)
+			return true;
+		if ((state == Starting || state == Running) && activeMode == NVR_DLSS_MODE_LATEWARP_ONLY) {
+			Stop("switching from FrameWarp-only to FSR 3.1.4 FrameGen-only");
+			state = Idle;
+		}
+		if (state == Idle) {
+			StartFgOnly(DisplayW, DisplayH, InputW, InputH);
+			return false;
+		}
+		if (activeMode != NVR_DLSS_MODE_FG_ONLY) return false;
+		Poll();
+		if (state != Running || !fgImages || fgFailed || !shared || InterlockedCompareExchange(&tripped, 0, 0)) return false;
+		if (InputW != inputWidth || InputH != inputHeight || DisplayW != displayWidth || DisplayH != displayHeight) {
+			Stop("the input or output size changed");
+			state = Idle;
+			return false;
+		}
+		// Ensure the previous async FG frame has finished reading images[DEPTH] and images[MOTION] before overwriting them.
+		if (fgPrevAsyncFrame > 0) {
+			share->WaitShared(outputReady, fgPrevAsyncFrame);
+			fgPrevAsyncFrame = 0;
+		}
+		const RECT render = { 0, 0, (LONG)RenderW, (LONG)RenderH };
+		if (FAILED(share->CopyToShared(images[NVR_DLSS_IMAGE_DEPTH], 0, 0, DepthTex, &render)) ||
+			FAILED(share->CopyToShared(images[NVR_DLSS_IMAGE_MOTION], 0, 0, MotionTex, &render))) {
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: FSR 3.1.4 Frame Generation: depth/motion CopyToShared failed; skipping until restart.");
+			fgFailed = true;
+			return false;
+		}
+		fgMvecW = RenderW;
+		fgMvecH = RenderH;
+		fgLastJitterX = JitterX;
+		fgLastJitterY = JitterY;
+		fgMvecFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgMvecFrame + 1);
+		return true;
+	}
+
 	void DlssUpscaler::SetFrameGenWanted(bool Wanted) {
 		if (Wanted == fgWanted) return;
 		fgWanted = Wanted;
-		// Only restart the helper if FG shared images were not pre-provisioned at boot (normal toggle is instant / zero-restart!).
+		if (!Wanted && activeMode == NVR_DLSS_MODE_FG_ONLY && (state == Starting || state == Running)) {
+			Stop("FrameGen turned off");
+			state = Idle;
+			return;
+		}
+		// Restart the DLSS helper cleanly once when toggling FG on (lazy allocation avoids ~640-830 MB idle VRAM when off).
 		if (Wanted && !fgImages && !fgOff && (state == Starting || state == Running) && activeMode == NVR_DLSS_MODE_DLSS) {
 			Stop("FrameGen turned on");
 			state = Idle;
 		}
 	}
 
-	bool DlssUpscaler::FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg) const {
+	bool DlssUpscaler::FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg, UInt32* OutCapabilities) const {
 		if (fgOff || !fgWanted || state != Running || !fgImages || fgFailed || !shared || InterlockedCompareExchange((volatile LONG*)&tripped, 0, 0) != 0)
 			return false;
 		if (shared->fgAvailable == 0) return false;
 		if (OutMaxMultiFrame) *OutMaxMultiFrame = shared->fgMultiFrameMax;
 		if (OutGpuUsAvg) *OutGpuUsAvg = shared->fgGpuUsAvg;
+		if (OutCapabilities) *OutCapabilities = shared->fgCapabilities;
 		return true;
 	}
 
@@ -1931,7 +2201,7 @@ namespace {
 		return true;
 	}
 
-	bool DlssUpscaler::CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface) {
+	bool DlssUpscaler::CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared) {
 		if (fgOff || !fgWanted || !Device || !HudlessSurface || state != Running || !fgImages || fgFailed || !shared) return false;
 		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
 		D3DSURFACE_DESC desc = {};
@@ -1943,9 +2213,90 @@ namespace {
 		HRESULT hr = Device->StretchRect(HudlessSurface, nullptr, fgHudlessTex.Surface, nullptr, D3DTEXF_NONE);
 		if (FAILED(hr)) hr = Device->StretchRect(HudlessSurface, nullptr, fgHudlessTex.Surface, nullptr, D3DTEXF_POINT);
 		if (FAILED(hr)) return false;
+		const UInt64 curFn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgPreHudFrame + 1);
+		fgPreHudFrame = curFn;
+		if (!CopyToShared) return true;
 		const RECT full = { 0, 0, (LONG)displayWidth, (LONG)displayHeight };
 		if (FAILED(share->CopyToShared(fgHudlessImage, 0, 0, fgHudlessTex.Texture, &full))) return false;
-		fgHudlessFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgHudlessFrame + 1);
+		fgHudlessFrame = curFn;
+		return true;
+	}
+
+	bool DlssUpscaler::CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface) {
+		if (fgOff || !fgWanted || !Device || !PostHudSurface || state != Running || !fgImages || fgFailed || !shared) return false;
+		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
+		D3DSURFACE_DESC desc = {};
+		if (FAILED(PostHudSurface->GetDesc(&desc)) || desc.Width != displayWidth || desc.Height != displayHeight) return false;
+		if (!fgPostHudTex.Surface) {
+			TheTextureManager->InitTexture("TESR_FrameGenPostHud", &fgPostHudTex.Texture, &fgPostHudTex.Surface, displayWidth, displayHeight, D3DFMT_A8R8G8B8);
+			if (!fgPostHudTex.Surface) return false;
+		}
+		HRESULT hr = Device->StretchRect(PostHudSurface, nullptr, fgPostHudTex.Surface, nullptr, D3DTEXF_NONE);
+		if (FAILED(hr)) hr = Device->StretchRect(PostHudSurface, nullptr, fgPostHudTex.Surface, nullptr, D3DTEXF_POINT);
+		if (FAILED(hr)) return false;
+		fgPostHudFrame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : (fgPostHudFrame + 1);
+		return true;
+	}
+
+	bool DlssUpscaler::MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex) {
+		if (fgOff || !fgWanted || !Device || !PostReShadeTex || state != Running || !fgImages || fgFailed || !shared || !share) return false;
+		if (InterlockedCompareExchange(&tripped, 0, 0) || shared->fgAvailable == 0) return false;
+		const UInt64 curFn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
+		if (!fgHudlessTex.Texture || !fgPostHudTex.Texture) return false;
+		if (curFn != 0 && (fgPreHudFrame != curFn || fgPostHudFrame != curFn)) return false;
+		D3DSURFACE_DESC rsDesc = {};
+		if (FAILED(PostReShadeTex->GetLevelDesc(0, &rsDesc)) || rsDesc.Width != displayWidth || rsDesc.Height != displayHeight) return false;
+
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext) return false;
+		if (!fgHudlessMergePipe && !fgHudlessMergeTried) {
+			fgHudlessMergeTried = true;
+			std::vector<char> spirv;
+			if (DxvkCompute::LoadSpirv("FrameGenHudlessMerge", spirv)) {
+				NVR_EXT_BINDING_DESC bindings[3] = {
+					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE, 1, NVR_EXT_VIEW_2D, FALSE, 0 },
+					{ 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE, 2, NVR_EXT_VIEW_2D, FALSE, 0 },
+				};
+				NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
+				desc.pFragmentSpirv = spirv.data();
+				desc.FragmentSpirvSize = (UINT)spirv.size();
+				desc.BindingCount = 3;
+				desc.pBindings = bindings;
+				desc.PushConstantSize = 0;
+				desc.UsesSamplerHeap = FALSE;
+				desc.ColorTargetCount = 1;
+				desc.Blend = NVR_EXT_BLEND_NONE;
+				desc.ColorWriteMask = 0xFu;
+				desc.pDebugName = "FrameGenHudlessMerge";
+				if (FAILED(ext->CreateGraphicsPipeline(&desc, &fgHudlessMergePipe))) {
+					fgHudlessMergePipe = nullptr;
+					Logger::Log("UNOFFICIAL Vegas Shaders DXVK: FrameGenHudlessMerge pipeline creation failed (falling back to non-HUDLess under ReShade).");
+				}
+			} else {
+				Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Compute\\FrameGenHudlessMerge.spv not found (falling back to non-HUDLess under ReShade).");
+			}
+		}
+		if (!fgHudlessMergePipe) return false;
+
+		if (!fgMergedHudlessTex.Surface) {
+			TheTextureManager->InitTexture("TESR_FrameGenHudlessMerged", &fgMergedHudlessTex.Texture, &fgMergedHudlessTex.Surface, displayWidth, displayHeight, D3DFMT_A8R8G8B8);
+			if (!fgMergedHudlessTex.Surface) return false;
+		}
+		NVR_EXT_RESOURCE_BINDING bindings[3] = {};
+		bindings[0].Slot = 0; bindings[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[0].pResource = fgHudlessTex.Texture;
+		bindings[1].Slot = 1; bindings[1].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[1].pResource = fgPostHudTex.Texture;
+		bindings[2].Slot = 2; bindings[2].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[2].pResource = PostReShadeTex;
+		NVR_EXT_DRAW_DESC draw = {};
+		draw.pPipeline = fgHudlessMergePipe;
+		draw.TargetCount = 1;
+		draw.Targets[0].pResource = fgMergedHudlessTex.Surface;
+		draw.BindingCount = 3;
+		draw.pBindings = bindings;
+		if (FAILED(ext->Draw(&draw))) return false;
+		const RECT full = { 0, 0, (LONG)displayWidth, (LONG)displayHeight };
+		if (FAILED(share->CopyToShared(fgHudlessImage, 0, 0, fgMergedHudlessTex.Texture, &full))) return false;
+		fgHudlessFrame = curFn ? curFn : (fgHudlessFrame + 1);
 		return true;
 	}
 
@@ -1960,11 +2311,15 @@ namespace {
 		const bool ready = shared->fgAvailable != 0;
 		if (ready && fgReported != 1) {
 			fgReported = 1;
-			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation ready (%ux%u, MultiFrameCountMax=%u, up to %ux).",
-				displayWidth, displayHeight, shared->fgMultiFrameMax, shared->fgMultiFrameMax + 1u);
+			const UInt32 caps = shared->fgCapabilities;
+			const char* backends = ((caps & NVR_FG_CAP_DLSSG) && (caps & NVR_FG_CAP_FSR31)) ? "DLSS-G + AMD FSR 3.1.4" :
+				(caps & NVR_FG_CAP_DLSSG) ? "DLSS-G" :
+				(caps & NVR_FG_CAP_FSR31) ? "AMD FSR 3.1.4" : "unknown";
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation ready (%ux%u, backends=%s, MultiFrameCountMax=%u, up to %ux).",
+				displayWidth, displayHeight, backends, shared->fgMultiFrameMax, shared->fgMultiFrameMax + 1u);
 		} else if (!ready && fgReported != 2) {
 			fgReported = 2;
-			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: DLSS 4 Frame Generation not available (helper result 0x%08X).", (unsigned)shared->fgResult);
+			Logger::Log("UNOFFICIAL Vegas Shaders DXVK: Frame Generation not available (helper result 0x%08X).", (unsigned)shared->fgResult);
 		}
 		if (!ready) return false;
 
@@ -1995,7 +2350,12 @@ namespace {
 			return false;
 		}
 
-		const UInt32 rawMax = (UInt32)shared->fgMultiFrameMax;
+		const UInt32 caps = shared->fgCapabilities;
+		const bool usingFsr = (In.Backend == NVR_FG_BACKEND_FSR31) ||
+			(In.Backend == NVR_FG_BACKEND_AUTO && (caps & NVR_FG_CAP_DLSSG) == 0);
+		if (In.Backend == NVR_FG_BACKEND_DLSSG && (caps & NVR_FG_CAP_DLSSG) == 0) return false;
+		if (In.Backend == NVR_FG_BACKEND_FSR31 && (caps & NVR_FG_CAP_FSR31) == 0) return false;
+		const UInt32 rawMax = usingFsr ? 1u : (UInt32)shared->fgMultiFrameMax;
 		const UInt32 maxSup = (std::min)((std::max)(rawMax, (UInt32)1u), (UInt32)NVR_DLSS_FG_MAX_OUTPUTS);
 		const UInt32 rawReq = In.MultiFrameCount ? In.MultiFrameCount : (UInt32)1u;
 		const UInt32 count = std::clamp(rawReq, (UInt32)1u, maxSup);
@@ -2032,7 +2392,7 @@ namespace {
 		fp.mvecWidth = fgMvecW;
 		fp.mvecHeight = fgMvecH;
 		fp.menuDetection = In.MenuDetection ? 1u : 0u;
-		fp.pad0 = 0;
+		fp.fgBackend = In.Backend;
 		fp.backbufferFrameId = In.BackbufferFrameId ? In.BackbufferFrameId : n;
 		memcpy(fp.cameraPos, In.CameraPos, sizeof(fp.cameraPos));
 		fp.cameraNear = In.CameraNear;
@@ -2153,7 +2513,7 @@ namespace Upscaler {
 	void SetLatewarpWanted(bool Wanted) { TheDlss.SetLatewarpWanted(Wanted); }
 	bool ReadLatewarpRawMouse(int64_t& outX, int64_t& outY) { return TheDlss.ReadLatewarpRawMouse(outX, outY); }
 	void WarmupLatewarp(IDirect3DSurface9* RenderTarget, bool DlssWanted) { TheDlss.WarmupLatewarp(RenderTarget, DlssWanted); }
-	void OnDlssDisabled(bool FrameWarpWanted) { TheDlss.OnDlssDisabled(FrameWarpWanted); }
+	void OnDlssDisabled(bool FrameWarpWanted, bool FrameGenWanted) { TheDlss.OnDlssDisabled(FrameWarpWanted, FrameGenWanted); }
 	bool EvaluateLatewarp(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 		IDirect3DTexture9* ViewModelDepth, UINT ViewModelActiveW, UINT ViewModelActiveH,
 		bool ReversedDepth, bool MaskFirstPerson, const float M[16], const float InvM[16]) {
@@ -2161,14 +2521,20 @@ namespace Upscaler {
 			ReversedDepth, MaskFirstPerson, M, InvM);
 	}
 	void SetFrameGenWanted(bool Wanted) { TheDlss.SetFrameGenWanted(Wanted); }
-	bool FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg) { return TheDlss.FrameGenReady(OutMaxMultiFrame, OutGpuUsAvg); }
+	bool FrameGenReady(UInt32* OutMaxMultiFrame, UInt32* OutGpuUsAvg, UInt32* OutCapabilities) { return TheDlss.FrameGenReady(OutMaxMultiFrame, OutGpuUsAvg, OutCapabilities); }
+	bool FeedFrameGenMotionAndDepth(IDirect3DDevice9* Device, IDirect3DBaseTexture9* DepthTex, IDirect3DBaseTexture9* MotionTex,
+		UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY) {
+		return TheDlss.FeedFrameGenMotionAndDepth(Device, DepthTex, MotionTex, RenderW, RenderH, InputW, InputH, DisplayW, DisplayH, JitterX, JitterY);
+	}
 	void SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd) {
 		TheDlss.SetFrameGenOverlayState(TargetHwnd, Active, OverlayMode, PresentMode, HostOverlayHwnd);
 	}
 	bool ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us) {
 		return TheDlss.ReadFrameGenPresenterStats(OutOverlayReady, OutFpsX10, OutP99Us);
 	}
-	bool CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface) { return TheDlss.CaptureFrameGenHudless(Device, HudlessSurface); }
+	bool CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared) { return TheDlss.CaptureFrameGenHudless(Device, HudlessSurface, CopyToShared); }
+	bool CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface) { return TheDlss.CaptureFrameGenPostHud(Device, PostHudSurface); }
+	bool MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex) { return TheDlss.MergeFrameGenHudlessWithReShade(Device, PostReShadeTex); }
 	bool EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
 		IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent) {
 		return TheDlss.EvaluateFrameGen(Device, Backbuffer, In, OutInterpSurfaces, OutCount, OutDisabledByDlssg, OverlayPresent);
@@ -2185,7 +2551,7 @@ namespace Upscaler {
 		}
 		if (last && chosen != last) {
 			chosen->RequestReset();
-			if (last == &TheDlss) last->ReleaseResources();
+			if (last == &TheDlss && !TheDlss.IsStandaloneMode()) last->ReleaseResources();
 			// Keep Fsr31() resources when switching FSR 3.1 -> DLSS (DLSS uses FSR 3.1 while starting and frees after 600 frames).
 			Logger::Log("UNOFFICIAL upscaler switched live: %s -> %s (history restarted)", last->Name(), chosen->Name());
 		}

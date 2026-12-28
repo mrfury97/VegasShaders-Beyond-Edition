@@ -138,7 +138,7 @@ namespace Upscaler {
 	void		SetLatewarpWanted(bool Wanted);
 	bool		ReadLatewarpRawMouse(int64_t& outX, int64_t& outY);
 	void		WarmupLatewarp(IDirect3DSurface9* RenderTarget, bool DlssWanted);
-	void		OnDlssDisabled(bool FrameWarpWanted);
+	void		OnDlssDisabled(bool FrameWarpWanted, bool FrameGenWanted = false);
 	bool		EvaluateLatewarp(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 					IDirect3DTexture9* ViewModelDepth, UINT ViewModelActiveW, UINT ViewModelActiveH,
 					bool ReversedDepth, bool MaskFirstPerson, const float M[16], const float InvM[16]);
@@ -148,6 +148,7 @@ namespace Upscaler {
 	// to generate 1..3 AI-interpolated intermediate frames (2x / 3x / 4x) with crisp HUD recomposition.
 	struct FrameGenInputs {
 		UInt32		MultiFrameCount = 1;		// 1 = 2x, 2 = 3x, 3 = 4x
+		UInt32		Backend = 0;				// 0 = Auto (DLSS-G -> FSR 3.1.4), 1 = DLSS-G, 2 = FSR 3.1.4
 		bool		Reset = false;
 		bool		UseHudless = true;
 		bool		DepthInverted = false;
@@ -168,10 +169,14 @@ namespace Upscaler {
 		float		PrevClipToClip[16] = {};
 	};
 	void		SetFrameGenWanted(bool Wanted);
-	bool		FrameGenReady(UInt32* OutMaxMultiFrame = nullptr, UInt32* OutGpuUsAvg = nullptr);
+	bool		FrameGenReady(UInt32* OutMaxMultiFrame = nullptr, UInt32* OutGpuUsAvg = nullptr, UInt32* OutCapabilities = nullptr);
+	bool		FeedFrameGenMotionAndDepth(IDirect3DDevice9* Device, IDirect3DBaseTexture9* DepthTex, IDirect3DBaseTexture9* MotionTex,
+					UINT RenderW, UINT RenderH, UINT InputW, UINT InputH, UINT DisplayW, UINT DisplayH, float JitterX, float JitterY);
 	void		SetFrameGenOverlayState(HWND TargetHwnd, bool Active, bool OverlayMode, UInt32 PresentMode, HWND HostOverlayHwnd = nullptr);
 	bool		ReadFrameGenPresenterStats(UInt32& OutOverlayReady, UInt32& OutFpsX10, UInt32& OutP99Us);
-	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
+	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface, bool CopyToShared = true);
+	bool		CaptureFrameGenPostHud(IDirect3DDevice9* Device, IDirect3DSurface9* PostHudSurface);
+	bool		MergeFrameGenHudlessWithReShade(IDirect3DDevice9* Device, IDirect3DTexture9* PostReShadeTex);
 	bool		EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
 					IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent = false);
 	void		WaitFrameGenBackpressure(UInt32 MaxQueuedBundles);

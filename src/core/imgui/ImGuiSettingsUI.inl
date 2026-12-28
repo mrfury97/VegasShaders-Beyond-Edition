@@ -1098,6 +1098,11 @@ static const char* const kPtLampFalloffs[] = { "0 - Game", "1 - Inverse-square" 
 static const char* const kSmokeTests[] = {
 	"0 - Normal", "1 - Smoke in green", "2 - No muzzle flash light", "3 - Smoke not drawn", "4 - Nothing drawn at all",
 };
+static const char* const kFgBackends[] = {
+	"0 - Auto (DLSS 4 / FSR 3.1)",
+	"1 - DLSS 4 FG (RTX 40/50)",
+	"2 - AMD FSR 3.1 FG (All GPUs)",
+};
 
 struct Choices { const char* const* names; int count; };
 
@@ -1128,6 +1133,7 @@ static const Choices* ChoicesFor(const char* section, const char* key) {
 		{ "Shaders.ShadowsExteriors.ShadowMaps.CharacterShadowMapFit", NAMES(kCharMapFits) },
 		{ "Shaders.SkyDither.Main.Pattern", NAMES(kSkyDitherPatterns) },
 		{ "Shaders.Aurora.Main.Preset", NAMES(kAuroraPresets) },
+		{ "Shaders.TAA.FrameGen.Backend", NAMES(kFgBackends) },
 		{ "Shaders.Aurora.Main.Schedule", NAMES(kAuroraSchedules) },
 		{ "Shaders.SnowAccumulation.Main.PersistentFootprintShape", NAMES(kFootprintShapes) },
 		{ "Main.Main.RayTracing.PTLampFalloff", NAMES(kPtLampFalloffs) },
@@ -2237,6 +2243,10 @@ static const SimpleRow kSimpleRows[] = {
 		"can cost up to a quarter of the frame rate. Pick by graphics card uses the newer model on RTX 40 / 50 and the current one on "
 		"RTX 20 / 30. Needs an NVIDIA driver from version 580. NVIDIA's choice is already the newer model on drivers from 580." },
 	{ "Shaders.TAA.DLSS", "WeaponMask", "Weapon ghosting fix", nullptr, "Reduces ghosting and smearing on your weapon and hands with DLSS." },
+	// TAA (FrameGen)
+	{ "Shaders.TAA.FrameGen", "Enabled", "Frame Generation", nullptr, "Generates extra frames using DLSS 4 (RTX 40/50) or AMD FSR 3.1.4 (RTX 20/30, GTX, AMD, Intel). Needs TAA with DLSS or FSR." },
+	{ "Shaders.TAA.FrameGen", "Backend", "Frame Generation engine", nullptr, "Auto uses DLSS 4 FG on RTX 40/50 and AMD FSR 3.1.4 FG on RTX 30/20, GTX, AMD and Intel GPUs. Switch live to compare." },
+	{ "Shaders.TAA.FrameGen", "Multiplier", "Frame rate multiplier", nullptr, "2x on all GPUs (DLSS 4 or AMD FSR 3.1.4); 3x and 4x Multi-Frame Generation on RTX 50 series." },
 	// SMAA (Main)
 	{ "Shaders.SMAA.Main", nullptr, "Quality",
 		"Low: MaxSearchSteps=16 | Medium: MaxSearchSteps=32 | High: MaxSearchSteps=64",

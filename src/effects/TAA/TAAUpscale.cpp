@@ -867,8 +867,9 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 			CapturedNormals::MaterialData.x > 0.5f ? CapturedNormals::MaterialTexture : nullptr);	// 2026-12-08: + grass (ReactiveMask.h)
 	}
 
-	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0
-	if (FSRSettings.Upscaler == 0 && FSRSettings.DebugView == 0 && Settings.DebugView == 0 && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
+	// Fast Compute TSR path when Upscaler == 0 (FSR) and DebugView == 0 (skipped when FrameGen needs FSRUpPrep depth/motion)
+	const bool fgNeedsPrep = TheSettingManager && TheSettingManager->GetSettingI("Shaders.TAA.FrameGen", "Enabled") != 0;
+	if (FSRSettings.Upscaler == 0 && FSRSettings.DebugView == 0 && Settings.DebugView == 0 && !fgNeedsPrep && Up.Hdr && TsrEnsure(Device, Up.Width, Up.Height)) {
 		const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - Up.PrevCameraPosition;
 		const bool objectMotion = ObjectMotion::Ready();
 		const bool vmMotion = hasViewModel && ViewModelMotion::Ready();
@@ -1063,6 +1064,9 @@ bool TAAEffect::UpscaleRun(IDirect3DDevice9* Device, bool resolveDepth, bool has
 	Upscaler::IUpscaler* upscaler = Upscaler::Choose(FSRSettings.Upscaler);
 	const bool evaluated = upscaler->Evaluate(Device, in);
 	if (!evaluated) { fail("the upscaler failed"); return false; }
+	Upscaler::FeedFrameGenMotionAndDepth(Device, in.Depth, in.Motion,
+		in.RenderWidth, in.RenderHeight, in.InputWidth, in.InputHeight,
+		in.DisplayWidth, in.DisplayHeight, in.JitterX, in.JitterY);
 
 	// 5. Into the world's targets.
 	{

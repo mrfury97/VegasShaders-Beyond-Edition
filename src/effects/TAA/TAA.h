@@ -147,6 +147,7 @@ public:
 	// hook calls UpscaleBeginEffects (RenderRect::Begin) before ShaderManager::RenderEffectsPreTonemapping and UpscaleAfterEffects
 	// after it (FSR 2 / DLSS on GameSurface's rect -> the whole of it, depths upsampled and re-resolved, CombineDepth + Normals again
 	// at full size, RenderRect::End). UpscaleAfterEffects is also the fallback for frames whose chain did not run (no-op if nothing pends).
+	bool	UpscaleActive() const { return Up.Active; }
 	bool	UpscalePending() const { return Up.Deferred; }
 	IDirect3DSurface9*	UpscaleTarget() const { return Up.Target; }
 	// UNOFFICIAL 2026-11-23 RenderScaleGuard: flush a pending RenderScale v2 frame early before a mid-frame ImageSpaceManager::RenderEffect touches MainTarget

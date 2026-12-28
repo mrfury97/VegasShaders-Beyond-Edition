@@ -153,6 +153,11 @@ namespace {
 		outInputs.Reset = reset;
 		Upscaler::IUpscaler* upscaler = Upscaler::Choose(upscalerId);
 		bool evaluated = upscaler->Evaluate(Device, outInputs);
+		if (evaluated) {
+			Upscaler::FeedFrameGenMotionAndDepth(Device, outInputs.Depth, outInputs.Motion,
+				outInputs.RenderWidth, outInputs.RenderHeight, outInputs.InputWidth, outInputs.InputHeight,
+				outInputs.DisplayWidth, outInputs.DisplayHeight, outInputs.JitterX, outInputs.JitterY);
+		}
 		return evaluated ? upscaler : nullptr;
 	}
 }
@@ -596,7 +601,8 @@ bool TAAEffect::PreTonemapNativeAA(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	GpuProfileScope gpu(preTaaTimer, Device);
 
 	const D3DXVECTOR4 delta = TheRenderManager->CameraPosition - prevCameraPosition;
-	if (FSRSettings.Upscaler == 0 && Settings.DebugView == 0 && chain.OutputTexture()) {
+	const bool fgNeedsPrep = TheSettingManager && TheSettingManager->GetSettingI("Shaders.TAA.FrameGen", "Enabled") != 0;
+	if (FSRSettings.Upscaler == 0 && Settings.DebugView == 0 && !fgNeedsPrep && chain.OutputTexture()) {
 		if (NativeTaaDrawHDR(Device, color, TheTextureManager->RenderedSurface, chain.OutputTexture(),
 			depth, viewModel, projection, view, cameraData, delta, deltaTime, reset)) {
 			return true;

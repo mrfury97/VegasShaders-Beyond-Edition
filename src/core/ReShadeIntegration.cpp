@@ -1139,6 +1139,10 @@ IDirect3DSurface9* ReShadeIntegration::WaitPostReShadeSurface(uint32_t prevPrese
 	return nullptr;
 }
 
+IDirect3DTexture9* ReShadeIntegration::GetPostReShadeTexture() {
+	return PostReShadeTex;
+}
+
 void ReShadeIntegration::DisablePostReShadeCapture() {
 	PostCaptureWanted.store(false, std::memory_order_release);
 }

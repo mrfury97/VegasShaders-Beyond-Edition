@@ -174,9 +174,11 @@ void TAAEffect::UpdateSettings() {
 		RRSettings.MirrorMotion = TheSettingManager->Config.FillNode(&node, "Main.Main.RayTracing", "RRMirrorMotion") && node.BoolValue;
 	}
 	const bool fwWanted = TheSettingManager->GetSettingI("Shaders.TAA.FrameWarp", "Enabled") != 0;
+	const bool fgWanted = Enabled && FSRSettings.Enabled && TheSettingManager->GetSettingI("Shaders.TAA.FrameGen", "Enabled") != 0;
 	Upscaler::SetLatewarpWanted(fwWanted);
+	Upscaler::SetFrameGenWanted(fgWanted);
 	if (!Enabled || !dlss) {
-		Upscaler::OnDlssDisabled(fwWanted);
+		Upscaler::OnDlssDisabled(fwWanted, fgWanted);
 	}
 }
 

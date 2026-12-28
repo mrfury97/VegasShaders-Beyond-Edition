@@ -27,7 +27,7 @@
 #include <stdint.h>
 
 #define NVR_DLSS_MAGIC            0x53534C44u   // 'DLSS'
-#define NVR_DLSS_PROTOCOL_VERSION 8u   // 2026-10-30 (2): RR; 2026-11-01 (3): bias mask; 2026-12-16 (4): Reflex 2 Frame Warp; 2026-12-18 (5): helper Raw Input mouse sink; 2026-12-26 (6): DLSS 4 FG; (7): 64-bit DXGI presenter; (8): 32-bit foreground-PID Vulkan G-SYNC presenter
+#define NVR_DLSS_PROTOCOL_VERSION 9u   // 2026-10-30 (2): RR; 2026-11-01 (3): bias mask; 2026-12-16 (4): Reflex 2 Frame Warp; 2026-12-18 (5): helper Raw Input mouse sink; 2026-12-26 (6): DLSS 4 FG; (7): 64-bit DXGI presenter; (8): 32-bit foreground-PID Vulkan G-SYNC presenter; (9): universal FG (DLSS-G + AMD FSR 3.1.4) + ring backpressure
 #define NVR_DLSS_FRAME_RING       16u           // per-frame values kept; NVR never runs more than a few frames ahead
 #define NVR_DLSS_FG_MAX_OUTPUTS   3u            // UNOFFICIAL 2026-12-26 protocol 6: up to 3 interpolated frames per real frame (2x / 3x / 4x MFG)
 #define NVR_DLSS_FG_BUNDLE_SLOTS      5u        // UNOFFICIAL 2026-12-26 protocol 8: zero-copy VRAM bundle ring shared with 32-bit Vulkan G-SYNC presenter
@@ -42,7 +42,19 @@ enum NvrDlssMode : uint32_t {
 	NVR_DLSS_MODE_DLSS          = 0,   // NVIDIA DLSS (needs an RTX GPU and nvngx_dlss.dll next to the helper)
 	NVR_DLSS_MODE_PASSTHROUGH   = 1,   // test: the colour input stretched to the output plus a frame marker (any NVIDIA GPU)
 	NVR_DLSS_MODE_LATEWARP_ONLY = 2,   // UNOFFICIAL 2026-12-16 protocol 4: Reflex 2 Frame Warp alone when DLSS upscaling is off
+	NVR_DLSS_MODE_FG_ONLY       = 3,   // UNOFFICIAL 2026-12-27 protocol 9: standalone AMD FSR 3.1.4 Frame Generation (any Vulkan 1.2 GPU)
 };
+
+// UNOFFICIAL 2026-12-27 protocol 9: Frame Generation backend selector ([Shaders.TAA.FrameGen] Backend).
+enum NvrFgBackend : uint32_t {
+	NVR_FG_BACKEND_AUTO  = 0,          // DLSS 4 FG (RTX 40/50) -> automatic fallback to AMD FSR 3.1.4 FG (RTX 30/20, GTX, AMD, Intel)
+	NVR_FG_BACKEND_DLSSG = 1,          // Force NVIDIA DLSS 4 FG (RTX 40/50 only)
+	NVR_FG_BACKEND_FSR31 = 2,          // Force AMD FidelityFX FSR 3.1.4 FG (2x, any Vulkan 1.2 GPU)
+};
+
+// NvrDlssShared::fgCapabilities bitmask (low byte = available backends, byte 1 = active backend)
+#define NVR_FG_CAP_DLSSG 1u
+#define NVR_FG_CAP_FSR31 2u
 
 enum NvrDlssState : uint32_t {
 	NVR_DLSS_STATE_STARTING = 0,
@@ -151,7 +163,7 @@ struct NvrDlssFgParams {
 	uint32_t	mvecWidth;           // active render width inside images[DEPTH] and images[MOTION]
 	uint32_t	mvecHeight;          // active render height inside images[DEPTH] and images[MOTION]
 	uint32_t	menuDetection;       // 1 = let DLSS-G detect fullscreen menus automatically
-	uint32_t	pad0;
+	uint32_t	fgBackend;           // NvrFgBackend (0=Auto, 1=DLSS-G, 2=FSR 3.1.4)
 	uint64_t	backbufferFrameId;   // monotonic counter per real presented frame (required by DLSS-G)
 	float		cameraPos[3];
 	float		cameraNear;
@@ -250,6 +262,8 @@ struct NvrDlssShared {
 	volatile uint32_t	fgGpuUsAvg;          // average of the last 64 DLSS-G passes
 	volatile uint32_t	fgLastDisabled;      // 1: DLSS-G's OutputDisableInterpolation flagged menu/cut on the last completed FG frame
 	volatile uint32_t	fgConsumedSeqLo;     // presenter -> NVR: low 32 bits of last bundle seq claimed for scanout (ring backpressure; 0 = none)
+	volatile uint32_t	fgCapabilities;      // protocol 9: NVR_FG_CAP_DLSSG | NVR_FG_CAP_FSR31 | ((activeBackend & 0xFF) << 8)
+	uint32_t			fgPad0;              // keep 8-byte alignment for fgTargetHwnd
 	// ---- protocol 7 (2026-12-26): 64-bit independent DXGI 1.5 flip-metering presenter
 	volatile uint64_t	fgTargetHwnd;        // NVR -> helper: FalloutNV game window HWND (zero-extended)
 	volatile uint64_t	fgHostHwnd;          // NVR -> helper: FalloutNV-owned foreground-PID overlay HWND for pm=2 G-SYNC (0 = helper creates its own)
@@ -279,5 +293,5 @@ static_assert(sizeof(NvrDlssImageDesc) == 56, "NvrDlssImageDesc layout");
 static_assert(sizeof(NvrDlssFrame) == 208, "NvrDlssFrame layout");
 static_assert(sizeof(NvrDlssFgParams) == 376, "NvrDlssFgParams layout");
 static_assert(sizeof(NvrDlssFgBundleSlot) == 32, "NvrDlssFgBundleSlot layout");
-static_assert(sizeof(NvrDlssShared) == 12424, "NvrDlssShared layout (the same in the 32-bit and the 64-bit build)");
+static_assert(sizeof(NvrDlssShared) == 12432, "NvrDlssShared layout (the same in the 32-bit and the 64-bit build)");
 #endif

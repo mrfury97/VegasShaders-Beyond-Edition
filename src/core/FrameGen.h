@@ -41,6 +41,7 @@ namespace FrameGen {
 
 		static const char* const kSec = "Shaders.TAA.FrameGen";
 		inline bool sEnabled = false;
+		inline UInt32 sBackend = 0;			// 0 = Auto (DLSS-G -> FSR 3.1.4), 1 = DLSS-G, 2 = FSR 3.1.4
 		inline int sMultiplier = 2;
 		inline bool sCaptureReShade = true;
 		inline bool sUseHudless = true;
@@ -270,6 +271,7 @@ namespace FrameGen {
 		inline void RefreshSettings() {
 			if (!TheSettingManager) return;
 			const bool en = TheSettingManager->GetSettingI(kSec, "Enabled") != 0;
+			sBackend = (UInt32)std::clamp(TheSettingManager->GetSettingI(kSec, "Backend"), 0, 2);
 			sMultiplier = std::clamp(TheSettingManager->GetSettingI(kSec, "Multiplier"), 2, 4);
 			sCaptureReShade = TheSettingManager->GetSettingI(kSec, "CaptureReShade") != 0;
 			sUseHudless = TheSettingManager->GetSettingI(kSec, "UseHudless") != 0;
@@ -278,12 +280,13 @@ namespace FrameGen {
 			sOverlayPresenter = TheSettingManager->GetSettingI(kSec, "OverlayPresenter") != 0;
 			sPresentMode = (UInt32)std::clamp(TheSettingManager->GetSettingI(kSec, "PresentMode"), 0, 2);
 
-			const bool dlssEnabled = TheSettingManager->GetSettingI("Shaders.TAA.Status", "Enabled") != 0 &&
-				TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "Enabled") != 0;
-			if (en && !dlssEnabled) {
+			const bool upscalerEnabled = TheSettingManager->GetSettingI("Shaders.TAA.Status", "Enabled") != 0 &&
+				(TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "Enabled") != 0 ||
+				 TheSettingManager->GetSettingI("Shaders.TAA.FSR", "Enabled") != 0);
+			if (en && !upscalerEnabled) {
 				if (!sDlssOffLogged) {
 					sDlssOffLogged = true;
-					Logger::Log("UNOFFICIAL FrameGen: [Shaders.TAA.FrameGen] Enabled=true requires [Shaders.TAA.DLSS] Enabled=true (and TAA Enabled=true) for depth & motion vectors; staying inactive.");
+					Logger::Log("UNOFFICIAL FrameGen: [Shaders.TAA.FrameGen] Enabled=true requires [Shaders.TAA.DLSS] or [Shaders.TAA.FSR] Enabled=true (and TAA Enabled=true) for depth & motion vectors; staying inactive.");
 				}
 				Upscaler::SetFrameGenWanted(false);
 				sEnabled = false;
@@ -431,11 +434,14 @@ namespace FrameGen {
 		auto& in = detail::sFrameIn;
 		in = Upscaler::FrameGenInputs{};
 		in.MultiFrameCount = (UInt32)(detail::sMultiplier - 1);
+		in.Backend = detail::sBackend;
 		in.Reset = detail::sNeedsHistoryPrime || gs.isCameraCut;
 		in.UseHudless = detail::sUseHudless;
 		in.DepthInverted = false;	// NVR_DLSS_IMAGE_DEPTH is always 0 near .. 1 far (matches P above)
 		in.ColorBuffersHdr = false;
-		in.MenuDetection = true;
+		// UNOFFICIAL 2026-12-27: FrameGen.h already tracks FNV menus/VATS/Pip-Boy/pause/ImGui/ReShade overlay natively;
+		// NVIDIA's heuristic menuDetection falsely triggered dis>0 suppressions during gameplay (micro-hitches on DLSS-G).
+		in.MenuDetection = false;
 		memcpy(in.CameraPos, camPos, sizeof(camPos));
 		memcpy(in.CameraRight, camRight, sizeof(camRight));
 		memcpy(in.CameraUp, camUp, sizeof(camUp));
@@ -449,10 +455,11 @@ namespace FrameGen {
 		memcpy(in.ClipToPrevClip, &clipToPrev._11, 64);
 		memcpy(in.PrevClipToClip, &prevToClip._11, 64);
 
-		// Skip the 4K HUDLess copy when Vulkan ReShade post-capture is active (UseHudless is forced false there).
-		const bool skipHudlessForReShade = detail::sOverlayPresenter && detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && detail::sPostReShadeActive;
-		if (detail::sUseHudless && !skipHudlessForReShade) {
-			Upscaler::CaptureFrameGenHudless(dev, renderTarget);
+		// UNOFFICIAL 2026-12-27: Always capture PreHud when UseHudless is on. When Vulkan ReShade post-capture is active,
+		// defer CopyToShared until OnPresent merges (PreHud, PostHudPreReShade, PostReShade) into a ReShade-matched HUDLess.
+		const bool reShadeMergePath = detail::sOverlayPresenter && detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && detail::sPostReShadeActive;
+		if (detail::sUseHudless) {
+			Upscaler::CaptureFrameGenHudless(dev, renderTarget, !reShadeMergePath);
 		}
 	}
 
@@ -507,6 +514,13 @@ namespace FrameGen {
 			if (detail::sCaptureReShade && ReShadeIntegration::IsVulkanActive() && TheRenderManager && TheRenderManager->width > 0 && TheRenderManager->height > 0) {
 				uint32_t prevPresent = 0, prevCapture = 0;
 				if (ReShadeIntegration::PreparePostReShadeCapture(dev, TheRenderManager->width, TheRenderManager->height, prevPresent, prevCapture)) {
+					if (detail::sUseHudless) {
+						IDirect3DSurface9* preRsBb = nullptr;
+						if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &preRsBb)) && preRsBb) {
+							Upscaler::CaptureFrameGenPostHud(dev, preRsBb);
+							preRsBb->Release();
+						}
+					}
 					const HRESULT hr = origPresent(dev, src, dst, hwnd, dirty);
 					bool effectsOff = false;
 					IDirect3DSurface9* rsSurf = ReShadeIntegration::WaitPostReShadeSurface(prevPresent, prevCapture, 16, effectsOff);
@@ -514,7 +528,9 @@ namespace FrameGen {
 						detail::sPostReShadeActive = true;
 						detail::sFrameIn.BackbufferFrameId = detail::sBackbufferFrameId;
 						detail::sFrameIn.Reset = detail::sFrameIn.Reset || detail::sNeedsHistoryPrime;
-						detail::sFrameIn.UseHudless = false; // Post-ReShade color grading is applied over the full frame
+						const bool mergedHudless = detail::sUseHudless &&
+							Upscaler::MergeFrameGenHudlessWithReShade(dev, ReShadeIntegration::GetPostReShadeTexture());
+						detail::sFrameIn.UseHudless = mergedHudless;
 
 						IDirect3DSurface9* dummySurfs[3] = {};
 						UInt32 interpCount = 0;
@@ -532,15 +548,18 @@ namespace FrameGen {
 							const double winSec = detail::QpcToMs(nowQpc - detail::sLogWindowStartQpc) / 1000.0;
 							if (detail::sRealFrames == 1 || (winSec >= 5.0 && detail::sLogWindowReal >= 30)) {
 								detail::sLastLogFrame = curFn;
-								UInt32 maxMfg = 0, gpuUs = 0, ovReady = 0, fpsX10 = 0, p99Us = 0;
-								Upscaler::FrameGenReady(&maxMfg, &gpuUs);
+								UInt32 maxMfg = 0, gpuUs = 0, caps = 0, ovReady = 0, fpsX10 = 0, p99Us = 0;
+								Upscaler::FrameGenReady(&maxMfg, &gpuUs, &caps);
 								Upscaler::ReadFrameGenPresenterStats(ovReady, fpsX10, p99Us);
+								const UInt32 activeBe = (caps >> 8) & 0xFFu;
+								const char* beName = activeBe == 2 ? "fsr31" : (activeBe == 1 ? "dlssg" : (detail::sBackend == 2 ? "fsr31" : "dlssg"));
 								const double realFps = winSec > 0.05 ? ((double)detail::sLogWindowReal / winSec) : (1000.0 / (std::max)(detail::sAvgRealFrameMs, 1.0));
-								Logger::Log("UNOFFICIAL FrameGen: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | reshade=on-imm pm=%u pacing=%d",
-									(unsigned)(interpCount + 1u), (unsigned)ovReady, (unsigned)(maxMfg + 1u),
+								Logger::Log("UNOFFICIAL FrameGen [%s]: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | reshade=on-imm hudless=%s pm=%u pacing=%d",
+									beName, (unsigned)(interpCount + 1u), (unsigned)ovReady, (unsigned)(maxMfg + 1u),
 									realFps, (double)fpsX10 / 10.0, (double)p99Us / 1000.0,
 									(unsigned long long)detail::sGenFrames, (unsigned long long)detail::sRealFrames,
 									(double)gpuUs / 1000.0,
+									mergedHudless ? "on-rs" : "off",
 									(unsigned)detail::sPresentMode, detail::sPacing);
 								detail::sLogWindowStartQpc = nowQpc;
 								detail::sLogWindowReal = 0;
@@ -601,12 +620,14 @@ namespace FrameGen {
 					const double winSec = detail::QpcToMs(nowQpc - detail::sLogWindowStartQpc) / 1000.0;
 					if (detail::sRealFrames == 1 || (winSec >= 5.0 && detail::sLogWindowReal >= 30)) {
 						detail::sLastLogFrame = curFn;
-						UInt32 maxMfg = 0, gpuUs = 0, ovReady = 0, fpsX10 = 0, p99Us = 0;
-						Upscaler::FrameGenReady(&maxMfg, &gpuUs);
+						UInt32 maxMfg = 0, gpuUs = 0, caps = 0, ovReady = 0, fpsX10 = 0, p99Us = 0;
+						Upscaler::FrameGenReady(&maxMfg, &gpuUs, &caps);
 						Upscaler::ReadFrameGenPresenterStats(ovReady, fpsX10, p99Us);
+						const UInt32 activeBe = (caps >> 8) & 0xFFu;
+						const char* beName = activeBe == 2 ? "fsr31" : (activeBe == 1 ? "dlssg" : (detail::sBackend == 2 ? "fsr31" : "dlssg"));
 						const double realFps = winSec > 0.05 ? ((double)detail::sLogWindowReal / winSec) : (1000.0 / (std::max)(detail::sAvgRealFrameMs, 1.0));
-						Logger::Log("UNOFFICIAL FrameGen: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | hudless=%s pm=%u pacing=%d",
-							(unsigned)(interpCount + 1u), (unsigned)ovReady, (unsigned)(maxMfg + 1u),
+						Logger::Log("UNOFFICIAL FrameGen [%s]: %ux OVERLAY (ready=%u, max %ux) | real %.1f FPS -> scanout %.1f FPS (p99 %.2f ms) | %llu gen / %llu real | helper FG %.2f ms avg | hudless=%s pm=%u pacing=%d",
+							beName, (unsigned)(interpCount + 1u), (unsigned)ovReady, (unsigned)(maxMfg + 1u),
 							realFps, (double)fpsX10 / 10.0, (double)p99Us / 1000.0,
 							(unsigned long long)detail::sGenFrames, (unsigned long long)detail::sRealFrames,
 							(double)gpuUs / 1000.0,
