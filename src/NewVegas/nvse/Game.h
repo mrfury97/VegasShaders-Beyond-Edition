@@ -547,7 +547,8 @@ public:
 	ActorValuesOwner	avOwner;		// +0xA4
 	UInt32				padA8[24];
 	UInt32				lifeState;		// +0x108
-	UInt32				pad10C[16];
+	UInt32				criticalStage;	// +0x10C (0=None, 1=GooStart, 2=GooEnd, 3=DisintegrateStart, 4=DisintegrateEnd)
+	UInt32				pad110[15];
 	UInt8				inWater;		// +0x14C
 	UInt8				pad14D[3];
 	UInt32				pad150[25];

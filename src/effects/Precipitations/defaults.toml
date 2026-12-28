@@ -7,6 +7,16 @@ Speed = 3.0 # [0.0-10.0] Multiplier for the rain speed.
 VerticalScale = 1.6 # [0.1-5.0] Vertical UV tiling for raindrops/streaks (lower stretches longer streaks; higher makes shorter droplets).
 SkipHiddenLayers = true              # UNOFFICIAL: skips the rain layers that lie behind walls and ground (they add nothing): same picture, less work. Off = as before.
 ForceRain = false                    # UNOFFICIAL TEST AID (2026-10-25), live: the rain effects act as if it rained outdoors in any weather (FalloutNV.esm has no rainy weather; the DLCs and weather mods do), like Snow's ForceSnow. Leave off for play.
+WorldSpace = true                    # UNOFFICIAL (2026-12-20) World-space volumetric rain: false = legacy camera-centered cylindrical layers. true = true 3D world-space rain streaks anchored in the world (you walk through the rain, look straight up with radial convergence, wind-slanted trajectories, roof/tree occlusion, flashlight beam illumination, and surface impact micro-splashes). Live.
+WorldDensity = 1.0                   # [0.0-1.5] (WorldSpace) Raindrop density (controls both near hero streaks and distant rain curtains). Live.
+WorldOpacity = 0.52                  # [0.0-2.0] (WorldSpace) Visibility / optical density of the world-space rain streaks. Live.
+WorldDropSize = 1.0                  # [0.3-3.0] (WorldSpace) Thickness of falling rain streaks (with energy-conserving sub-pixel anti-aliasing). Live.
+WorldStreakLength = 1.0              # [0.3-3.0] (WorldSpace) Motion-blur streak length along each drop's 3D velocity vector. Live.
+WorldSpeed = 1.0                     # [0.2-3.0] (WorldSpace) Fall speed multiplier (~720 units/s = 10.3 m/s terminal velocity at 1.0). Live.
+WorldDistance = 1800.0               # [400.0-3200.0] (WorldSpace) Maximum draw distance in game units (~25 m default; blends near hero streaks into distant rain curtains). Live.
+WorldWind = 1.0                      # [0.0-3.0] (WorldSpace) Wind slant strength driven live by the game's weather wind direction and speed. 0 = straight down. Live.
+WorldRefraction = 1.0                # [0.0-2.5] (WorldSpace) Optical lens refraction and neon/bloom backlight catching inside falling drops. Live.
+WorldSplashes = 0.55                 # [0.0-2.0] (WorldSpace) Surface impact micro-spray splashes on upward-facing exposed surfaces (0 = off). Live.
 
 [_Shaders.Precipitations.Status]
 Enabled = true                       # Rain effect that is blocked by objects above and refracts light.

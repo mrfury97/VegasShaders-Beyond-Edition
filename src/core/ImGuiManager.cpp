@@ -40,6 +40,8 @@
 #include "Upscaler.h"
 #include "FrameWarp.h"
 #include "FrameGen.h"
+#include "BloodFluid.h"
+#include "StormLightning.h"
 #include "../effects/Reflections/Reflections.h"
 #include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
@@ -449,12 +451,16 @@ static void ReleaseDeviceResources(bool shutdown) {
 	RtLampShadows::ReleaseResources();
 	RtFogVisibility::ReleaseResources();
 	RtDenoise::ReleaseResources();
+	StormLightning::Shutdown();
+	BloodFluid::ReleaseResources();
+	PuddleMap::ReleaseCrop();
 	if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 	FrameGen::ReleaseDeviceResources();
 	ReShadeIntegration::ReleasePostReShadeResources();
 	if (TheShaderManager) {
 		if (TheShaderManager->Effects.Aurora) TheShaderManager->Effects.Aurora->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost(shutdown);
+		if (TheShaderManager->Effects.Rain) TheShaderManager->Effects.Rain->OnDeviceLost();
 		if (TheShaderManager->Effects.VolumetricFog) TheShaderManager->Effects.VolumetricFog->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.DepthOfField) TheShaderManager->Effects.DepthOfField->OnDeviceLost();
 		if (TheShaderManager->Effects.Reflections) TheShaderManager->Effects.Reflections->OnDeviceLost(shutdown);

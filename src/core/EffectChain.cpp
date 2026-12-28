@@ -164,6 +164,7 @@
 #include "DeferredLamps.h"	// UNOFFICIAL 2026-11-16 fd-batchA item 2 (LampShadowsDrawn)
 #include "DeferredWetness.h"	// UNOFFICIAL 2026-11-20 DeferredWetness::Fallback before PreStep_RtCore
 #include "FlashlightDeferred.h"	// UNOFFICIAL 2026-12-08 post-blended volumetric flashlight beam pass
+#include "StormLightning.h"		// UNOFFICIAL 2026-12-21 RDR2-style 3D volumetric storm lightning (Under Development)
 #include "CapsuleShadows.h"	// UNOFFICIAL 2026-10-31 CapsuleShadows
 #include "BackDepth.h"	// UNOFFICIAL 2026-10-31 BackDepth
 #include "EffectSelfTest.h"
@@ -634,6 +635,9 @@ void ShaderManager::PreStep_VolumetricClouds(ChainContext& ctx) {
 		GpuProfileScope gpu(cloudsTimer, Device);
 		Effects.VolumetricClouds->RenderClouds(Device, RenderTarget, TheTextureManager->RenderedSurface, SourceSurface);
 	}
+	// UNOFFICIAL 2026-12-21 StormLightning (Under Development): runs right after VolumetricClouds (reads TESR_CloudHistory)
+	// and before Reflections, VolumetricFog, Bloom, and PrecipitationsWorld so puddles reflect bolts/plumes and bloom halos cores.
+	StormLightning::Render(Device, RenderTarget, TheTextureManager->RenderedSurface);
 }
 
 void ShaderManager::PreStep_AmbientLightTakeover(ChainContext& ctx) {
@@ -1171,11 +1175,14 @@ void ShaderManager::PreStep_SunGlare(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
-	if (!Effects.SunGlare) return;
-	{
+	if (Effects.SunGlare) {
 		GpuProfileScope gpu(sunGlareTimer, Device);
 		{ Effects.SunGlare->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, true, SourceSurface); PixelInspector::AfterFrame(Effects.SunGlare); }
 	}
+	// UNOFFICIAL 2026-12-22 StormLightning Pass 2: runs AFTER Shadows, AO, Puddles/Wetness, Reflections, VolumetricFog,
+	// and GodRays (and BEFORE RayReconstruction + LumaExposureBloom) so world skylight, wet/puddle sky & bolt reflections,
+	// aerial haze, and post-flash HDR camera/eye auto-exposure preserve traced reflections & emissive lights!
+	StormLightning::RenderPostWorld(Device, RenderTarget, TheTextureManager->RenderedSurface);
 }
 
 void ShaderManager::PreStep_RayReconstruction(ChainContext& ctx) {
@@ -1409,7 +1416,7 @@ void ShaderManager::PostStep_WeatherAndLegacyBloom(ChainContext& ctx) {
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	{
 		GpuProfileScope gpu(weatherTimer, Device);
-		{ Effects.Rain->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Rain); }
+		{ Effects.Rain->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, Effects.Rain->Technique(), false, SourceSurface); PixelInspector::AfterFrame(Effects.Rain); }
 		{ Effects.Snow->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, Effects.Snow->Technique(), false, SourceSurface); PixelInspector::AfterFrame(Effects.Snow); }
 		// UNOFFICIAL 2026-10-26: GPU-simulated rain / snow drops (off by default; needs NVR DXVK 1.5-particles, nothing without it)
 		{

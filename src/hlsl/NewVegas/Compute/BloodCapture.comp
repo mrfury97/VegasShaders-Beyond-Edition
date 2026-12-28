@@ -117,7 +117,7 @@ float SampleSceneViewZ(ivec2 px) {
 }
 
 bool IsStaticOrLand(ivec2 px) {
-    // Reject skinned actors & creatures (t_normals.a > 1.5) even when MaterialSSS sets model 11..14.
+    // UNOFFICIAL 2026-12-25: Reject skinned actors & creatures (t_normals.a > 1.5) even when MaterialSSS sets model 11..14
     if (texelFetch(t_normals, px, 0).a > 1.5) return false;
     const vec4 alb = texelFetch(t_albedo, px, 0);
     if (alb.a <= 1.0001) return false;
@@ -125,6 +125,7 @@ bool IsStaticOrLand(ivec2 px) {
     if (mat.r <= 0.5) return false;
     float model = floor(mat.r + 0.01);
     if (model > 15.5) model -= 16.0;
+    // Accept standard statics (1), terrain (4), and MaterialSSS stone/concrete/wood/metal solids (11..14)
     return abs(model - 1.0) < 0.5 || abs(model - 4.0) < 0.5 || (model > 10.5 && model < 14.5);
 }
 
@@ -140,7 +141,7 @@ void main() {
         const int ty0 = int(gl_GlobalInvocationID.y);
         if (tx0 < 128 && ty0 < 128) {
             const int slot0 = int(p0.meta.w + 0.5);
-            const ivec2 ac0 = ivec2((slot0 & 7) * 128 + tx0, (slot0 >> 3) * 128 + ty0);
+            const ivec2 ac0 = ivec2((slot0 & 15) * 128 + tx0, (slot0 >> 4) * 128 + ty0);
             imageStore(i_groundOut, ac0, imageLoad(i_groundIn, ac0));
         }
         return;
@@ -209,7 +210,7 @@ void main() {
 
     const PatchInfo p = cb.patches[activeIdx];
     const int slot = int(p.meta.w + 0.5);
-    const ivec2 ac = ivec2((slot & 7) * 128 + tx, (slot >> 3) * 128 + ty);
+    const ivec2 ac = ivec2((slot & 15) * 128 + tx, (slot >> 4) * 128 + ty);
 
     const float ts = p.origin.w;
     const float wx = p.origin.x + (float(tx) + 0.5) * ts;

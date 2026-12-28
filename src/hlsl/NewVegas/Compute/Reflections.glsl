@@ -103,7 +103,8 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 refl2;                 // UNOFFICIAL 2026-11-30 unified reflections step 2: x BumpStrength, y WetWalls, z ProbeStrength * reflectivity, w TraceAllSurfaces
     vec4 worldCubeDelta;        // xyz = camNow - worldCubeFace[face].pos, w = WorldCubeReady()
     vec4 captureDelta;          // xyz = camNow - cubeCaptureFacePos[face], w = CaptureDepth ready
-    vec4 depthJitter;           // UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() (xy) in screen-rect UV space
+    vec4 depthJitter;           // UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() (xy) in screen-rect UV space; z continuous ripple time (sec), w RainState::Rain() (0..1)
+    vec4 puddleTrace;           // UNOFFICIAL 2026-12-19 Puddles traced reflections & bounce light: x TracedReflections, y TracedBounce, z BounceRadius, w Ripples
 } cb;
 
 layout(push_constant) uniform Push {
@@ -163,6 +164,12 @@ layout(location = 0) out vec4 o_color;
 #define WetWalls cb.refl2.y
 #define ProbeStrength cb.refl2.z
 #define TraceAllSurfaces (cb.refl2.w > 0.5)
+#define PuddleTracedRefl cb.puddleTrace.x
+#define PuddleTracedBounce cb.puddleTrace.y
+#define PuddleBounceRadius cb.puddleTrace.z
+#define PuddleRipplesAmt cb.puddleTrace.w
+#define PuddleTime cb.depthJitter.z
+#define PuddleRainNow cb.depthJitter.w
 const int RefineSteps = 5;
 const float BrightestReflection = 16.0;   // linear: a lamp's core reflected in one texel cannot flash the whole puddle
 
@@ -275,10 +282,12 @@ float BumpKeep(vec2 uv) {
     if (cb.film.x > 0.5 && keep > 0.0) {
         vec4 f = textureLod(sampler2D(t_film, POINT_S), uv, 0.0);
         float wet = f.g > 0.001 ? saturate(saturate((f.r - floor(f.r)) / 0.99) * cb.film.w) : 0.0;
-        // (2026-12-01 PBR puddles) standing water always keeps its G-buffer normal (DeferredWetness already flattened the terrain bump
-        // there, leaving raindrop ripples and subtle ambient wind micro-ripples); damp ground still leans to the smooth normal.
-        if (f.g > 0.001) wet *= 1.0 - FilmStandingShare(f.g);
-        keep *= 1.0 - DampBumpLean * wet;
+        // Standing water fills surface micro-relief and forms a flat liquid plane: flatten underlying normal-map
+        // bumps at least as strongly as damp ground (never re-expose raw 20-deg asphalt/rock normal maps inside
+        // smooth puddles, especially on DW_FALLBACK roads/statics where DeferredWetness does not rewrite COLOR2).
+        float stand = f.g > 0.001 ? FilmStandingShare(f.g) : 0.0;
+        float wetFlatten = max(DampBumpLean * wet, smoothstep(0.03, 0.35, stand));
+        keep *= 1.0 - saturate(wetFlatten);
     }
     return keep * saturate(BumpStrength);
 }
@@ -440,6 +449,7 @@ float FilmDamp = 0.0;   // FilmWetness's damp share of the film itself (Reflecti
 const float MirrorPuddleShare = 0.8;
 float FilmStanding = 0.0;      // FilmWetness's standing-water share of the film itself
 float SurfaceStanding = 0.0;   // the standing-water share of the pixel's reflection (Reflectivity), for the composite's mirror floor
+float SurfaceBloodLiquid = 0.0; // UNOFFICIAL 2026-12-15 BloodFluid liquid reflection strength (0..1 from model=15+spec)
 float FilmWetness(vec2 uv, out float roughness) {
     vec4 f = textureLod(sampler2D(t_film, POINT_S), uv, 0.0);
     float wetScale = WetRoughness < 0.08 ? saturate((WetRoughness - 0.02) / 0.06) : 1.0;
@@ -574,6 +584,11 @@ vec4 GBufferMaterial(vec2 uv) {
     if (abs(model - 5.0) < 0.5) return vec4(1.0, 0.0, 0.5, 0.0);
     float b = m.b < -1.99 && m.b > -3.01 ? -2.0 - m.b : m.b;   // (the path tracer's matte code back to the roughness)
     if (b < 0.0) return vec4(0.0);                              // no roughness recorded
+    // UNOFFICIAL 2026-12-15 BloodFluid wet liquid (model = 15 + spec 16): carry liquid reflectivity in .g and exact liquid roughness in .r (kind = 1.5)
+    if (abs(model - 15.0) < 0.5 && spec > 0.5) {
+        float bloodRefl = saturate((m.r - floor(m.r + 0.004)) / 0.49);
+        return vec4(saturate(b), bloodRefl, 1.5, 0.0);
+    }
     float metal = abs(model - 4.0) < 0.5 ? 0.0 : saturate((m.r - floor(m.r + 0.004)) / 0.484375);
     // Terrain (4) uses floor/wet rule (0.5); solid world/gear/cloth/SSS objects (1..3, 11..14) get 1.0 (all-surface) when specular or metal,
     // and 0.6 when diffuse-only (eligible for wet walls & gentle probe tier).
@@ -620,6 +635,21 @@ void ComputeWetFxFilm(vec2 uv, float depth, vec3 worldNormal) {
 
 float MaterialReflectivity(vec2 uv, float depth, float floorShare, vec4 material, out float roughness) {
     float worldZ = cb.cameraPosition.z + toWorld(uv).z * depth;
+    // UNOFFICIAL 2026-12-15 BloodFluid wet liquid pools & splatters (kind = 1.5): real water/puddle-grade RT/SSR/Cube/Sky reflections
+    if (material.b > 1.25) {
+        float bloodRefl = saturate(material.g);
+        if (bloodRefl <= 0.005) return 0.0;
+        roughness = clamp(material.r, 0.015, 0.55);
+        SurfaceMetal = 0.0;
+        SurfaceRmaos = false;
+        SurfaceDamp = 0.0;
+        SurfaceWetShare = 1.0;
+        SurfaceStanding = 0.0;
+        SurfaceBloodLiquid = bloodRefl;
+        SurfaceProbeOnly = (Steps < 0.5);
+        float fade = 1.0 - smoothstep(0.7 * DrawDistance, DrawDistance, depth);
+        return min(saturate(bloodRefl * 2.0) * 1.25, 1.5) * fade;
+    }
     roughness = clamp(material.r * MaterialRoughnessScale, 0.02, 1.0);
     // UNOFFICIAL 2026-12-27: Real FNV water never writes a fresh G-buffer record; skip the waterHeight plane test on
     // deferred solid geometry (e.g. sloped roads/sidewalks crossing the exterior cell's dummy waterHeight in Primm).
@@ -878,10 +908,11 @@ float SurfaceMirror = 0.0;
 float Reflectivity(vec2 uv, float depth, vec3 viewNormal, out float roughness) {
     SurfaceDamp = 0.0; FilmDamp = 0.0; SurfaceWetShare = 0.0;   // (2026-11-21: set again below only on a filmed floor)
     FilmStanding = 0.0; SurfaceStanding = 0.0;                  // (2026-11-26 mirror puddles)
+    SurfaceBloodLiquid = 0.0;                                   // (2026-12-15 BloodFluid liquid reflections)
     float amount = ReflectivityOwn(uv, depth, viewNormal, roughness);
     float mirror = saturate(abs(cb.grid3.w));
     if (cb.grid3.w < 0.0 && roughness >= 0.05) mirror = 0.0;
-    if (amount <= 0.0 || SurfaceWater || SurfaceGlass || IsWeapon(uv) || SurfaceProbeOnly) mirror = 0.0;
+    if (amount <= 0.0 || SurfaceWater || SurfaceGlass || IsWeapon(uv) || SurfaceProbeOnly || SurfaceBloodLiquid > 0.001) mirror = 0.0;
     // (2026-12-01 PBR puddles) Never let the showcase Reflections.Main.Mirror slider turn rain puddles / wet ground into opaque chrome.
     mirror *= 1.0 - saturate(max(SurfaceWetShare, SurfaceStanding));
     SurfaceMirror = mirror;

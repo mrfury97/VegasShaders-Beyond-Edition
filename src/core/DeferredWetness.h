@@ -20,6 +20,7 @@
 #include "ShaderRecord.h"
 #include "GpuProfiler.h"
 #include "RenderRect.h"	// (2026-11-20 step 3) the fallback draws the render rect only
+#include "../effects/Puddles/PuddleMap.h"	// UNOFFICIAL 2026-12-25 expanding footstep puddle ripples (DW_StepRipples c20..c27)
 
 namespace DeferredWetness {
 	// UNOFFICIAL 2026-11-20/30 unified reflections (effects/Reflections/Reflections.cpp ReflectionsEffect::WetReach): the distance out to which
@@ -209,6 +210,9 @@ namespace DeferredWetness {
 		// c6.z (2026-11-20) the Reflections effect's reach over wet surfaces (DWSkyKeep; 0: the sky reflection as before), c6.w (2026-11-30) WetWalls share
 		const float own[3][4] = { { linearDepth ? 1.0f : 0.0f, objectPuddles, full ? ReflectionsWetReach() : 0.0f, full ? ReflectionsWetWalls() : 0.0f }, { fog[0], fog[1], fog[2], fog[3] }, { proj._33, proj._43, 0.01f, 2.0f } };
 		d->SetPixelShaderConstantF(6, own[0], 3);
+		float stepRipples[PuddleMap::kMaxStepRipples][4] = {};
+		PuddleMap::FillStepRipples(stepRipples, TheFrameRateManager ? TheFrameRateManager->Time : 0.0);
+		d->SetPixelShaderConstantF(20, &stepRipples[0][0], PuddleMap::kMaxStepRipples);
 		// the copies on s0-s2 (point, clamp), through the state cache like SetCT's stages (put back below)
 		IDirect3DBaseTexture9* const copies[3] = { frameCopy, full ? AlbedoCopy : CapturedNormals::AlbedoTexture, MaterialCopy };
 		for (DWORD s = 0; s < 3; s++) {
@@ -345,6 +349,9 @@ namespace DeferredWetness {
 		d->SetPixelShaderConstantF(6, ctrl, 1);
 		const float own[4] = { FilmLive ? 1.0f : 0.0f, FallbackRange, objectPuddles, ReflectionsWetReach() };	// w (2026-11-20): as Apply's c6.z
 		d->SetPixelShaderConstantF(15, own, 1);
+		float stepRipples[PuddleMap::kMaxStepRipples][4] = {};
+		PuddleMap::FillStepRipples(stepRipples, TheFrameRateManager ? TheFrameRateManager->Time : 0.0);
+		d->SetPixelShaderConstantF(20, &stepRipples[0][0], PuddleMap::kMaxStepRipples);
 		IDirect3DBaseTexture9* const inputs[3] = { FrameCopy, CapturedNormals::AlbedoTexture, CapturedNormals::MaterialTexture };
 		for (DWORD s = 0; s < 3; s++) {
 			rs->SetTexture(s, inputs[s]);

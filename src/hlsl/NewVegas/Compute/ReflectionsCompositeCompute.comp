@@ -17,6 +17,7 @@ layout(set = 1, binding = 33) uniform texture2D t_vmCoat;
 layout(set = 1, binding = 34) uniform texture2D t_vmFlake;
 layout(set = 1, binding = 36, std430) readonly buffer PbrDfgBuf { vec4 data[1024]; } b_pbrDfg;
 layout(set = 1, binding = 37) uniform texture2D t_matPayload;
+layout(set = 1, binding = 38) uniform texture2D t_puddleBounce; // UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light (pc.pass & 32u)
 #define PBR_DFG(i) b_pbrDfg.data[i].xyz
 #include "PbrCore.glsl"
 #include "MaterialPayload.glsl"
@@ -188,6 +189,32 @@ vec3 FlashlightHighlight(vec3 P, vec3 N, float roughness, vec3 F0) {
     return min(spec, vec3(cb.flashLook.y));
 }
 
+vec4 SamplePuddleBounceUpsampled(vec2 ruv, float depth, bool pixelWeapon) {
+    vec2 position = ruv / LowTexel - 0.5;
+    vec2 base = floor(position);
+    vec2 fraction = position - base;
+    float tolerance = depth * 0.035 + 4.0;
+    vec4 sum = vec4(0.0);
+    float weights = 1.0e-5;
+    vec2 rectMaxTap = max(cb.renderScale.xy - 0.5 * LowTexel, 0.5 * LowTexel);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            vec2 at = clamp((base + vec2(x, y) + 0.5) * LowTexel, 0.5 * LowTexel, rectMaxTap);
+            vec2 tapPixUV = at - 0.5 * (LowTexel - cb.reciprocalResolution.xy);
+            float tapZ = readDepthLod(tapPixUV);
+            float w = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
+            float zDiff = abs(tapZ - depth);
+            w *= exp(-zDiff / tolerance);
+            if (zDiff > tolerance * 4.0) w *= 1.0e-4;
+            if (IsWeapon(tapPixUV) != pixelWeapon) w *= 1.0e-4;
+            vec4 tap = textureLod(sampler2D(t_puddleBounce, POINT_S), at, 0.0);
+            sum += tap * w;
+            weights += w;
+        }
+    }
+    return sum / weights;
+}
+
 void main() {
     const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     const int activeW = int(pc.cube.x + 0.5);
@@ -224,13 +251,26 @@ void main() {
                 }
             }
         }
-        if (!canReflect) return;
+        if (!canReflect && ((pc.pass & 32u) == 0u || PuddleTracedBounce <= 0.001)) return;
     }
 
     const vec3 N = ViewNormal(ruv);
     float roughness;
     const float amount = Reflectivity(ruv, depth, N, roughness);
-    if (SurfaceWater || amount <= 0.0) return;
+    if (SurfaceWater) return;
+    if (amount <= 0.0) {
+        if ((pc.pass & 32u) != 0u && PuddleTracedBounce > 0.001 && !IsWeapon(ruv)) {
+            vec4 pb = SamplePuddleBounceUpsampled(ruv, depth, false);
+            if (pb.a > 0.01) {
+                vec4 col0 = imageLoad(i_scene, px);
+                vec4 alb4 = cb.wetFx2.z > 0.5 ? textureLod(sampler2D(t_albedo, POINT_S), ruv, 0.0) : vec4(0.0);
+                vec3 bAlb = alb4.a > 0.5 ? mix(max(alb4.rgb, vec3(0.14)), vec3(0.32), 0.35) : vec3(0.24);
+                vec3 lin0 = linearize(col0.rgb) + pb.rgb * bAlb * (PuddleTracedBounce * saturate(pb.a) * 1.15);
+                imageStore(i_scene, px, vec4(delinearize(lin0), col0.a));
+            }
+        }
+        return;
+    }
 
     const bool pixelWeapon = WeaponAt(ruv);
     vec4 color = vec4(0.0);
@@ -427,19 +467,19 @@ void main() {
         vec3 Rview = reflect(V, N);
         float horizon = saturate(1.0 + 1.2 * dot(Rview, centerNs));
         horizon *= horizon;
-        share *= mix(horizon, 1.0, max(SurfaceMirror, SurfaceStanding));
+        share *= mix(horizon, 1.0, max(max(SurfaceMirror, SurfaceStanding), step(0.001, SurfaceBloodLiquid)));
     }
     if (PuddleMirror > 0.0 && SurfaceStanding > 0.0) {
         float grazingBoost = pow(saturate(1.0 - NdotV), 3.2);
         float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
     }
-    if (SurfaceMirror <= 0.0 && SurfaceWetShare <= 0.0) {
+    if (SurfaceMirror <= 0.0 && SurfaceWetShare <= 0.0 && SurfaceBloodLiquid <= 0.001) {
         share *= mix(1.0, payloadRmaosAo, 0.35);
     }
     if (SurfaceGlass) {
         // UNOFFICIAL 2026-12-28: Smooth physical-plus glass Fresnel decoupled from the 0.05 MirrorSmoothOnly cliff.
-        // SurfaceGlassData.a encodes glass polish class (1.0 display/poster/Vigor Tester, 0.75 exterior, 0.22 bottles, 0.0 dusty interior window).
+        // SurfaceGlassData.a encodes glass polish class (1.0 display/poster/Vigor Tester, 0.75 exterior, 0.30 bottles, 0.0 dusty interior window).
         float polish = SurfaceGlassData.a;
         float roughKeep = 1.0 - smoothstep(0.04, 0.38, effRough);
         float glassF0 = mix(0.04, mix(0.08, 0.42, polish), roughKeep);
@@ -447,6 +487,17 @@ void main() {
         float fres = pow(saturate(1.0 - NdotV), mix(4.2, 2.4, polish));
         float glassFres = mix(glassF0, glassGraze, fres);
         share = vec3(saturate(amount * glassFres) * saturate(reflection.a));
+    }
+    if (SurfaceBloodLiquid > 0.001) {
+        // UNOFFICIAL 2026-12-15 BloodFluid water/puddle-like liquid reflections controlled live by [Shaders.BloodFluid.Main] Reflectivity (0..2 -> SurfaceBloodLiquid 0..1)
+        float reflNorm = SurfaceBloodLiquid;
+        float f0Blood = mix(0.015, 0.14, reflNorm * reflNorm * 0.65 + reflNorm * 0.35);
+        float fresPow = mix(3.6, 2.2, reflNorm);
+        float grazing = pow(saturate(1.0 - NdotV), fresPow);
+        float grazeShare = mix(0.35, 0.94, reflNorm);
+        float liquidShare = mix(f0Blood, grazeShare, grazing) * smoothstep(0.0, 0.12, reflNorm);
+        liquidShare *= (1.0 - smoothstep(0.16, 0.36, effRough));
+        share = max(share, vec3(liquidShare * saturate(reflection.a)));
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) return;
@@ -490,13 +541,21 @@ void main() {
     float reflectAdd = AddOn ? clamp(cb.data4.z, 0.0, 1.0) : 0.0;
     float nonMetal = clamp(1.0 - SurfaceMetal, 0.0, 1.0);
     vec3 diffuseCeiling = albedoKnown ? max(albedoSample.rgb * (SurfaceRmaos ? 1.5 : 2.0), vec3(SurfaceRmaos ? 0.15 : 0.25)) : vec3(1.0);
-    vec3 bodyToDim = mix(min(lin, diffuseCeiling), lin, SurfaceMirror);
+    vec3 bodyToDim = mix(min(lin, diffuseCeiling), lin, max(SurfaceMirror, smoothstep(0.0, 0.25, SurfaceBloodLiquid)));
     float rmaosMetalReplace = (pixelWeapon ? (1.0 - smoothstep(0.40, 0.85, effRough)) * 0.60 : 0.0) * SurfaceMetal;
     float bodyFactor = SurfaceRmaos
         ? max(nonMetal, rmaosMetalReplace)
         : (pixelWeapon ? max(nonMetal, SurfaceMetal * 0.85) : mix(nonMetal, 1.0, SurfaceMirror));
     vec3 attenShare = share * bodyFactor * (1.0 - reflectAdd);
     lin = (lin - bodyToDim * attenShare) + reflectedOut * share;
+    if ((pc.pass & 32u) != 0u && PuddleTracedBounce > 0.001 && !pixelWeapon && !SurfaceGlass && SurfaceBloodLiquid <= 0.001) {
+        vec4 pb = SamplePuddleBounceUpsampled(ruv, depth, false);
+        if (pb.a > 0.01) {
+            vec3 bAlb = albedoKnown ? mix(max(albedoSample.rgb, vec3(0.14)), vec3(0.32), 0.35) : vec3(0.26);
+            float bMask = saturate(pb.a) * (1.0 - 0.30 * SurfaceStanding);
+            lin += pb.rgb * bAlb * (PuddleTracedBounce * bMask * 1.15);
+        }
+    }
 
     if (hasCoat && (pc.pass & 4u) != 0u && vmCoat.g > 0.002 && CubeOn > 0.0) {
         const vec2 dxUv = vec2(cb.reciprocalResolution.x, 0.0);

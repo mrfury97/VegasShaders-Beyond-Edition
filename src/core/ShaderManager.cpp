@@ -3210,7 +3210,10 @@ bool ShaderManager::PostTonemapNeedsViewModelDepth() {
 bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 	if (beforeLuma && avglumaRequired) return true;
 	if (PostTonemapNeedsNormals() || PostTonemapNeedsViewModelDepth()) return true;
-	if (!beforeLuma && TheSettingManager && TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0) return true;
+	if (!beforeLuma && TheSettingManager && (
+		TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 ||
+		(TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0 &&
+		 TheSettingManager->GetSettingI("Shaders.Puddles.Main", "Quality") > 0))) return true;
 	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
 	if (renders(Effects.Rain) || renders(Effects.Snow) || GpuParticles::Wanted() ||
 		renders(Effects.HeatHaze) || renders(Effects.DepthOfField) ||

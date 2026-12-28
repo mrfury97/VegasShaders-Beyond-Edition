@@ -564,6 +564,9 @@ static const char* InactiveReason(const char* section, const char* key) {
 	if (sec.rfind("Shaders.BloodFluid.", 0) == 0 && sec != "Shaders.BloodFluid.Status" &&
 		NumericSetting("Shaders.BloodFluid.Status", "Enabled") == 0.0f)
 		return "Only used while BloodFluid is enabled.";
+	if (sec.rfind("Shaders.Lightning.", 0) == 0 && sec != "Shaders.Lightning.Status" &&
+		NumericSetting("Shaders.Lightning.Status", "Enabled") == 0.0f)
+		return "Only used while Storm lightning is enabled.";
 
 	// Skin: ScreenSpace blur takes over from per-pixel Scattering; Main/Scattering apply outdoors, Interiors applies indoors
 	const bool isExt = TheShaderManager && TheShaderManager->GameState.isExterior;
@@ -2308,6 +2311,11 @@ static const SimpleRow kSimpleRows[] = {
 	// Puddles (Main)
 	{ "Shaders.Puddles.Main", "Roughness", "Puddle reflection roughness", nullptr, "Reflection roughness on standing rain puddles (0.01-0.03 = crisp mirror puddle, higher = softer/rippled reflections)." },
 	{ "Shaders.Puddles.Main", "Mirror", "Puddle grazing reflection boost", nullptr, "0 is physical water Fresnel (transparent straight down showing mud/pebbles, mirroring at grazing angles). Above 0 boosts grazing reflections for a wetter stylised look without turning top-down puddles into opaque chrome." },
+	{ "Shaders.Puddles.Main", "TracedReflections", "Traced reflections", nullptr, "Default strength for full-res hybrid traced puddle & wet-road reflections (used when Day/Night overrides are -1)." },
+	{ "Shaders.Puddles.Main", "TracedReflectionsDay", "Traced reflections (day)", nullptr, "Daytime traced puddle reflection strength (-1 = follow Traced reflections). Keep lower by day to avoid blown-out bright puddles." },
+	{ "Shaders.Puddles.Main", "TracedReflectionsNight", "Traced reflections (night)", nullptr, "Nighttime traced puddle reflection strength (-1 = follow Traced reflections). Raise at night for richer neon, lamp, and light trace glow." },
+	{ "Shaders.Puddles.Main", "TracedBounce", "Traced wet bounce light", nullptr, "Multi-ray depth-occluded traced wet bounce light from neon signs, lamps, and walls onto wet streets and puddle rims." },
+	{ "Shaders.Puddles.Main", "BounceRadius", "Traced bounce reach", nullptr, "Trace reach in game units for Traced wet bounce light and Traced reflections on wet ground." },
 	// Wetness (Reflections)
 	{ "Shaders.WetnessEffects.Reflections", "Enabled", "Wet reflections", nullptr, "Wet ground and objects reflect what is on screen, not just the sky. Needs Wetness Effects on." },
 	{ "Shaders.WetnessEffects.Reflections", "Strength", "Reflection strength", nullptr, "How much of the reflection shows the scene instead of the sky." },
@@ -2342,10 +2350,15 @@ static const SimpleRow kSimpleRows[] = {
 	// BloodFluid (Shaders.BloodFluid.*)
 	{ "Shaders.BloodFluid.Main", "BMovieMode", "B-Movie / Grindhouse mode", nullptr, "Cranks arterial geyser arcs, punchier crimson, sprawling mirror-wet pools, bigger wall blasts, and longer-lasting bootprints." },
 	{ "Shaders.BloodFluid.Main", "Strength", "Overall strength", nullptr, "Overall intensity of simulated blood pools and ground wetting." },
+	{ "Shaders.BloodFluid.Main", "BrightnessExterior", "Brightness (outdoors)", nullptr, "Blood albedo brightness outdoors (1 = vanilla decal brightness, lower = darker)." },
+	{ "Shaders.BloodFluid.Main", "BrightnessInterior", "Brightness (indoors)", nullptr, "Blood albedo brightness indoors (1 = vanilla decal brightness, lower = darker)." },
+	{ "Shaders.BloodFluid.Main", "Reflectivity", "Liquid reflectivity", nullptr, "Real puddle-like environment/RT reflections on fresh wet blood (0 = matte, 1 = crisp wet liquid reflections, 2 = mirror-wet boost). Fades as blood dries." },
+	{ "Shaders.BloodFluid.Main", "SheenExterior", "Wet sheen (outdoors)", nullptr, "Wet sun glint and grazing gleam on blood pools outdoors; 0 = off." },
+	{ "Shaders.BloodFluid.Main", "SheenInterior", "Wet sheen (indoors)", nullptr, "Wet lamp gleam on blood pools indoors; 0 = off." },
 	{ "Shaders.BloodFluid.Main", "PoolVolume", "Pool volume", nullptr, "Amount of blood spilled from fallen enemies and severed limbs." },
 	{ "Shaders.BloodFluid.Main", "SpreadSpeed", "Spread speed", nullptr, "How fast fresh blood creeps along slopes and uneven ground." },
 	{ "Shaders.BloodFluid.Main", "Viscosity", "Viscosity", nullptr, "Higher values make blood thicker, slower, and pin into smaller organic lobes." },
-	{ "Shaders.BloodFluid.Main", "DryTime", "Coagulation / dry time", nullptr, "Seconds before fresh glossy arterial blood clots and dries darker." },
+	{ "Shaders.BloodFluid.Main", "DryTime", "Coagulation / dry time", nullptr, "Seconds before fresh glossy arterial blood clots and dries matte (higher = dries slower; 0 = stays wet permanently). Updates existing blood live." },
 	{ "Shaders.BloodFluid.Main", "Meniscus", "Meniscus rim", nullptr, "Strength of the raised glossy fluid edge normal around blood pools." },
 	{ "Shaders.BloodFluid.Main", "DragSmears", "Ragdoll drag smears", nullptr, "Leave streaks along the floor while a ragdoll slides or tumbles." },
 	{ "Shaders.BloodFluid.Main", "DismemberBoost", "Severed limb spurt", nullptr, "Multiplier for extra arterial blood erupting from dismembered stumps." },
@@ -2357,6 +2370,28 @@ static const SimpleRow kSimpleRows[] = {
 	{ "Shaders.BloodFluid.Main", "GibBursts", "3D gib explosions & mist", nullptr, "Blasts ballistic crimson gore streaks and blood mist into the air on kills and dismemberments." },
 	{ "Shaders.BloodFluid.Main", "LensSplats", "Camera lens blood drops", nullptr, "Close-range kills and gibs splatter dripping wet crimson droplets onto your screen." },
 	{ "Shaders.BloodFluid.Main", "Distance", "Fade distance", nullptr, "World distance (game units) where blood fluid fades out." },
+	// StormLightning (Shaders.Lightning.*)
+	{ "Shaders.Lightning.Main", "ReplaceWeatherFlash", "Replace weather mod flashes", nullptr, "Suppresses the weather mod's flat full-sky lightning flash while keeping its native thunder audio active." },
+	{ "Shaders.Lightning.Main", "SyncToWeatherThunder", "Sync strikes to weather thunder", nullptr, "Spawns a primary lightning strike whenever the weather mod triggers a native thunder/flash event." },
+	{ "Shaders.Lightning.Main", "RainTransitionStart", "Rain transition start", nullptr, "Weather transition percentage into rain where distant approach plumes and far strikes begin activating." },
+	{ "Shaders.Lightning.Main", "Frequency", "Storm frequency", nullptr, "Overall ambient rate of lightning strikes and cloud plumes during rain and storms." },
+	{ "Shaders.Lightning.Main", "PlumeChance", "Cloud plume chance", nullptr, "Share of storm events that stay as intra-cloud sheet-lightning plumes without forming a ground bolt." },
+	{ "Shaders.Lightning.Main", "MultiStrikeChance", "Multi-strike & combo chance", nullptr, "Chance to spawn simultaneous plume+strike combos or double/triple horizon strike volleys." },
+	{ "Shaders.Lightning.Main", "Branching", "Branching density", nullptr, "Density and spread of secondary forked branches peeling off the main trunk." },
+	{ "Shaders.Lightning.Main", "RestrikeChance", "Multi-restrike flicker chance", nullptr, "Chance of RDR2-style 2-3x flickering restrikes re-illuminating the ionized main trunk after contact." },
+	{ "Shaders.Lightning.Main", "NearWeight", "Near strikes weight", nullptr, "Relative probability of close strikes (~180-550 m, intense flash). Set to 0 to disable near strikes." },
+	{ "Shaders.Lightning.Main", "MidWeight", "Mid strikes weight", nullptr, "Relative probability of mid-distance strikes (~550 m - 2.2 km)." },
+	{ "Shaders.Lightning.Main", "FarWeight", "Far horizon strikes weight", nullptr, "Relative probability of distant horizon strikes (~2.2 - 6.5 km) with atmospheric haze." },
+	{ "Shaders.Lightning.Main", "BoltBrightness", "Bolt brightness", nullptr, "HDR brightness multiplier for lightning bolt plasma cores and electric coronas." },
+	{ "Shaders.Lightning.Main", "BoltThickness", "Bolt thickness", nullptr, "Angular width multiplier for bolt trunks and branches." },
+	{ "Shaders.Lightning.Main", "CloudGlowStrength", "Cloud plume glow", nullptr, "Intensity of volumetric cloud-deck illumination around bolt heads and standalone plumes." },
+	{ "Shaders.Lightning.Main", "CloudGlowRadius", "Cloud plume radius", nullptr, "Spread radius of the illuminated volumetric cloud plume halo." },
+	{ "Shaders.Lightning.Main", "GroundPoolStrength", "Ground light pool", nullptr, "Intensity of the localized RDR2-style illuminated terrain/hill patch beneath strikes and plumes." },
+	{ "Shaders.Lightning.Main", "WorldFlashStrength", "Directional world flash", nullptr, "Strength of directional cool-white lightning flash across facing terrain, buildings, and wet surfaces." },
+	{ "Shaders.Lightning.Main", "ColorR", "Lightning color (R)", nullptr, "Red channel tint of the lightning corona and atmospheric scatter." },
+	{ "Shaders.Lightning.Main", "ColorG", "Lightning color (G)", nullptr, "Green channel tint of the lightning corona and atmospheric scatter." },
+	{ "Shaders.Lightning.Main", "ColorB", "Lightning color (B)", nullptr, "Blue channel tint of the lightning corona and atmospheric scatter." },
+	{ "Shaders.Lightning.Main", "ForceActive", "Force active (preview)", nullptr, "Allow storm lightning to run in any exterior weather for live tuning and preview." },
 	// GunFX (G-buffer)
 	{ "Shaders.GunFX.Main", "BarrelGlow", "Barrel thermal glow", nullptr, "PBR blackbody glow on metallic weapon barrels heated by sustained gunfire." },
 	{ "Shaders.GunFX.Main", "GlowMetalOnly", "Metallic barrel parts only", nullptr, "Gate thermal glow using G-buffer metallicity so wood stocks and leather grips stay cool." },

@@ -1,10 +1,15 @@
 [_Shaders.BloodFluid.Main]
 BMovieMode = false                   # UNOFFICIAL (2026-11-28), live: Grindhouse / B-Movie mode — cranked arterial geyser pressure, punchier crimson, sprawling mirror-wet pools, bigger wall blasts, and longer-lasting bloody bootprints.
 Strength = 1.0                       # [0.0-1.5] UNOFFICIAL (2026-11-28), live: overall blood opacity and surface wetting multiplier.
+BrightnessExterior = 0.7             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness OUTDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker. Outdoors the sun lights pools far more than lamps do indoors, so this starts lower.
+BrightnessInterior = 1.0             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness INDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker.
+SheenExterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools OUTDOORS (a gleam as you look along the pool, plus a glint in the sun); 0 = matte. Geysers, gibs and mist stay matte.
+SheenInterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools INDOORS (a gleam from the lamps' light as you look along the pool); 0 = matte.
+Reflectivity = 1.0                   # [0.0-2.0] UNOFFICIAL (2026-12-15), live: real water/puddle-like reflections on fresh wet blood via GBufferV2 + Reflections (0 = matte, 1 = glossy wet liquid, 2 = mirror-wet boost). Fades smoothly as blood dries.
 PoolVolume = 1.0                     # [0.2-3.0] UNOFFICIAL (2026-11-28), live: scales how much blood spills from fallen corpses and severed limbs.
 SpreadSpeed = 1.0                    # [0.2-3.0] UNOFFICIAL (2026-11-28), live: controls how quickly fresh blood creeps downhill and settles.
 Viscosity = 1.0                      # [0.3-3.0] UNOFFICIAL (2026-11-28), live: higher values make blood thicker, slower, and more clumpy.
-DryTime = 90.0                       # [15.0-300.0] UNOFFICIAL (2026-11-28), live: seconds for fresh wet arterial blood to coagulate and dry.
+DryTime = 180.0                      # [0.0-1200.0] UNOFFICIAL (2026-12-15), live: seconds for fresh wet arterial blood to coagulate and dry (higher = dries slower; 0 = stays wet permanently). Updates existing blood live.
 Meniscus = 1.0                       # [0.0-2.5] UNOFFICIAL (2026-11-28), live: raised glossy meniscus rim normal highlight around pooling edges.
 DragSmears = true                    # UNOFFICIAL (2026-11-28), live: leaves wet blood drag streaks along the ground while a ragdoll slides or tumbles.
 DismemberBoost = 1.6                 # [0.0-4.0] UNOFFICIAL (2026-11-28), live: multiplier for arterial spurts from dismembered limb stumps.

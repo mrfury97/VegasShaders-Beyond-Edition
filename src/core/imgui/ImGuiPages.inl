@@ -696,6 +696,18 @@ static void DrawPtOverview() {
 
 // A page's title area: the shader's (or the section's) name, large, the shader's switch at the right, and the section's full
 // path as a dim line under it.
+static void DrawBloodFluidTools() {
+	if (ImGui::Button("Spawn test pool##bf_test")) BloodFluid::RequestTestPool();
+	if (ImGui::IsItemHovered()) WrappedTooltip("Spawns a fresh flowing blood pool and splatters in front of you so you can tune all BloodFluid settings live without killing an enemy.");
+	ImGui::SameLine();
+	if (ImGui::Button("Re-wet all##bf_rewet")) BloodFluid::RequestRewet();
+	if (ImGui::IsItemHovered()) WrappedTooltip("Resets drying on all active blood pools, splatters, and bootprints back to fresh liquid blood.");
+	ImGui::SameLine();
+	if (ImGui::Button("Clear blood##bf_clear")) BloodFluid::RequestReset();
+	if (ImGui::IsItemHovered()) WrappedTooltip("Clears all active simulated blood pools, splatters, and footprints.");
+	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+}
+
 static void RenderPageHeader(const std::string& section) {
 	const std::string shader = ShaderOfPage(section);
 	const std::string title = shader.empty() ? section.substr(section.rfind('.') + 1) : ShownText(MenuEntryLabel(shader));
@@ -715,6 +727,7 @@ static void RenderPageHeader(const std::string& section) {
 		ImGui::PopTextWrapPos();
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.4f));
 	}
+	if (section == "Shaders.BloodFluid.Main") DrawBloodFluidTools();
 	DrawPtNote(section);	// UNOFFICIAL 2026-11-12: what this effect does while path tracing replaces the scene (nothing otherwise)
 }
 
@@ -2529,6 +2542,7 @@ static const char* const kScopeUnderDev = "Main.Main.Quality:GearWeather, Main.M
 	"Main.Main.Quality:GearWeatherScale, Main.Main.Quality:GearWeatherForce, "
 	"Shaders.WorldSurface.Status:Enabled, Shaders.WorldSurface.Main, Shaders.WorldSurface.Dust, "
 	"Shaders.WorldSurface.Rust, Shaders.WorldSurface.Waterline, Shaders.WorldSurface.Moss, "
+	"Shaders.Lightning.Status:Enabled, Shaders.Lightning.Main, "
 	"Main.Main.Quality:MaterialSSS, "
 	"Shaders.ShadowsExteriors.Deferred:RealSunPath, Shaders.ShadowsExteriors.Deferred:SunNoonElevation, "
 	"Shaders.ShadowsExteriors.Deferred:SunAzimuthOffset, Shaders.ShadowsExteriors.Deferred:PhysicalSun, "
@@ -2582,6 +2596,25 @@ static void RenderGearWeatherPage() {
 
 static void RenderUnderDevelopmentPage() {
 	PageTitle("Under Development", "Experimental features currently in active development. Changes here edit the same settings as their own sections.");
+
+	const bool ltMarked = ScopeMarked("Shaders.Lightning.Status:Enabled, Shaders.Lightning.Main");
+	if (MenuWidgets::SubHeader("Storm lightning (RDR2-style)###underdev_lightning", true, ltMarked)) {
+		DrawVisualEffectSwitch("Lightning", "Storm lightning (RDR2-style)");
+		if (TheSettingManager && TheSettingManager->GetSettingI("Shaders.Lightning.Status", "Enabled") != 0) {
+			if (ImGui::Button("Strike##lt_mid")) StormLightning::RequestTestStrike(0);
+			ImGui::SameLine();
+			if (ImGui::Button("Plume##lt_plume")) StormLightning::RequestTestStrike(1);
+			ImGui::SameLine();
+			if (ImGui::Button("Plume + Strike##lt_combo")) StormLightning::RequestTestStrike(2);
+			ImGui::SameLine();
+			if (ImGui::Button("Triple Volley##lt_triple")) StormLightning::RequestTestStrike(3);
+			ImGui::SameLine();
+			if (ImGui::Button("Near##lt_near")) StormLightning::RequestTestStrike(4);
+			if (ImGui::IsItemHovered()) WrappedTooltip("Fires an immediate test lightning event in front of your camera.");
+		}
+		DrawVisualItem({ "Shaders.Lightning.Main", nullptr, nullptr }, false);
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.35f));
+	}
 
 	if (MenuWidgets::SubHeader("First-person gear weather###underdev_gw", true, ScopeMarked(kScopeGearWeather))) {
 		ImGui::PushID("ud_gw");
@@ -2839,6 +2872,7 @@ static void DrawSimpleEffectCard(const char* shader, const char* title, std::ini
 	}
 	if (on) {
 		DrawPtNote(shader);
+		if (!strcmp(shader, "BloodFluid")) DrawBloodFluidTools();
 		if (embedLut) RenderLutPage();
 		const bool multi = subSections.size() > 1;
 		s_inCategoryPage = true;

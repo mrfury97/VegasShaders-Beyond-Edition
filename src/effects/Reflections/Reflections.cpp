@@ -429,8 +429,8 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xCC98FCDBu }, { "ReflectionsRTResolve", 0x936AEB84u }, { "ReflectionsRayGen", 0x1170409Eu }, { "ReflectionsTemporal", 0xBBDA27A2u },
-		{ "ReflectionsCapture", 0x0E38E01Bu }, { "ReflectionsFilter", 0xD4D2500Fu },
+		{ "ReflectionsComposite", 0xB909655Bu }, { "ReflectionsRTResolve", 0xCFAC3665u }, { "ReflectionsRayGen", 0x76199846u }, { "ReflectionsTemporal", 0x2EC65A3Du },
+		{ "ReflectionsCapture", 0x3DE108C4u }, { "ReflectionsFilter", 0x04815CEEu },
 		{ "RtReflDenoiseOursReproject", 0x1819F43Bu }, { "Rt\\ReflectionsRT", 0xB6E52AFEu },
 		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0x71F08972u }, { "Rt\\ReflectionsRTTexGlow", 0x496CF938u },
 		{ "Rt\\ReflectionsRTAlphaTex", 0xEA21A3D5u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0xC99885C1u },
@@ -1399,6 +1399,7 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 		}
 	}
 	ClearPassTextures();
+	RenderPuddleBounce(Device);
 
 	// UNOFFICIAL 2026-10-31 / 2026-12-01 unified & RT water: Buffer now holds the water's reflection; next frame's water shaders read it (UpdateWaterConstants).
 	if (waterFrame && (rtResolved || NonRtWeaponActive())) {
@@ -1459,9 +1460,10 @@ static void ReprojectToFrame(D3DXMATRIX& out, const D3DXMATRIX& view, const D3DX
 
 void ReflectionsEffect::UpdateWaterConstants() {
 	const UINT now = TheFrameRateManager->FrameNumber;
-	const bool waterOn = Settings.WaterReflect || Settings.RtWater;
+	const bool waterShaderOn = TheShaderManager->Shaders.Water && TheShaderManager->Shaders.Water->Enabled;
+	const bool waterOn = waterShaderOn && (Settings.WaterReflect || Settings.RtWater);
 	const bool rtWater = waterOn && RtWanted();
-	const bool ssrWater = Settings.WaterReflect && NonRtWeaponActive();
+	const bool ssrWater = waterShaderOn && Settings.WaterReflect && NonRtWeaponActive();
 	bool valid = Enabled && (rtWater || ssrWater) && rtWaterFrame != 0 && rtWaterFrame + 1 == now &&
 		!TheShaderManager->GameState.isUnderwater && !TheShaderManager->GameState.isCameraCut;
 	const D3DXVECTOR4 camPos = TheRenderManager->CameraPosition;
@@ -1587,6 +1589,77 @@ void ReflectionsEffect::RenderSkyPano(IDirect3DDevice9* Device) {
 	panoReady = true;
 	static bool logged = false;
 	if (!logged) { logged = true; Logger::Log("UNOFFICIAL Reflections: the sky panorama runs (SkyPanorama): RT misses take the sky as seen."); }
+}
+
+// UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light (half-res multi-ray depth-occluded GI + 3D cubemap fill,
+// followed by a 2-pass separable depth/normal bilateral blur). Runs only outdoors when wet/puddled and TracedBounce > 0.
+void ReflectionsEffect::RenderPuddleBounce(IDirect3DDevice9* Device) {
+	PuddleBounce.ReadyThisFrame = false;
+	const PuddlesShaders* pud = TheShaderManager->Shaders.Puddles;
+	const bool wetActive = DeferredWetness::FilmWhole() || Constants.Data.y > 0.001f || PuddlesActive || Constants.WetFx.x > 0.5f;
+	if (!TheShaderManager->GameState.isExterior || TheShaderManager->GameState.isUnderwater ||
+		!pud || !pud->Enabled || pud->Settings.Quality <= 0 || pud->Settings.TracedBounce <= 0.001f ||
+		!wetActive || PuddleBounce.Failed || !DxvkCompute::PassesOnRect()) {
+		return;
+	}
+	const UINT w = RtWidth(), h = RtHeight();
+	if (w == 0 || h == 0) return;
+	if (!PuddleBounce.RawTex || PuddleBounce.Width != w || PuddleBounce.Height != h) {
+		auto drop = [](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+			if (surf) { surf->Release(); surf = nullptr; }
+			if (tex) { tex->Release(); tex = nullptr; }
+		};
+		drop(PuddleBounce.RawTex, PuddleBounce.RawSurf);
+		drop(PuddleBounce.TempTex, PuddleBounce.TempSurf);
+		drop(PuddleBounce.BlurTex, PuddleBounce.BlurSurf);
+		auto make = [&](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+			return SUCCEEDED(Device->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &tex, NULL)) &&
+				SUCCEEDED(tex->GetSurfaceLevel(0, &surf));
+		};
+		if (!make(PuddleBounce.RawTex, PuddleBounce.RawSurf) ||
+			!make(PuddleBounce.TempTex, PuddleBounce.TempSurf) ||
+			!make(PuddleBounce.BlurTex, PuddleBounce.BlurSurf)) {
+			drop(PuddleBounce.RawTex, PuddleBounce.RawSurf);
+			drop(PuddleBounce.TempTex, PuddleBounce.TempSurf);
+			drop(PuddleBounce.BlurTex, PuddleBounce.BlurSurf);
+			PuddleBounce.Failed = true;
+			Logger::Log("UNOFFICIAL Reflections: PuddleBounce targets could not be created; TracedBounce disabled.");
+			return;
+		}
+		PuddleBounce.Width = w;
+		PuddleBounce.Height = h;
+	}
+	IDirect3DSurface9* savedRt = nullptr;
+	Device->GetRenderTarget(0, &savedRt);
+	PuddleBounce.Drawing = true;
+	Device->SetRenderTarget(0, PuddleBounce.RawSurf);
+	bool ok = ExtRender(Device, PuddleBounce.RawSurf, PuddleBounce.RawSurf, 11, false, PuddleBounce.RawSurf);
+	if (ok) {
+		PuddleBounce.BlurAxis = 0;
+		PuddleBounce.BlurInput = PuddleBounce.RawTex;
+		Device->SetRenderTarget(0, PuddleBounce.TempSurf);
+		ok = ExtRender(Device, PuddleBounce.TempSurf, PuddleBounce.TempSurf, 12, false, PuddleBounce.TempSurf);
+	}
+	if (ok) {
+		PuddleBounce.BlurAxis = 1;
+		PuddleBounce.BlurInput = PuddleBounce.TempTex;
+		Device->SetRenderTarget(0, PuddleBounce.BlurSurf);
+		ok = ExtRender(Device, PuddleBounce.BlurSurf, PuddleBounce.BlurSurf, 12, false, PuddleBounce.BlurSurf);
+	}
+	PuddleBounce.Drawing = false;
+	PuddleBounce.BlurInput = nullptr;
+	if (savedRt) {
+		Device->SetRenderTarget(0, savedRt);
+		savedRt->Release();
+	}
+	PuddleBounce.ReadyThisFrame = ok;
+	if (ok) {
+		static bool logged = false;
+		if (!logged) {
+			logged = true;
+			Logger::Log("UNOFFICIAL Puddles: TracedBounce & TracedReflections active (half-res multi-ray wet GI + full-res hybrid puddle reflections).");
+		}
+	}
 }
 
 // The cube is kept up whenever CubeMap is on (and it exists), floors reflecting or not: metal and the env maps read it too
@@ -1925,6 +1998,7 @@ namespace {
 		D3DXVECTOR4	worldCubeDelta;		// xyz = camNow - worldCubeFace[face].pos, w = WorldCubeReady()
 		D3DXVECTOR4	captureDelta;		// xyz = camNow - cubeCaptureFacePos[face], w = CaptureDepth ready
 		D3DXVECTOR4	depthJitter;		// UNOFFICIAL 2026-12-08 TemporalBackbone::DepthJitter() for RenderScale < 1 world-Z & reprojection alignment
+		D3DXVECTOR4	puddleTrace;		// UNOFFICIAL 2026-12-19 Puddles traced reflections & bounce: x TracedReflections, y TracedBounce, z BounceRadius, w Ripples
 	};
 	ReflUniforms ReflUploaded;	// what the uniform buffer holds (one effect instance)
 	struct ReflPush { D3DXVECTOR4 cube; UInt32 linearIndex, pointIndex, mipIndex, pass; };
@@ -1989,15 +2063,35 @@ namespace {
 bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	// (8, 9: UNOFFICIAL 2026-10-28 RT reflections, RayGen and Resolve, drawn only from RtTrace: no D3D9 technique behind them.)
 	// (10: UNOFFICIAL 2026-10-31 the sky panorama, drawn only from RenderSkyPano.)
-	if (techniqueIndex > 10 || (techniqueIndex == 10 && !panoDrawing) || ClearRenderTarget || (techniqueIndex == 7 && !ReflMaterial::CompiledIn())) return false;
+	// (11, 12: UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light, drawn only from RenderPuddleBounce.)
+	if (techniqueIndex > 12 || (techniqueIndex == 10 && !panoDrawing) || ((techniqueIndex == 11 || techniqueIndex == 12) && !PuddleBounce.Drawing) ||
+		ClearRenderTarget || (techniqueIndex == 7 && !ReflMaterial::CompiledIn())) return false;
 	const bool rtPass = techniqueIndex == 8 || techniqueIndex == 9;
+	const bool puddlePass = techniqueIndex == 11 || techniqueIndex == 12;
 	static const char* const spvNames[8] = { "ReflectionsComposite", "ReflectionsTrace", "ReflectionsBlur", "ReflectionsTemporal", "ReflectionsBlur",
 		"ReflectionsCapture", "ReflectionsFilter", "ReflectionsMaterial" };
-	ExtPass& pass = techniqueIndex == 10 ? extPanoPass : rtPass ? extRtPasses[techniqueIndex - 8] :
+	ExtPass& pass = puddlePass ? extPuddlePasses[techniqueIndex - 11] : techniqueIndex == 10 ? extPanoPass : rtPass ? extRtPasses[techniqueIndex - 8] :
 		extPasses[techniqueIndex == 4 ? 2 : techniqueIndex];
 	if (!pass.Tried) {
 		pass.Tried = true;
-		if (techniqueIndex == 10) {	// UNOFFICIAL 2026-10-31 SkyPanorama (a refusal must not turn the other Vulkan passes off)
+		if (puddlePass) {
+			static const char* const pNames[2] = { "PuddleBounceTrace", "PuddleBounceBlur" };
+			if (DxvkCompute::HasSpirv(pNames[techniqueIndex - 11])) {
+				if (techniqueIndex == 11) {
+					pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(pNames[0], ReflBindings, _countof(ReflBindings), sizeof(ReflPush), true, 1, NVR_EXT_BLEND_NONE, false);
+				} else {
+					NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 1];
+					memcpy(bindings, ReflBindings, sizeof(ReflBindings));
+					bindings[_countof(ReflBindings)] = { 1, 35, NVR_EXT_BIND_SAMPLED_IMAGE, 34, NVR_EXT_VIEW_2D, FALSE, 0 };
+					pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(pNames[1], bindings, _countof(bindings), sizeof(ReflPush), true, 1, NVR_EXT_BLEND_NONE, false);
+				}
+			}
+			if (!pass.Pipeline) {
+				PuddleBounce.Failed = true;
+				Logger::Log("UNOFFICIAL Puddles: %s could not be loaded; TracedBounce disabled.", pNames[techniqueIndex - 11]);
+			}
+		}
+		else if (techniqueIndex == 10) {	// UNOFFICIAL 2026-10-31 SkyPanorama (a refusal must not turn the other Vulkan passes off)
 			if (DxvkCompute::HasSpirv("ReflectionsSkyPano"))
 				pass.Pipeline = DxvkCompute::CreateGraphicsPipeline("ReflectionsSkyPano", ReflBindings, _countof(ReflBindings), sizeof(ReflPush), true, 1, NVR_EXT_BLEND_NONE, false);
 			if (!pass.Pipeline) {
@@ -2052,10 +2146,11 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], bindings, _countof(bindings), sizeof(ReflPush), true, captureTargets);
 		}
 		else if (techniqueIndex == 0) {
-			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 2];
+			NVR_EXT_BINDING_DESC bindings[_countof(ReflBindings) + 3];
 			memcpy(bindings, ReflBindings, sizeof(ReflBindings));
 			bindings[_countof(ReflBindings)] = { 1, 33, NVR_EXT_BIND_SAMPLED_IMAGE, 32, NVR_EXT_VIEW_2D, FALSE, 0 };
 			bindings[_countof(ReflBindings) + 1] = { 1, 34, NVR_EXT_BIND_SAMPLED_IMAGE, 33, NVR_EXT_VIEW_2D, FALSE, 0 };
+			bindings[_countof(ReflBindings) + 2] = { 1, 35, NVR_EXT_BIND_SAMPLED_IMAGE, 34, NVR_EXT_VIEW_2D, FALSE, 0 };	// UNOFFICIAL 2026-12-19 t_puddleBounce
 			pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], bindings, _countof(bindings), sizeof(ReflPush), true);
 		}
 		else pass.Pipeline = DxvkCompute::CreateGraphicsPipeline(spvNames[techniqueIndex], ReflBindings, _countof(ReflBindings), sizeof(ReflPush), true);
@@ -2125,13 +2220,43 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	memcpy(&uniforms.shadowOrtho, shadowOrtho, sizeof(D3DXMATRIX));
 	uniforms.reproject = Constants.Reproject;
 	uniforms.reciprocalResolution = *reciprocal;
-	// (2026-11-26 mirror puddles) the sky colours WITH [Shaders.Sky.Main]'s look (saturation, tint), as the sky is drawn: Sky's copies made
-	// for the fog (Sky.cpp UpdateFogSky; the raw colours while the look is off). The weather's raw TESR_SkyColor / HorizonColor made every
-	// reflected sky the gradient fills (a ray that meets nothing, the panorama's unseen texels) pale grey under a blue sky: bench run
-	// 20261126-194117-slotA, puddle1 noon, the puddle's reflected sky sRGB ~(194, 200, 210) against the drawn sky's (137, 176, 211).
+	// (2026-11-26 mirror puddles; 2026-12-15 zenith sky fix) TESR_FogSkyColor bakes SkyTint * SkyTintHorizon for horizon fog;
+	// if a preset sets TintHorizonDay near zero, TESR_FogSkyColor collapses to black even though the overhead zenith sky is only
+	// tinted by SkyTint (never SkyTintHorizon). Compute zenith skyColor with SkyTint + saturation alone (matching SKY.pso at up = 1),
+	// and guard horizonColor if TESR_FogHorizonColor was crushed near black by a zeroed horizon tint.
 	const D3DXVECTOR4* lookSky = Registered("TESR_FogSkyColor");
 	const D3DXVECTOR4* lookHorizon = Registered("TESR_FogHorizonColor");
-	if (!TheShaderManager->GameState.isExterior) {
+	const D3DXVECTOR4* skyTint = Registered("TESR_SkyTint");
+	const D3DXVECTOR4* skyLook = Registered("TESR_SkyLook");
+	auto applyZenithSkyLook = [](const D3DXVECTOR4& srgb, const D3DXVECTOR4* tint, const D3DXVECTOR4* look) -> D3DXVECTOR4 {
+		if (!tint || !look) return srgb;
+		const float sat = look->x;
+		if (tint->x == 1.0f && tint->y == 1.0f && tint->z == 1.0f && sat == 1.0f) return srgb;
+		auto toLin = [](float c) -> float {
+			c = (std::max)(c, 0.0f);
+			return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+		};
+		auto toSrgb = [](float c) -> float {
+			c = (std::max)(c, 0.0f);
+			return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+		};
+		float r = toLin(srgb.x), g = toLin(srgb.y), b = toLin(srgb.z);
+		if (sat != 1.0f) {
+			const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+			r = (std::max)(lum + (r - lum) * sat, 0.0f);
+			g = (std::max)(lum + (g - lum) * sat, 0.0f);
+			b = (std::max)(lum + (b - lum) * sat, 0.0f);
+		}
+		return D3DXVECTOR4(toSrgb(r * tint->x), toSrgb(g * tint->y), toSrgb(b * tint->z), srgb.w);
+	};
+	if (TheShaderManager->GameState.isExterior && skyTint && skyLook) {
+		uniforms.skyColor = applyZenithSkyLook(*skyColor, skyTint, skyLook);
+		D3DXVECTOR4 hCol = lookHorizon ? *lookHorizon : *horizonColor;
+		const float hLum = 0.2126f * hCol.x + 0.7152f * hCol.y + 0.0722f * hCol.z;
+		const float rawHLum = 0.2126f * horizonColor->x + 0.7152f * horizonColor->y + 0.0722f * horizonColor->z;
+		if (hLum < 0.01f && rawHLum > 0.05f) hCol = applyZenithSkyLook(*horizonColor, skyTint, skyLook);
+		uniforms.horizonColor = hCol;
+	} else if (!TheShaderManager->GameState.isExterior) {
 		const TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
 		const bool skyIndoors = cell && (cell->flags0 & TESObjectCELL::kFlags0_BehaveLikeExterior);
 		if (!skyIndoors) {
@@ -2276,7 +2401,18 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		const float reflScale = TheShaderManager->GameState.isExterior ? Settings.ReflectivityExterior : Settings.ReflectivityInterior;
 		uniforms.refl2 = D3DXVECTOR4(Settings.BumpStrength, Settings.WetWalls, Settings.ProbeStrength * reflScale, Settings.TraceAllSurfaces ? 1.0f : 0.0f);
 		const D3DXVECTOR2 dj = !cubePass ? TemporalBackbone::DepthJitter() : D3DXVECTOR2(0.0f, 0.0f);
-		uniforms.depthJitter = D3DXVECTOR4(dj.x, dj.y, 0.0f, 0.0f);
+		const WetnessEffectsShaders* wetClk = TheShaderManager->Shaders.Wetness;
+		const float rippleTime = (wetClk && wetClk->Constants.Data.w > 0.0f)
+			? wetClk->Constants.Data.w
+			: (TheFrameRateManager ? (float)fmod(TheFrameRateManager->Time, 3600.0) : 0.0f);
+		uniforms.depthJitter = D3DXVECTOR4(dj.x, dj.y, rippleTime, RainState::Rain());
+		const PuddlesShaders* pud = TheShaderManager->Shaders.Puddles;
+		const bool wetActive = TheShaderManager->GameState.isExterior && !TheShaderManager->GameState.isUnderwater &&
+			pud && pud->Enabled && pud->Settings.Quality > 0 &&
+			(film != nullptr || Constants.Data.y > 0.001f || PuddlesActive || Constants.WetFx.x > 0.5f);
+		uniforms.puddleTrace = wetActive
+			? D3DXVECTOR4(pud->EffectiveTracedReflections(), pud->Settings.TracedBounce, pud->Settings.BounceRadius, pud->Settings.Ripples)
+			: D3DXVECTOR4(0.0f, 0.0f, 1400.0f, 0.0f);
 	}
 	// 2026-11-19 WetnessEffects consolidation + AlbedoBuffer/GBufferV2 F0 parity
 	IDirect3DBaseTexture9* albedoTex = CapturedNormals::AlbedoTexture && CapturedNormals::AlbedoData.x > 0.5f ?
@@ -2352,6 +2488,9 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		resources[resourceCount].Slot = 33; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
 		resources[resourceCount].pResource = useVmCoat ? (IUnknown*)VmCoat::FlakeTex : (IUnknown*)depth;
 		resourceCount++;
+		resources[resourceCount].Slot = 34; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+		resources[resourceCount].pResource = (PuddleBounce.ReadyThisFrame && PuddleBounce.BlurTex) ? (IUnknown*)PuddleBounce.BlurTex : (IUnknown*)depth;
+		resourceCount++;
 		vmCoatComposite = useVmCoat;
 		vmCoatVmLive = useVmCoat && VmCoat::HasVmData(rtDesc.Width, rtDesc.Height);
 	}
@@ -2363,6 +2502,11 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	if (techniqueIndex == 3) {
 		resources[resourceCount].Slot = ReflTextureCount + 5; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
 		resources[resourceCount].pResource = (!rtResolved && Textures.TraceDistTexture) ? (IUnknown*)Textures.TraceDistTexture : (IUnknown*)depth;
+		resourceCount++;
+	}
+	if (techniqueIndex == 12) {
+		resources[resourceCount].Slot = 34; resources[resourceCount].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+		resources[resourceCount].pResource = PuddleBounce.BlurInput ? (IUnknown*)PuddleBounce.BlurInput : (IUnknown*)depth;
 		resourceCount++;
 	}
 	if (techniqueIndex == 5) {
@@ -2424,7 +2568,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	}
 	ReflPush push = {};
 	push.cube = Constants.Cube;
-	push.pass = techniqueIndex == 4 ? 1u : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u) | (vmCoatComposite ? 4u : 0u) | (vmCoatVmLive ? 16u : 0u)) : 0u;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections, bit 2 = VmCoat, bit 4 = VmCoat VM drawn
+	push.pass = techniqueIndex == 4 ? 1u : (techniqueIndex == 0) ? ((Cubes.EnvSlot ? 1u : 0u) | (!rtResolved ? 2u : 0u) | (vmCoatComposite ? 4u : 0u) | (vmCoatVmLive ? 16u : 0u) | (PuddleBounce.ReadyThisFrame ? 32u : 0u)) : 0u;	// Blur Y; Composite: bit 0 = cube bound, bit 1 = non-RT full-res weapon reflections, bit 2 = VmCoat, bit 3 = matPayload (compute), bit 4 = VmCoat VM drawn, bit 5 = PuddleBounce
 	if (techniqueIndex == 2 || techniqueIndex == 4) {
 		// UNOFFICIAL 2026-10-29 RT reflections: the hit-distance share (Resolve drew it this frame) and the narrowest radius share;
 		// raster SSR binds half-res TraceDist (R16F) with negative push.cube.w signaling contact-hardening scale.
@@ -2442,6 +2586,7 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 		push.pass = (ObjectMotion::Ready() ? 2u : 0u) | (!rtResolved ? 4u : 0u) | ((metaValidThisFrame && Textures.MetaTexture) ? 8u : 0u) | ((!rtResolved && Textures.TraceDistTexture) ? 16u : 0u);
 	}
 	if (techniqueIndex == 10) push.pass = cloudSky ? 1 : 0;	// UNOFFICIAL 2026-10-31 SkyPanorama: the cloud probe is bound for the estimate
+	if (techniqueIndex == 12) push.pass = PuddleBounce.BlurAxis;	// UNOFFICIAL 2026-12-19 PuddleBounceBlur: 0 = H, 1 = V
 
 	static GpuTimer compositeTimer("  Reflections composite");
 	static GpuTimer blurXTimer("  Reflections blur X");
@@ -2453,13 +2598,19 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	static GpuTimer rayGenTimer("  Reflections RT raygen");
 	static GpuTimer resolveTimer("  Reflections RT resolve");
 	static GpuTimer panoTimer("  Reflections sky pano");
-	GpuTimer* subTimers[11] = {
+	static GpuTimer puddleTraceTimer("  Puddles traced bounce");
+	static GpuTimer puddleBlurTimer("  Puddles bounce blur");
+	GpuTimer* subTimers[13] = {
 		&compositeTimer, nullptr, &blurXTimer, &temporalTimer, &blurYTimer,
-		&captureTimer, &filterTimer, &materialTimer, &rayGenTimer, &resolveTimer, &panoTimer
+		&captureTimer, &filterTimer, &materialTimer, &rayGenTimer, &resolveTimer, &panoTimer,
+		&puddleTraceTimer, &puddleBlurTimer
 	};
 	GpuTimer* subTimer = subTimers[techniqueIndex];
 
-	if (techniqueIndex == 0 && Settings.DebugView == 0 && !extCompCompositeFailed && uniforms.mirrorLamp.x <= 0.0f && DxvkCompute::PassesOnRect()) {
+	// Full-res Puddle SSR reads unmodified full-res scene color at arbitrary hitUVs (cannot alias in-place i_scene in compute);
+	// PuddleBounce-only (TracedReflections == 0) runs in compute composite at parity via t_puddleBounce (binding 38).
+	const bool puddleSsrActive = uniforms.puddleTrace.x > 0.001f;
+	if (techniqueIndex == 0 && Settings.DebugView == 0 && !puddleSsrActive && !extCompCompositeFailed && uniforms.mirrorLamp.x <= 0.0f && DxvkCompute::PassesOnRect()) {
 		FrameChain& chain = TheShaderManager->Chain;
 		const bool inChain = chain.Owns(RenderTarget, RenderedSurface);
 		IDirect3DSurface9* curSurface = inChain ? TheTextureManager->RenderedSurface : RenderTarget;
@@ -2468,13 +2619,14 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			curDesc.Format == D3DFMT_A16B16G16R16F && curDesc.MultiSampleType == D3DMULTISAMPLE_NONE) {
 			if (!extCompCompositeTried) {
 				extCompCompositeTried = true;
-				NVR_EXT_BINDING_DESC cb[_countof(ReflBindings) + 5];
+				NVR_EXT_BINDING_DESC cb[_countof(ReflBindings) + 6];
 				memcpy(cb, ReflBindings, sizeof(ReflBindings));
 				cb[_countof(ReflBindings) + 0] = { 1, 33, NVR_EXT_BIND_SAMPLED_IMAGE,  32, NVR_EXT_VIEW_2D, FALSE, 0 };
 				cb[_countof(ReflBindings) + 1] = { 1, 34, NVR_EXT_BIND_SAMPLED_IMAGE,  33, NVR_EXT_VIEW_2D, FALSE, 0 };
 				cb[_countof(ReflBindings) + 2] = { 1, 35, NVR_EXT_BIND_STORAGE_IMAGE,  34, NVR_EXT_VIEW_2D, TRUE,  0 };	// the composite writes i_scene (imageStore)
 				cb[_countof(ReflBindings) + 3] = { 1, 36, NVR_EXT_BIND_STORAGE_BUFFER, 35, NVR_EXT_VIEW_2D, FALSE, 0 };	// PbrDfg LUT
 				cb[_countof(ReflBindings) + 4] = { 1, 37, NVR_EXT_BIND_SAMPLED_IMAGE,  36, NVR_EXT_VIEW_2D, FALSE, 0 };	// t_matPayload
+				cb[_countof(ReflBindings) + 5] = { 1, 38, NVR_EXT_BIND_SAMPLED_IMAGE,  37, NVR_EXT_VIEW_2D, FALSE, 0 };	// t_puddleBounce
 				extCompCompositePipe = DxvkCompute::CreatePipeline("ReflectionsCompositeCompute", cb, _countof(cb), sizeof(ReflPush), true);
 				if (extCompCompositePipe) {
 					extPbrDfgBuf = DxvkCompute::CreateBuffer((UINT)sizeof(kPbrDfgLut), NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "Reflections PbrDfg LUT");
@@ -2491,20 +2643,25 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 			if (!extCompCompositeFailed && extCompCompositePipe && extPbrDfgBuf && extDummySurf) {
 				const UINT aw = RenderRect::Active() ? RenderRect::Width(curDesc.Width) : curDesc.Width;
 				const UINT ah = RenderRect::Active() ? RenderRect::Height(curDesc.Height) : curDesc.Height;
-				NVR_EXT_RESOURCE_BINDING compRes[_countof(ReflBindings) + 8] = {};
-				memcpy(compRes, resources, resourceCount * sizeof(NVR_EXT_RESOURCE_BINDING));
+				NVR_EXT_RESOURCE_BINDING compRes[_countof(ReflBindings) + 9] = {};
+				// Copy base bindings + t_vmCoat/t_vmFlake (exclude t_puddleBounce at slot 34 which ReflectionsCompositeCompute uses for i_scene).
+				const UINT baseCompRes = resourceCount - 1;
+				memcpy(compRes, resources, baseCompRes * sizeof(NVR_EXT_RESOURCE_BINDING));
 				compRes[0].pResource = depth; // never alias t_rendered with i_scene
-				compRes[resourceCount].Slot = 34;
-				compRes[resourceCount].Type = NVR_EXT_BIND_STORAGE_IMAGE;
-				compRes[resourceCount].pResource = curSurface;
-				compRes[resourceCount + 1].Slot = 35;
-				compRes[resourceCount + 1].Type = NVR_EXT_BIND_STORAGE_BUFFER;
-				compRes[resourceCount + 1].pResource = extPbrDfgBuf;
+				compRes[baseCompRes].Slot = 34;
+				compRes[baseCompRes].Type = NVR_EXT_BIND_STORAGE_IMAGE;
+				compRes[baseCompRes].pResource = curSurface;
+				compRes[baseCompRes + 1].Slot = 35;
+				compRes[baseCompRes + 1].Type = NVR_EXT_BIND_STORAGE_BUFFER;
+				compRes[baseCompRes + 1].pResource = extPbrDfgBuf;
 				const bool matPayloadLive = CapturedNormals::PayloadDrawn && CapturedNormals::MaterialPayloadTexture != nullptr;
-				compRes[resourceCount + 2].Slot = 36;
-				compRes[resourceCount + 2].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
-				compRes[resourceCount + 2].pResource = matPayloadLive ? (IUnknown*)CapturedNormals::MaterialPayloadTexture : (IUnknown*)depth;
-				const UINT compResCount = resourceCount + 3;
+				compRes[baseCompRes + 2].Slot = 36;
+				compRes[baseCompRes + 2].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+				compRes[baseCompRes + 2].pResource = matPayloadLive ? (IUnknown*)CapturedNormals::MaterialPayloadTexture : (IUnknown*)depth;
+				compRes[baseCompRes + 3].Slot = 37;
+				compRes[baseCompRes + 3].Type = NVR_EXT_BIND_SAMPLED_IMAGE;
+				compRes[baseCompRes + 3].pResource = (PuddleBounce.ReadyThisFrame && PuddleBounce.BlurTex) ? (IUnknown*)PuddleBounce.BlurTex : (IUnknown*)depth;
+				const UINT compResCount = baseCompRes + 4;
 
 				ReflPush compPush = push;
 				if (matPayloadLive) compPush.pass |= 8u;
@@ -2657,7 +2814,7 @@ bool ReflectionsEffect::RunRtDenoiser(IDirect3DDevice9* Device, IDirect3DTexture
 		}
 	}
 	f.mirrorJitterCode = mirrorJitterCode;
-	f.mirrorJitterRoughness = 0.03f;
+	f.mirrorJitterRoughness = 0.025f;
 	f.weaponFovScale = WeaponFovScale();
 	RtReflDenoise::Settings s;
 	s.Core = Settings.RtDenoiserCore;
@@ -2771,4 +2928,15 @@ void ReflectionsEffect::OnDeviceLost(bool /*shutdown*/) {
 	for (auto& p : extPasses) { DxvkCompute::Drop(p.Pipeline); p.Tried = false; }
 	for (auto& p : extRtPasses) { DxvkCompute::Drop(p.Pipeline); p.Tried = false; }
 	DxvkCompute::Drop(extPanoPass.Pipeline); extPanoPass.Tried = false;
+	for (auto& p : extPuddlePasses) { DxvkCompute::Drop(p.Pipeline); p.Tried = false; }
+	auto dropPb = [](IDirect3DTexture9*& tex, IDirect3DSurface9*& surf) {
+		if (surf) { surf->Release(); surf = nullptr; }
+		if (tex) { tex->Release(); tex = nullptr; }
+	};
+	dropPb(PuddleBounce.RawTex, PuddleBounce.RawSurf);
+	dropPb(PuddleBounce.TempTex, PuddleBounce.TempSurf);
+	dropPb(PuddleBounce.BlurTex, PuddleBounce.BlurSurf);
+	PuddleBounce.Width = PuddleBounce.Height = 0;
+	PuddleBounce.ReadyThisFrame = PuddleBounce.Drawing = PuddleBounce.Failed = false;
+	PuddleBounce.BlurInput = nullptr;
 }

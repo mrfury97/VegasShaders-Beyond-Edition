@@ -54,6 +54,13 @@ struct GibChunkInfo {
     vec4 color;     // linear blood RGB, 1
 };
 
+struct MicroSplashInfo {
+    vec4 originAge; // xyz = foot impact world pos, w = age (s)
+    vec4 dirPower;  // xy = walker horizontal vel dir, z = launch speed scale, w = signed strength (>0 water puddle, <0 wet blood pool)
+    vec4 color;     // rgb = blood hue (or water tint), w = decal level (blood) or seed offset (water)
+    vec4 meta;      // x = duration (s), y = seed, z = radial crown spread (0..1, higher on jump landing), w = unused
+};
+
 layout(set = 2, binding = 0, std140) uniform JetsUBO {
     ivec4 viewport; // box.left, box.top, box.w, box.h
     ivec4 counts;   // geyserCount, burstCount, lensCount, bMovieMode
@@ -73,11 +80,11 @@ layout(set = 2, binding = 0, std140) uniform JetsUBO {
     vec4  shadowInfo;   // x = shadowBlur.x (1/atlasW), y = shadowFade.x, z = shadowActive, w = hasShadowAtlas
     vec4  exposureInfo; // x = pivot / GT7Limit, y = strength / GT7AEStrength, z = mode (0/1), w = applyExposure
     GeyserInfo   geysers[16];
-    BurstInfo    bursts[16];
+    BurstInfo    bursts[24];
     LensDrop     lensDrops[24];
     GibChunkInfo gibChunks[48];
     vec4         geyserColor[16];
-    ivec4        lampCounts;    // x = lampCount (0..8)
+    ivec4        lampCounts;    // x = lampCount (0..8), y = microSplashCount (0..16), z/w = 0
     vec4         lampPosRad[8]; // xyz = world pos, w = reach
     vec4         lampCol[8];    // rgb = linear light color
     vec4         fogNear;       // x = effOpacity, y = startDist, z = invRange, w = heightFalloff
@@ -90,6 +97,7 @@ layout(set = 2, binding = 0, std140) uniform JetsUBO {
     vec4         fogVol;        // x = nvrBase, y = nvrExtra, z = fogStartDistance, w = volFogPower
     vec4         fogVol2;       // x = nightExt, y = nightIns, z = 0, w = 0
     vec4         fogShape;      // x = (-1/LayerThickness or nightHeightFalloff), y = (layerBase or nightMaxHeight), z = HeightInfluence, w = MinDensityFloor
+    MicroSplashInfo microSplashes[16];
 } cb;
 
 float DDViewZ(float device, float dd2w, float dd4w) {
@@ -234,56 +242,227 @@ shared uint s_tileMistMask;
 shared uint s_tileGibCount;
 shared uint s_tileGibIdx[48];
 
+shared uint s_tileSplashMask;
+
+vec3 DecalAlbedo(vec4 c) {
+    return c.rgb / max(max(c.r, max(c.g, c.b)), 1.0e-4) * clamp(c.w, 0.0, 0.5);
+}
+
+float ArterialPulse(float ph) {
+    const float cyc = fract(ph * 0.15915494);
+    // Sharp physiological systolic jet burst + brief dicrotic secondary pulse + low trickle trough
+    const float sys = exp(-pow((cyc - 0.18) / 0.12, 2.0));
+    const float dic = 0.42 * exp(-pow((cyc - 0.44) / 0.09, 2.0));
+    return 0.18 + 1.05 * sys + dic;
+}
+
+float BloodGGX(vec3 N, vec3 V, vec3 L, float rough, float f0) {
+    const float NdotL = saturate(dot(N, L));
+    const float NdotV = saturate(dot(N, V));
+    if (NdotL <= 1.0e-4 || NdotV <= 1.0e-4) return 0.0;
+    const vec3 H = normalize(L + V);
+    const float NdotH = saturate(dot(N, H));
+    const float VdotH = saturate(dot(V, H));
+    const float alpha = rough * rough;
+    const float a2 = alpha * alpha;
+    const float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    const float D = a2 / max(3.14159265 * denom * denom, 1.0e-5);
+    const float kG = (rough + 1.0) * (rough + 1.0) * 0.125;
+    const float G = (NdotV / (NdotV * (1.0 - kG) + kG)) * (NdotL / (NdotL * (1.0 - kG) + kG));
+    const float F = f0 + (1.0 - f0) * pow(1.0 - VdotH, 5.0);
+    return min((D * G * F) / max(4.0 * NdotV * NdotL, 1.0e-4), 10.0) * NdotL;
+}
+
 void TraceArcFast(vec3 O_jet, vec3 V_jet, float grav, float baseR, float tAge, float phase, float press,
-                  bool withDroplets, float minS, float hitS, float maxS, float hitFlag, vec3 hitWorldPos, vec3 arcCol,
+                  bool isPrimary, float minS, float hitS, float maxS, float hitFlag, vec3 hitWorldPos, vec4 arcCol,
                   vec3 rayDir, inout float bestRayT, inout float bestHitT, inout float bestAlpha, inout vec3 bestN, inout float bestThick,
-                  inout float bestEdgeTrans, inout float bestVar, inout vec3 bestCol) {
-    const int kSteps = 14;
+                  inout float bestEdgeTrans, inout float bestVar, inout vec4 bestCol, inout float mistA, inout float mistT, inout vec4 mistCol) {
+    const int kSteps = 18;
+    const float vLen = max(length(V_jet), 1.0);
+    const vec3 vHat = V_jet / vLen;
+    const vec3 upRef = abs(vHat.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    const vec3 sideA = normalize(cross(vHat, upRef));
+    const vec3 sideB = cross(vHat, sideA);
+
     vec3 pPrev = O_jet + V_jet * minS + vec3(0.0, 0.0, 0.5 * grav * minS * minS);
 
     for (int k = 1; k <= kSteps; k++) {
         const float uSeg = float(k) / float(kSteps);
         const float s = mix(minS, hitS, uSeg);
-        const vec3 pCur = (k == kSteps && hitFlag > 0.5)
+        vec3 pCur = (k == kSteps && hitFlag > 0.5)
             ? hitWorldPos
             : (O_jet + V_jet * s + vec3(0.0, 0.0, 0.5 * grav * s * s));
 
-        const float waveArg = (tAge - s * 0.62) * 11.8 + phase;
-        const float beat = max(0.0, sin(waveArg));
-        const float pulse = 0.25 + 1.15 * pow(beat, 2.5);
-        const float headFade = smoothstep(0.0, 0.06, maxS - s);
-        const float tailFade = smoothstep(0.0, 0.05, s - minS);
+        // Turbulent aerodynamic displacement so the liquid sheet twists & breaks irregularly
+        if (!(k == kSteps && hitFlag > 0.5)) {
+            const float wobbleAmp = smoothstep(0.02, 0.45, s) * (isPrimary ? 2.1 : 3.6) * press;
+            const vec3 nWob = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)),
+                vec3(s * 2.1 - tAge * 1.8, phase * 0.31, isPrimary ? 0.17 : 0.71), 0.0).rgb - 0.5;
+            pCur += (sideA * nWob.x + sideB * nWob.y + vec3(0.0, 0.0, nWob.z * 0.5)) * wobbleAmp;
+        }
+
+        // Sharp systolic-diastolic arterial pressure wave traveling along the jet
+        const float waveArg = (tAge - s * 0.50) * 9.8 + phase;
+        const float pulse = ArterialPulse(waveArg);
+        const float headFade = smoothstep(0.0, 0.05, maxS - s);
+        const float tailFade = smoothstep(0.0, 0.04, s - minS);
         const float arcEnv = (minS > 0.01) ? min(headFade, tailFade) : headFade;
-        const float segR = baseR * mix(0.75, 1.35, saturate(s * 1.1)) * pulse * press * mix(0.25, 1.0, arcEnv);
+        // Tight nozzle at wound -> slight aerodynamic fanning -> thinning as it atomizes into spray
+        const float taperProfile = mix(0.62, 1.08, smoothstep(0.0, 0.16, s)) * mix(1.0, 0.60, smoothstep(0.22, 0.85, s));
+        const float segR = baseR * taperProfile * pulse * press * mix(0.20, 1.0, arcEnv);
 
         float d2, tHit, segU;
         vec3 segDiff;
         RaySegmentDist(cb.world.xyz, rayDir, pPrev, pCur, d2, tHit, segDiff, segU);
 
-        if (tHit > 2.0 && tHit < bestRayT && d2 < (segR * 1.45) * (segR * 1.45)) {
-            const float breakup = mix(1.0, smoothstep(0.08, 0.48, beat + 0.38 * sin(s * 38.0 + phase * 3.0)), saturate((s - 0.14) * 1.4));
-            const float effR = min(segR * breakup, tHit * 0.036);
-            if (effR > 0.14) {
-                const float dist = sqrt(d2);
-                const float cov = 1.0 - smoothstep(effR * 0.82, effR * 1.0, dist);
-                if (cov > 0.02) {
-                    if (cov > 0.5) bestRayT = tHit;
-                    const bool takeSurf = (tHit < bestHitT && cov > 0.35) || bestAlpha < 0.02 || (cov > bestAlpha && tHit <= bestHitT + 2.0);
-                    bestAlpha = max(bestAlpha, cov);
-                    if (takeSurf) {
-                        bestHitT = min(bestHitT, tHit);
-                        bestN = SphereNormal(segDiff, rayDir, effR);
-                        bestThick = mix(1.5, 0.85, s);
-                        const float chordFrac = sqrt(max(1.0 - d2 / max(effR * effR, 1.0e-4), 0.0));
-                        bestEdgeTrans = saturate(0.28 + (1.0 - chordFrac) * 0.65 + s * 0.20);
-                        bestVar = fract(phase * 0.37 + float(k) * 0.13);
-                        bestCol = arcCol;
+        // Subtle aerosolized fine arterial spray mist hugging the jet (gives realistic high-pressure spray feel)
+        const float mistRad = segR * (isPrimary ? 3.2 : 2.4) + 1.1;
+        if (tHit > 4.0 && tHit < bestRayT && d2 < mistRad * mistRad) {
+            const float sHit = mix(mix(minS, hitS, float(k - 1) / float(kSteps)), s, segU);
+            const vec3 hitW = cb.world.xyz + rayDir * tHit;
+            const vec3 advCoord = vec3(sHit * 9.5 - tAge * 8.8 + phase * 0.7, hitW.x * 0.09, hitW.y * 0.09) + vec3(0.0, 0.0, hitW.z * 0.09);
+            const vec4 nFluid = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), advCoord * 0.48, 0.0);
+            const float nRip = textureLod(sampler3D(t_noise, NVR_SAMPLER(pc.noiseSampler)), hitW * 0.22 - vec3(0.0, 0.0, tAge * 3.0) + vec3(phase), 0.0).g;
+
+            // Fine wispy spray mist around active pulses (no solid tube!)
+            if (isPrimary && sHit > 0.04) {
+                const float rNormM = sqrt(d2) / max(mistRad, 0.1);
+                const float mNoise = smoothstep(0.36, 0.86, nFluid.r * 0.6 + nRip * 0.4);
+                const float mVal = pow(1.0 - saturate(rNormM), 2.1) * mNoise * clamp(pulse - 0.15, 0.0, 1.0) * smoothstep(0.03, 0.18, sHit) * 0.26 * press;
+                if (mVal > mistA) {
+                    mistA = mVal;
+                    mistT = tHit;
+                    mistCol = arcCol;
+                }
+            }
+
+            // Aggressive Rayleigh-Plateau atomization:
+            // Primary jet is cohesive ONLY right at the severed artery (s < 0.06), then rapidly tears into jagged streaks & globs;
+            // Secondary filaments (sub 1 & 2) shatter immediately into discrete flying droplets & fine spray ligaments (never 3 forks!)
+            const float boundR = segR * 1.45;
+            if (d2 < boundR * boundR) {
+                const float capWave = 0.5 + 0.5 * sin(sHit * 52.0 - tAge * 44.0 + phase * 3.7 + nFluid.r * 5.2);
+                const float pinchProgress = isPrimary
+                    ? saturate((sHit - 0.05) * 2.8)
+                    : saturate(0.45 + sHit * 3.0);
+                const float blobSignal = mix(nFluid.g, capWave, 0.55) + (pulse - 0.60) * 0.26;
+                const float pinchLo = mix(0.0, isPrimary ? 0.48 : 0.62, pinchProgress);
+                const float pinchHi = pinchLo + 0.22;
+                const float breakup = mix(1.0, smoothstep(pinchLo, pinchHi, blobSignal), pinchProgress);
+
+                // Strong organic irregularity so nothing ever reads as a smooth geometric tube
+                const float shapeJitter = mix(0.42, 1.42, nFluid.b) * mix(0.74, 1.24, nRip);
+                const float effR = min(segR * breakup * shapeJitter, tHit * 0.022);
+                if (effR > 0.055) {
+                    const float dist = sqrt(d2);
+                    const float cov = 1.0 - smoothstep(effR * 0.62, effR * 1.0, dist);
+                    if (cov > 0.02) {
+                        if (cov > 0.5) bestRayT = tHit;
+                        const bool takeSurf = (tHit < bestHitT && cov > 0.35) || bestAlpha < 0.02 || (cov > bestAlpha && tHit <= bestHitT + 2.0);
+                        bestAlpha = max(bestAlpha, cov);
+                        if (takeSurf) {
+                            bestHitT = min(bestHitT, tHit);
+                            const vec3 baseN = SphereNormal(segDiff, rayDir, effR);
+                            const vec3 ripPerturb = (vec3(nFluid.r, nFluid.g, nRip) - 0.5) * 0.68;
+                            bestN = normalize(baseN + ripPerturb);
+                            bestThick = mix(1.35, 0.45, pinchProgress) * mix(0.70, 1.25, breakup);
+                            const float chordFrac = sqrt(max(1.0 - d2 / max(effR * effR, 1.0e-4), 0.0));
+                            bestEdgeTrans = saturate(0.16 + (1.0 - chordFrac) * 0.70 + pinchProgress * 0.22);
+                            bestVar = fract(nFluid.r * 0.65 + phase * 0.37 + float(k) * 0.09);
+                            bestCol = arcCol;
+                        }
                     }
                 }
             }
         }
 
         pPrev = pCur;
+    }
+
+    // Time-coherent ballistic satellite droplets & fast-moving crimson spray streaks sheared off the arterial pulse
+    if (isPrimary && hitS > minS + 0.04) {
+        const float emitRate = 22.0;
+        const float headPacket = floor(tAge * emitRate);
+        for (int d = 0; d < 18; d++) {
+            const float pkt = headPacket - float(d);
+            if (pkt < 0.0) break;
+            const float tEmit = pkt / emitRate;
+            const float dtP = tAge - tEmit;
+            if (dtP < minS + 0.025 || dtP > hitS + 0.10) continue;
+
+            const float h0 = Hash11(pkt * 17.31 + phase * 5.7);
+            const float h1 = Hash11(pkt * 31.17 + phase * 11.3);
+            const float h2 = Hash11(pkt * 47.83 + phase * 3.1);
+            const float h3 = Hash11(pkt * 61.97 + phase * 8.9);
+
+            const float spdJit = mix(0.68, 1.28, h0);
+            const vec3 spreadV = (sideA * ((h1 - 0.5) * 0.40) + sideB * ((h2 - 0.5) * 0.38)) * vLen;
+            const vec3 Vd = V_jet * spdJit + spreadV;
+            const vec3 P_end = O_jet + Vd * dtP + vec3(0.0, 0.0, 0.5 * grav * dtP * dtP);
+            const float trailDt = mix(0.018, 0.048, h3);
+            const float dtPrev = max(0.0, dtP - trailDt);
+            const vec3 P_start = O_jet + Vd * dtPrev + vec3(0.0, 0.0, 0.5 * grav * dtPrev * dtPrev);
+
+            const float dropPulse = ArterialPulse(tEmit * 9.8 + phase);
+            const float dropR = baseR * mix(0.16, 0.54, h3 * h3) * clamp(dropPulse, 0.50, 1.30) * press;
+            float dd2, dtHit, dSegU;
+            vec3 dDiff;
+            RaySegmentDist(cb.world.xyz, rayDir, P_start, P_end, dd2, dtHit, dDiff, dSegU);
+            const float effDropR = min(dropR * mix(0.22, 1.0, pow(dSegU, 0.70)), max(dtHit, 0.0) * 0.017);
+            if (dtHit > 2.0 && dtHit < bestRayT && effDropR > 0.04 && dd2 < effDropR * effDropR) {
+                const float covD = 1.0 - smoothstep(effDropR * 0.62, effDropR * 1.0, sqrt(dd2));
+                if (covD > 0.02) {
+                    if (covD > 0.5) bestRayT = dtHit;
+                    const bool takeD = (dtHit < bestHitT && covD > 0.35) || bestAlpha < 0.02 || (covD > bestAlpha && dtHit <= bestHitT + 2.0);
+                    bestAlpha = max(bestAlpha, covD);
+                    if (takeD) {
+                        bestHitT = min(bestHitT, dtHit);
+                        bestN = SphereNormal(dDiff, rayDir, effDropR);
+                        bestThick = mix(0.40, 0.90, h3);
+                        const float chordD = sqrt(max(1.0 - dd2 / max(effDropR * effDropR, 1.0e-4), 0.0));
+                        bestEdgeTrans = saturate(0.26 + (1.0 - chordD) * 0.62);
+                        bestVar = h1;
+                        bestCol = arcCol;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wet rebounding impact splash droplets where the arterial jet strikes floor/wall
+    if (isPrimary && hitFlag > 0.5) {
+        for (int sp = 0; sp < 6; sp++) {
+            const float fsp = float(sp);
+            const float cyc = fract(tAge * 4.5 + phase * 0.37 + fsp * 0.17);
+            const float ang = Hash11(phase * 19.1 + fsp * 29.7 + floor(tAge * 4.5 + fsp * 0.17) * 7.3) * 6.28318;
+            const float spd = mix(22.0, 58.0, Hash11(phase * 7.3 + fsp * 43.1)) * press;
+            const vec3 spVel = vec3(cos(ang) * spd, sin(ang) * spd, mix(28.0, 66.0, Hash11(fsp * 13.7 + phase)));
+            const float st = cyc * 0.24;
+            const vec3 spPos = hitWorldPos + spVel * st + vec3(0.0, 0.0, 0.5 * grav * st * st);
+            const vec3 toSp = spPos - cb.world.xyz;
+            const float tSp = dot(toSp, rayDir);
+            if (tSp > 2.0 && tSp < bestRayT) {
+                const float spR = min(baseR * mix(0.46, 0.14, cyc) * press, tSp * 0.017);
+                const vec3 diffSp = (cb.world.xyz + rayDir * tSp) - spPos;
+                const float sd2 = dot(diffSp, diffSp);
+                if (spR > 0.045 && sd2 < spR * spR) {
+                    const float covS = (1.0 - smoothstep(spR * 0.60, spR * 1.0, sqrt(sd2))) * (1.0 - smoothstep(0.70, 1.0, cyc));
+                    if (covS > 0.02) {
+                        if (covS > 0.5) bestRayT = tSp;
+                        const bool takeS = (tSp < bestHitT && covS > 0.35) || bestAlpha < 0.02 || (covS > bestAlpha && tSp <= bestHitT + 2.0);
+                        bestAlpha = max(bestAlpha, covS);
+                        if (takeS) {
+                            bestHitT = min(bestHitT, tSp);
+                            bestN = SphereNormal(diffSp, rayDir, spR);
+                            bestThick = 0.65;
+                            bestEdgeTrans = 0.42;
+                            bestVar = fract(fsp * 0.31 + cyc);
+                            bestCol = arcCol;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -481,65 +660,88 @@ void EvalPointLamps(vec3 hitPos, vec3 N, vec3 V, vec3 rayDir, out vec3 lampDiff,
         const float attLin = saturate(1.0 - dist / lp.w);
         const float att = attLin * attLin;
         const vec3 L = toL / dist;
-        const vec3 col = cb.lampCol[i].rgb * att;
+        // Softly cap unshadowed per-lamp radiance so jets under overhead bulbs never blow out to milky pink/white
+        const vec3 col = min(cb.lampCol[i].rgb * att, vec3(2.2));
         const float ndlRaw = dot(N, L);
-        const float ndl = pow(saturate(ndlRaw), 1.25);
-        const float wrap = saturate(ndlRaw * 0.5 + 0.5);
-        const float back = pow(saturate(dot(rayDir, L)), 2.0);
-        const vec3 H = normalize(L + V);
-        const float spec = pow(saturate(dot(N, H)), 140.0) * 0.55;
+        const float ndl = saturate(ndlRaw);
+        const float back = pow(saturate(dot(rayDir, L)), 3.0);
+        const float spec = BloodGGX(N, V, L, 0.095, 0.022);
         lampDiff += col * ndl;
-        lampSss += col * (0.18 + 0.55 * wrap + 0.85 * back);
+        lampSss += col * (0.12 + 0.45 * back);
         lampSpec += col * spec;
     }
 }
 
-vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec3 bloodCol, bool bMovie) {
+vec3 ShadeBloodLiquid(vec3 hitPos, vec3 N, vec3 rayDir, float thick, float edgeTrans, float dropVar, vec4 bloodCol, vec3 bgLin, float localSceneLuma, bool bMovie) {
+    const bool isExt = cb.world.w > 0.5;
     const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
-    const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    // Match DeferredSun outdoor radiance scale; indoors, cell directional light is subtle and RT-shadowed
+    const vec3 sunCol = isExt ? (cb.sunColor.rgb * cb.sunDir.w * 1.55) : (cb.sunColor.rgb * cb.sunDir.w * 0.14);
     const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
-    const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
-    const vec3 ambSafe = max(skyAmb, vec3(0.0025, 0.0022, 0.0022));
-    const float sunVis = SampleSunShadow(hitPos, N);
+    const vec3 skyAmb = cb.ambient.rgb + (isExt ? pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w : vec3(0.0));
+    const vec3 ambSafe = max(skyAmb, vec3(0.0012, 0.0010, 0.0010));
+    const float sunVis = isExt ? SampleSunShadow(hitPos, N) : 1.0;
 
     const vec3 V = -rayDir;
     const float ndlRaw = dot(N, toSun);
-    const float sunLit = pow(saturate(ndlRaw), 1.35) * sunVis;
+    const float sunLit = saturate(ndlRaw) * sunVis;
     const float wrapSub = saturate(ndlRaw * 0.5 + 0.5);
-    const float backLit = pow(saturate(dot(rayDir, toSun)), 2.0);
+    const float backLit = isExt ? pow(saturate(dot(rayDir, toSun)), 2.5) * sunVis : 0.0;
     const float hemi = saturate(N.z * 0.5 + 0.5);
-    const vec3 topAmb = ambSafe * mix(0.28, 1.15, hemi);
+    const vec3 topAmb = ambSafe * mix(0.45, 1.25, hemi);
     const float groundLobe = clamp(0.45 - 0.55 * N.z, 0.0, 1.0);
-    const vec3 groundBounce = vec3(0.48, 0.34, 0.21) * sunCol * (groundLobe * 0.22 * smoothstep(0.02, 0.25, toSun.z) * mix(0.42, 1.0, sunVis));
+    const vec3 groundBounce = isExt
+        ? (vec3(0.48, 0.34, 0.21) * sunCol * (groundLobe * 0.20 * smoothstep(0.02, 0.25, toSun.z) * mix(0.42, 1.0, sunVis)))
+        : vec3(0.0);
 
     vec3 lampDiff, lampSss, lampSpec;
     EvalPointLamps(hitPos, N, V, rayDir, lampDiff, lampSss, lampSpec);
 
-    const vec3 bCol = clamp(bloodCol, vec3(0.005), vec3(1.0));
-    const vec3 bNorm = clamp(bCol / max(max(bCol.r, max(bCol.g, bCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-    const vec3 bDeep = pow(bNorm, vec3(1.15));
-    const vec3 bCal  = mix(bDeep, bNorm, 0.35);
+    // Indoors, unshadowed vanilla ambient + unshadowed lamps are far brighter than RT-shadowed / RT-GI-replaced rooms.
+    // Anchor total indoor irradiance smoothly to actual post-RT scene brightness around the jet so blood NEVER glows in dark rooms!
+    vec3 directLight = topAmb * 0.85 + groundBounce + sunCol * sunLit + lampDiff * 0.82;
+    vec3 sssLight = sunCol * (sunVis * (0.14 + 0.42 * wrapSub + 0.85 * backLit)) + lampSss * 0.45 + topAmb * 0.16;
+    float specAtten = 1.0;
+    if (!isExt) {
+        const float estRoomIrrad = clamp(localSceneLuma * 4.5 + 0.006, 0.008, 1.8);
+        const float rawIrrad = max(luma(directLight), 1.0e-4);
+        const float roomScale = min(1.0, estRoomIrrad / rawIrrad);
+        directLight *= roomScale;
+        sssLight *= roomScale;
+        specAtten = mix(0.22, 1.0, smoothstep(0.015, 0.22, estRoomIrrad));
+    }
 
-    // Decal-calibrated crimson core + translucent ruby rim matching surface blood & impact particles
-    const vec3 clotCore = mix(mix(vec3(0.0008), vec3(0.042), bCal), mix(vec3(0.0012), vec3(0.068), bCal), dropVar);
-    const vec3 rubyThin = mix(mix(vec3(0.0018), vec3(0.095), bCal), mix(vec3(0.0028), vec3(0.155), bCal), dropVar);
+    // Pure deep hemoglobin crimson: crush secondary channels hard (pow 2.55) so red blood NEVER turns pastel/dusty pink
+    // after gamma encoding and AgX tonemapping, while green ghoul / insect blood keeps its vivid hue!
+    const vec3 decalAlb = DecalAlbedo(bloodCol);
+    const float maxC = max(max(decalAlb.r, max(decalAlb.g, decalAlb.b)), 1.0e-5);
+    const vec3 hueNorm = clamp(decalAlb / maxC, vec3(0.0), vec3(1.0));
+    const vec3 richHue = pow(hueNorm, vec3(2.55));
+    const float level = mix(0.058, clamp(maxC, 0.016, 0.35), 0.55);
+    const vec3 wetCore = richHue * (level * mix(0.88, 1.32, dropVar));
+    const vec3 rubyThin = richHue * (level * mix(1.75, 2.55, dropVar));
+
     const float ndv = saturate(dot(N, V));
-    const float thinFactor = saturate(edgeTrans * 0.72 + pow(1.0 - ndv, 2.2) * 0.45);
-    const vec3 diffuseLit = clotCore * (topAmb * 0.78 + groundBounce + sunCol * sunLit + lampDiff);
-    const vec3 sssLight = sunCol * (sunVis * (0.18 + 0.65 * wrapSub + 1.05 * backLit)) + lampSss + ambSafe * 0.24;
+    const float thinFactor = saturate(edgeTrans * 0.62 + pow(1.0 - ndv, 2.4) * 0.30);
+    const vec3 diffuseLit = wetCore * directLight;
     const vec3 sss = rubyThin * thinFactor * sssLight;
 
-    // Restrained dielectric wet sheen + tight sun/lamp specular pinpoint (no outdoor grey sky wash)
+    // Beer-Lambert optical transmission through thinnest rims (filters background into deep dark ruby)
+    const vec3 sigma = mix(vec3(32.0), vec3(2.6), pow(richHue, vec3(0.65)));
+    const float optDepth = max(thick * mix(1.45, 0.32, thinFactor), 0.14);
+    const vec3 bgFilter = bgLin * exp(-sigma * optDepth) * (0.28 * thinFactor);
+
+    // Physically calibrated wet dielectric sheen (IOR ~1.35 -> F0 = 0.024): crisp wet glints without milky washout
     const vec3 R = reflect(rayDir, N);
-    const float skyRefl = smoothstep(-0.08, 0.34, R.z);
-    const vec3 envLight = ambSafe + lampDiff * 0.40;
-    const vec3 skyTint = envLight * mix(0.08, 0.36, skyRefl);
-    const float fres = 0.012 + 0.065 * pow(1.0 - ndv, 5.0);
-    const vec3 wetEnv = skyTint * fres * mix(0.35, 1.0, skyRefl);
-    const vec3 H = normalize(toSun + V);
-    const float specSun = pow(saturate(dot(N, H)), 240.0) * 0.24 * sunVis;
-    const vec3 specTint = mix(vec3(1.0), 0.72 + 0.28 * bNorm, 0.38);
-    return diffuseLit + sss + wetEnv * clamp(thick, 0.5, 1.0) + (sunCol * specSun + lampSpec * 0.65) * specTint;
+    const float skyRefl = smoothstep(-0.08, 0.38, R.z);
+    const vec3 envCol = isExt
+        ? (ambSafe * mix(0.08, 0.36, skyRefl))
+        : (directLight * 0.18);
+    const float fresEnv = 0.022 + 0.14 * pow(1.0 - ndv, 5.0);
+    const vec3 wetEnv = envCol * fresEnv;
+    const float specSun = isExt ? (BloodGGX(N, V, toSun, 0.070, 0.025) * sunVis) : 0.0;
+    const vec3 specTint = mix(vec3(1.0), 0.72 + 0.28 * richHue, 0.32);
+    return diffuseLit + sss + bgFilter + wetEnv * clamp(thick, 0.35, 1.0) + (sunCol * specSun + lampSpec * 0.85 * specAtten) * specTint;
 }
 
 mat3 EulerMat(vec3 r) {
@@ -596,6 +798,37 @@ vec3 FilmicCompress(vec3 c) {
     return clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3(0.0), vec3(1.0));
 }
 
+// Dielectric clear rainwater droplet shading (IOR 1.33): subtle background refraction darkening + sky SH Fresnel + GGX sun & lamp glints
+vec3 ShadeWaterSplash(vec3 hitPos, vec3 N, vec3 rayDir, vec3 bgLin, float localSceneLuma, float dropletVar) {
+    const bool isExt = cb.world.w > 0.5;
+    const vec3 toSun = normalize(cb.sunDir.xyz + vec3(0.0, 0.0, 1.0e-5));
+    const vec3 sunCol = cb.sunColor.rgb * cb.sunDir.w;
+    const vec3 shE = cb.skySH[0].rgb + cb.skySH[1].rgb * N.y + cb.skySH[2].rgb * N.z + cb.skySH[3].rgb * N.x;
+    const vec3 skyAmb = cb.ambient.rgb + pow(max(shE, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w;
+    const vec3 ambSafe = max(skyAmb, vec3(0.008, 0.009, 0.011));
+    const float sunVis = isExt ? SampleSunShadow(hitPos, N) : 0.0;
+
+    const vec3 V = -rayDir;
+    const float ndv = saturate(dot(N, V));
+    vec3 lampDiff, lampSss, lampSpec;
+    EvalPointLamps(hitPos, N, V, rayDir, lampDiff, lampSss, lampSpec);
+
+    // Subtle cool rainwater refraction & edge rim visibility over both bright concrete and dark night asphalt
+    const vec3 R = reflect(rayDir, N);
+    const vec3 shR = cb.skySH[0].rgb + cb.skySH[1].rgb * R.y + cb.skySH[2].rgb * R.z + cb.skySH[3].rgb * R.x;
+    const vec3 skyReflCol = isExt
+        ? max(cb.ambient.rgb + pow(max(shR, vec3(0.0)), vec3(cb.gamma.x * 0.5)) * cb.ambient.w, vec3(0.015))
+        : vec3(clamp(localSceneLuma * 2.4 + 0.015, 0.015, 0.8));
+
+    const float fres = 0.04 + 0.88 * pow(1.0 - ndv, 3.6);
+    const float specSun = isExt ? (BloodGGX(N, V, toSun, 0.045, 0.025) * sunVis) : 0.0;
+    const float backGlint = isExt ? (pow(saturate(dot(rayDir, toSun)), 10.0) * sunVis * 0.28) : 0.0;
+    const vec3 foamScatter = (ambSafe * 0.42 + sunCol * (sunVis * 0.22) + lampDiff * 0.35) * mix(0.24, 0.48, dropletVar);
+    const vec3 refracted = bgLin * mix(0.84, 0.94, ndv) + foamScatter * (0.35 + 0.45 * (1.0 - ndv));
+    const vec3 reflected = skyReflCol * (0.65 * fres) + sunCol * (specSun * 1.15 + backGlint) + lampSpec * 1.10;
+    return refracted + reflected;
+}
+
 void main() {
     const ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
     const ivec2 px = cb.viewport.xy + localPx;
@@ -610,6 +843,7 @@ void main() {
     const int geyserCount = runWorld3D ? cb.counts.x : 0;
     const int burstCount = runWorld3D ? cb.counts.y : 0;
     const int gibCount = runWorld3D ? cb.counts2.x : 0;
+    const int splashCount = runWorld3D ? cb.lampCounts.y : 0;
     const float kGravity = -386.0;
 
     if (tid == 0u) {
@@ -617,6 +851,7 @@ void main() {
         s_tileStreakCount = 0u;
         s_tileMistMask = 0u;
         s_tileGibCount = 0u;
+        s_tileSplashMask = 0u;
     }
     barrier();
 
@@ -641,15 +876,15 @@ void main() {
                 const vec3 side0 = normalize(cross(V0, upRef));
                 const vec3 side1 = normalize(cross(V0, side0));
                 if (sub == 1) {
-                    V_stream = V0 * 0.88 + side0 * (vLen * 0.22);
+                    V_stream = V0 * 0.90 + side0 * (vLen * 0.13);
                     baseR *= 0.62;
-                    phase += 1.4;
-                    press *= 0.9;
+                    phase += 1.2;
+                    press *= 0.92;
                 } else {
-                    V_stream = V0 * 0.82 - side0 * (vLen * 0.16) + side1 * (vLen * 0.18);
-                    baseR *= 0.55;
-                    phase += 3.1;
-                    press *= 0.85;
+                    V_stream = V0 * 0.84 - side0 * (vLen * 0.10) + side1 * (vLen * 0.11);
+                    baseR *= 0.54;
+                    phase += 2.8;
+                    press *= 0.86;
                 }
             }
 
@@ -673,7 +908,7 @@ void main() {
                     prevBehind = (prevViewZ > SampleSceneViewZ(cPx0) + 2.0);
                 }
 
-                const float segMaxR = baseR * 2.2 * press + 2.0;
+                const float segMaxR = baseR * 2.8 * press + (sub == 0 ? 11.0 : 5.0);
                 for (int k = 1; k <= 14; k++) {
                     const float s = mix(minS, maxS, float(k) / 14.0);
                     const vec3 pCur = O_jet + V_stream * s + vec3(0.0, 0.0, 0.5 * grav * s * s);
@@ -711,7 +946,7 @@ void main() {
                 }
 
                 if (hitFlag > 0.5 && sub == 0) {
-                    if (SphereOverlapsTile(hitWorldPos, baseR * 0.78 * press + 4.5 * max(press, 0.6), tileMin, tileMax)) {
+                    if (SphereOverlapsTile(hitWorldPos, baseR * 0.78 * press + 16.0 * max(press, 0.6), tileMin, tileMax)) {
                         touchesTile = true;
                     }
                 }
@@ -788,20 +1023,20 @@ void main() {
                         baseThin = 0.64;
                     } else if (szU < 0.93) {
                         const float t = (szU - 0.74) / 0.19;
-                        baseGlobR = mix(0.34, 0.68, t) * sizeBias;
-                        spdScale = mix(0.45, 0.95, rSpd);
-                        trailSec = mix(0.032, 0.052, rTrail);
-                        headMult = mix(0.95, 1.06, t);
-                        stretchAmt = mix(0.36, 0.58, rStretch);
+                        baseGlobR = mix(0.24, 0.46, t) * sizeBias;
+                        spdScale = mix(0.48, 0.98, rSpd);
+                        trailSec = mix(0.036, 0.062, rTrail);
+                        headMult = mix(0.85, 0.95, t);
+                        stretchAmt = mix(0.48, 0.68, rStretch);
                         baseThin = 0.35;
                     } else {
                         const float t = (szU - 0.93) / 0.07;
-                        baseGlobR = mix(0.62, 0.96, t) * sizeBias;
-                        spdScale = mix(0.30, 0.64, rSpd);
-                        trailSec = 0.038;
-                        headMult = 1.02;
-                        stretchAmt = mix(0.22, 0.42, rStretch);
-                        baseThin = 0.10;
+                        baseGlobR = mix(0.42, 0.62, t) * sizeBias;
+                        spdScale = mix(0.35, 0.70, rSpd);
+                        trailSec = 0.048;
+                        headMult = 0.90;
+                        stretchAmt = mix(0.42, 0.62, rStretch);
+                        baseThin = 0.15;
                     }
                 } else {
                     baseGlobR = (0.28 + 0.44 * szU) * sizeBias;
@@ -867,6 +1102,20 @@ void main() {
                 }
             }
         }
+
+        // D. Cooperative Workgroup Footstep Microsplash Tile Culling (16 splashes max)
+        if (int(tid) < splashCount) {
+            const MicroSplashInfo ms = cb.microSplashes[tid];
+            const float age = ms.originAge.w;
+            const float dur = max(ms.meta.x, 0.15);
+            if (age >= 0.0 && age < dur) {
+                const float str = abs(ms.dirPower.w);
+                const float boundR = 16.0 + 36.0 * min(str, 2.2) * (0.4 + 0.6 * saturate(age / dur));
+                if (SphereOverlapsTile(ms.originAge.xyz + vec3(0.0, 0.0, 10.0), boundR, tileMin, tileMax)) {
+                    atomicOr(s_tileSplashMask, 1u << tid);
+                }
+            }
+        }
     }
     barrier();
 
@@ -875,7 +1124,7 @@ void main() {
     const uint hitStreamN = min(s_hitStreamCount, 48u);
     const uint hitStreakN = min(s_tileStreakCount, 64u);
     const uint hitGibN = min(s_tileGibCount, 48u);
-    if ((!runWorld3D || (hitStreamN == 0u && hitStreakN == 0u && s_tileMistMask == 0u && hitGibN == 0u)) &&
+    if ((!runWorld3D || (hitStreamN == 0u && hitStreakN == 0u && s_tileMistMask == 0u && hitGibN == 0u && s_tileSplashMask == 0u)) &&
         lensCount <= 0) {
         return;
     }
@@ -914,7 +1163,11 @@ void main() {
     float bestThick = 1.0;
     float bestEdgeTrans = 0.25;
     float bestVar = 0.5;
-    vec3 bestCol = vec3(0.68, 0.02, 0.015);
+    vec4 bestCol = vec4(0.68, 0.02, 0.015, 0.06);
+
+    float mistAlpha = 0.0;
+    float mistDist = sceneDist;
+    vec4 mistSrcCol = vec4(0.68, 0.02, 0.015, 0.06);
 
     // 1. Multi-Stream Pulsing 3D Arterial Geysers (pure ALU over tile-culled streams)
     for (uint s = 0u; s < hitStreamN; s++) {
@@ -922,13 +1175,14 @@ void main() {
         const int gi = int(sid) / 3;
         const int sub = int(sid) - gi * 3;
         const GeyserInfo g = cb.geysers[gi];
-        const float baseR = (sub == 0) ? g.meta.y : (sub == 1 ? g.meta.y * 0.62 : g.meta.y * 0.55);
+        const float baseR = (sub == 0) ? g.meta.y : (sub == 1 ? g.meta.y * 0.55 : g.meta.y * 0.45);
         const vec4 sMeta = s_streamMeta[s];
         const vec4 sVel = s_streamVel[s];
         const vec4 sHit = s_streamHitPos[s];
         TraceArcFast(g.originAge.xyz, sVel.xyz, g.meta.x, baseR, g.originAge.w, sVel.w, sHit.w,
-                     sub == 0, sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, cb.geyserColor[gi].rgb,
-                     rayDir, bestRayT, bestHitT, bestAlpha, bestN, bestThick, bestEdgeTrans, bestVar, bestCol);
+                     sub == 0, sMeta.x, sMeta.y, sMeta.w, sMeta.z, sHit.xyz, cb.geyserColor[gi],
+                     rayDir, bestRayT, bestHitT, bestAlpha, bestN, bestThick, bestEdgeTrans, bestVar, bestCol,
+                     mistAlpha, mistDist, mistSrcCol);
     }
 
     // 2. 3D Brutal Doom Gib-Explosion Bursts (tile-culled ballistic liquid globs & streaks)
@@ -937,7 +1191,7 @@ void main() {
         const vec4 stEnd = s_stEnd[s];
         const vec4 stVel = s_stVel[s];
         const vec4 stAttr = s_stAttr[s];
-        const vec3 stCol = s_stCol[s].rgb;
+        const vec4 stCol = s_stCol[s];
         const vec3 P_start = stStart.xyz;
         const float chunkR = stStart.w;
         const vec3 P_end = stEnd.xyz;
@@ -1019,9 +1273,6 @@ void main() {
     }
 
     // Brief chunkier dark impact puff (tested only for bursts touching this tile)
-    float mistAlpha = 0.0;
-    float mistDist = sceneDist;
-    vec3 mistSrcCol = vec3(0.68, 0.02, 0.015);
     if (s_tileMistMask != 0u) {
         for (int i = 0; i < burstCount; i++) {
             if ((s_tileMistMask & (1u << uint(i))) == 0u) continue;
@@ -1042,7 +1293,7 @@ void main() {
                     if (mCov > mistAlpha) {
                         mistAlpha = mCov;
                         mistDist = tMid;
-                        mistSrcCol = b.color.rgb;
+                        mistSrcCol = b.color;
                     }
                 }
             }
@@ -1099,7 +1350,7 @@ void main() {
                                     const float chordTr = sqrt(max(1.0 - td2 / max(trR * trR, 1.0e-4), 0.0));
                                     bestEdgeTrans = saturate(0.42 + (1.0 - chordTr) * 0.58);
                                     bestVar = Hash11(seedAbs + ftr * 19.3);
-                                    bestCol = gc.color.rgb;
+                                    bestCol = gc.color;
                                 }
                             }
                         }
@@ -1143,24 +1394,129 @@ void main() {
         bestGibCol = gc.color.rgb;
     }
 
-    if (bestAlpha <= 0.01 && mistAlpha <= 0.01 && bestGibAlpha <= 0.01 && lensCount <= 0) return;
+    // 2C. Footstep & Jump-Landing Microsplashes (tile-culled: clear water puddles & wet blood pools)
+    float waterAlpha = 0.0;
+    float waterRayT = sceneDist;
+    vec3  waterN = vec3(0.0, 0.0, 1.0);
+    float waterVar = 0.5;
+    if (s_tileSplashMask != 0u) {
+        uint spMask = s_tileSplashMask;
+        while (spMask != 0u) {
+            const int sIdx = findLSB(spMask);
+            spMask &= (spMask - 1u);
+            const MicroSplashInfo ms = cb.microSplashes[sIdx];
+            const float age = ms.originAge.w;
+            const float dur = max(ms.meta.x, 0.15);
+            const float life = saturate(age / dur);
+            const bool isWater = ms.dirPower.w > 0.0;
+            const float str = abs(ms.dirPower.w);
+            const float spdMult = ms.dirPower.z;
+            const float seed = ms.meta.y;
+            const float radialMode = ms.meta.z; // 0 = directional footstep kick, 1 = 360 jump-landing crown
+            const float fadeEnv = smoothstep(0.0, 0.08, life) * (1.0 - smoothstep(0.55, 1.0, life));
+            const int nDrops = radialMode > 0.5 ? 18 : 12;
+
+            for (int k = 0; k < nDrops; k++) {
+                const float fk = float(k);
+                const float h0 = Hash11(seed + fk * 13.7 + 1.1);
+                const float h1 = Hash11(seed + fk * 29.3 + 4.7);
+                const float h2 = Hash11(seed + fk * 47.9 + 9.3);
+                const float h3 = Hash11(seed + fk * 61.1 + 2.3);
+
+                // Radial crown angle around boot + forward travel bias on walking/running steps
+                const float ang = (fk + (h0 - 0.5) * 0.75) * (6.2831853 / float(nDrops)) + seed * 0.37;
+                const vec2 crownDir = vec2(cos(ang), sin(ang));
+                const vec2 fwdBias = ms.dirPower.xy * (1.0 - radialMode * 0.75) * (0.45 + 0.55 * h1);
+                const vec2 horizDir = crownDir * mix(0.55, 1.0, radialMode) + fwdBias;
+                const float hSpd = mix(24.0, 68.0, h1) * spdMult * mix(0.85, 1.30, radialMode);
+                const float upSpd = mix(46.0, 118.0, h2) * spdMult * mix(0.85, 1.25, radialMode);
+                const vec3 vel0 = vec3(horizDir * hSpd, upSpd);
+
+                const vec3 startOff = vec3(crownDir * mix(2.2, 5.8, h0), 1.5);
+                const vec3 pHead = ms.originAge.xyz + startOff + vel0 * age + vec3(0.0, 0.0, 0.5 * kGravity * age * age);
+                if (pHead.z < ms.originAge.z - 2.5) continue;
+
+                const float trailDt = min(age, mix(0.016, 0.032, h3));
+                const float ageT = age - trailDt;
+                const vec3 pTail = ms.originAge.xyz + startOff + vel0 * ageT + vec3(0.0, 0.0, 0.5 * kGravity * ageT * ageT);
+
+                float d2, tHit, segU;
+                vec3 segDiff;
+                RaySegmentDist(cb.world.xyz, rayDir, pTail, pHead, d2, tHit, segDiff, segU);
+
+                const float maxTestT = isWater ? waterRayT : bestRayT;
+                if (tHit > 4.0 && tHit < maxTestT) {
+                    const float baseR = mix(0.24, 0.62, pow(h3, 1.2)) * clamp(str, 0.5, 1.8) * mix(1.0, 0.42, life);
+                    const float taper = mix(0.32, 1.0, segU);
+                    const float effR = min(baseR * taper, tHit * 0.015);
+                    if (effR > 0.04 && d2 < effR * effR) {
+                        const float cov = (1.0 - smoothstep(effR * 0.55, effR, sqrt(d2))) * fadeEnv * smoothstep(5.0, 14.0, tHit);
+                        if (cov > 0.02) {
+                            if (isWater) {
+                                const float wCov = cov * mix(0.62, 0.92, h2);
+                                if (wCov > waterAlpha || tHit < waterRayT) {
+                                    waterAlpha = max(waterAlpha, wCov);
+                                    if (tHit < waterRayT) {
+                                        waterRayT = tHit;
+                                        waterN = SphereNormal(segDiff, rayDir, effR);
+                                        waterVar = h3;
+                                    }
+                                }
+                            } else {
+                                if (cov > 0.5) bestRayT = tHit;
+                                const bool takeS = (tHit < bestHitT && cov > 0.35) || bestAlpha < 0.02 || (cov > bestAlpha && tHit <= bestHitT + 2.0);
+                                bestAlpha = max(bestAlpha, cov);
+                                if (takeS) {
+                                    bestHitT = min(bestHitT, tHit);
+                                    bestN = SphereNormal(segDiff, rayDir, effR);
+                                    bestThick = 0.65;
+                                    bestEdgeTrans = 0.45;
+                                    bestVar = h3;
+                                    bestCol = ms.color;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (bestAlpha <= 0.01 && mistAlpha <= 0.01 && bestGibAlpha <= 0.01 && waterAlpha <= 0.01 && lensCount <= 0) return;
 
     vec4 scene = imageLoad(i_scene, px);
     vec3 sLin = cb.gamma.z > 0.5 ? max(scene.rgb, vec3(0.0)) : pow(max(scene.rgb, vec3(0.0)), vec3(cb.gamma.x));
 
+    // Estimate local post-RT scene brightness around this pixel (used indoors so jets match RT-shadowed dark rooms!)
+    float localSceneLuma = luma(sLin);
+    if (cb.world.w < 0.5 && (bestAlpha > 0.01 || mistAlpha > 0.01)) {
+        const ivec2 vpMin = cb.viewport.xy;
+        const ivec2 vpMax = cb.viewport.xy + cb.viewport.zw - ivec2(1);
+        const vec3 s0 = imageLoad(i_scene, clamp(px + ivec2(-18, -14), vpMin, vpMax)).rgb;
+        const vec3 s1 = imageLoad(i_scene, clamp(px + ivec2( 18, -14), vpMin, vpMax)).rgb;
+        const vec3 s2 = imageLoad(i_scene, clamp(px + ivec2(-18,  14), vpMin, vpMax)).rgb;
+        const vec3 s3 = imageLoad(i_scene, clamp(px + ivec2( 18,  14), vpMin, vpMax)).rgb;
+        const vec3 l0 = cb.gamma.z > 0.5 ? max(s0, vec3(0.0)) : pow(max(s0, vec3(0.0)), vec3(cb.gamma.x));
+        const vec3 l1 = cb.gamma.z > 0.5 ? max(s1, vec3(0.0)) : pow(max(s1, vec3(0.0)), vec3(cb.gamma.x));
+        const vec3 l2 = cb.gamma.z > 0.5 ? max(s2, vec3(0.0)) : pow(max(s2, vec3(0.0)), vec3(cb.gamma.x));
+        const vec3 l3 = cb.gamma.z > 0.5 ? max(s3, vec3(0.0)) : pow(max(s3, vec3(0.0)), vec3(cb.gamma.x));
+        localSceneLuma = 0.20 * (localSceneLuma + luma(l0) + luma(l1) + luma(l2) + luma(l3));
+    }
+
     // Composite blood mist behind 3D gore streaks
     if (mistAlpha > 0.01) {
         const float mFade = (1.0 - smoothstep(fadeStart, fadeEnd, mistDist)) * saturate(cb.params.x);
-        const vec3 mCol = clamp(mistSrcCol, vec3(0.005), vec3(1.0));
-        const vec3 bNormM = clamp(mCol / max(max(mCol.r, max(mCol.g, mCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-        const vec3 bDeepM = pow(bNormM, vec3(1.15));
-        const vec3 bCalM  = mix(bDeepM, bNormM, 0.35);
-        const vec3 mistCol = mix(vec3(0.0008), vec3(bMovie ? 0.065 : 0.050), bCalM);
+        const vec3 decalM = DecalAlbedo(mistSrcCol);
+        const float maxM = max(max(decalM.r, max(decalM.g, decalM.b)), 1.0e-5);
+        const vec3 richM = pow(clamp(decalM / maxM, vec3(0.0), vec3(1.0)), vec3(2.55));
+        const vec3 mistCol = richM * mix(0.048, clamp(maxM, 0.015, 0.25), 0.55);
         const vec3 mistW = cb.world.xyz + rayDir * mistDist;
         const float mistVis = SampleSunShadow(mistW, vec3(0.0, 0.0, 1.0));
         vec3 mistLampDiff, mistLampSss, mistLampSpec;
         EvalPointLamps(mistW, vec3(0.0, 0.0, 1.0), -rayDir, rayDir, mistLampDiff, mistLampSss, mistLampSpec);
-        const vec3 ambScale = max(cb.ambient.rgb + cb.sunColor.rgb * (0.28 * mistVis) + mistLampSss * 0.45, vec3(0.005));
+        vec3 ambScale = cb.world.w > 0.5
+            ? max(cb.ambient.rgb + cb.sunColor.rgb * (0.45 * mistVis) + mistLampSss * 0.45, vec3(0.004))
+            : vec3(clamp(localSceneLuma * 4.2 + 0.005, 0.006, 1.5));
         vec3 mistLit = mistCol * ambScale;
         mistLit = ApplySceneFog(mistLit, mistW, mistDist, rayDir, mistVis);
         mistLit = cb.counts2.z > 0 ? FilmicCompress(mistLit) : ApplySceneExposure(mistLit);
@@ -1175,11 +1531,25 @@ void main() {
         const float aJet = saturate(bestAlpha * distFade * solidStr);
         if (aJet > 0.01) {
             const vec3 jetW = cb.world.xyz + rayDir * shadeT;
-            vec3 jetLin = ShadeBloodLiquid(jetW, bestN, rayDir, bestThick, bestEdgeTrans, bestVar, bestCol, bMovie);
+            vec3 jetLin = ShadeBloodLiquid(jetW, bestN, rayDir, bestThick, bestEdgeTrans, bestVar, bestCol, sLin, localSceneLuma, bMovie);
             const float jetFogVis = cb.fogWind.w > 0.001 ? SampleSunShadow(jetW, bestN) : 1.0;
             jetLin = ApplySceneFog(jetLin, jetW, shadeT, rayDir, jetFogVis);
             jetLin = cb.counts2.z > 0 ? FilmicCompress(jetLin) : ApplySceneExposure(jetLin);
             sLin = mix(sLin, jetLin, aJet);
+        }
+    }
+
+    // Composite clear water puddle microsplash droplets (dielectric IOR 1.33, lit by sun, sky & lamps)
+    if (waterAlpha > 0.01) {
+        const float distFadeW = 1.0 - smoothstep(fadeStart, fadeEnd, waterRayT);
+        const float aW = saturate(waterAlpha * distFadeW);
+        if (aW > 0.01) {
+            const vec3 wPos = cb.world.xyz + rayDir * waterRayT;
+            vec3 wLin = ShadeWaterSplash(wPos, waterN, rayDir, sLin, localSceneLuma, waterVar);
+            const float wFogVis = cb.fogWind.w > 0.001 ? SampleSunShadow(wPos, waterN) : 1.0;
+            wLin = ApplySceneFog(wLin, wPos, waterRayT, rayDir, wFogVis);
+            wLin = cb.counts2.z > 0 ? FilmicCompress(wLin) : ApplySceneExposure(wLin);
+            sLin = mix(sLin, wLin, aW);
         }
     }
 
@@ -1343,16 +1713,16 @@ void main() {
             const float op = smoothstep(0.04, 0.22, beadThick) * smoothstep(0.0, 0.25, cb.params.x);
             const vec3 bCol = clamp(beadCol, vec3(0.005), vec3(1.0));
             const vec3 bNorm = clamp(bCol / max(max(bCol.r, max(bCol.g, bCol.b)), 1.0e-4), vec3(0.005), vec3(1.0));
-            const vec3 bDeepL = pow(bNorm, vec3(1.15));
-            const vec3 beadSigma = mix(vec3(42.0), vec3(5.5), pow(bNorm, vec3(0.65)));
-            const vec3 beer = exp(-beadSigma * (beadThick * 2.5));
-            const vec3 lensLight = clamp(cb.ambient.rgb + cb.sunColor.rgb * cb.sunDir.w * 0.45, vec3(0.045), vec3(1.15));
-            const vec3 deepLens = mix(vec3(0.0008), vec3(bMovie ? 0.068 : 0.052), mix(bDeepL, bNorm, 0.35)) * lensLight;
+            const vec3 bRichL = pow(bNorm, vec3(2.4));
+            const vec3 beadSigma = mix(vec3(26.0), vec3(2.2), pow(bRichL, vec3(0.60)));
+            const vec3 beer = exp(-beadSigma * (beadThick * 1.45));
+            const vec3 lensLight = clamp(cb.ambient.rgb + cb.sunColor.rgb * cb.sunDir.w * 0.55 + vec3(luma(sLin) * 0.45), vec3(0.03), vec3(1.4));
+            const vec3 deepLens = bRichL * (bMovie ? 0.12 : 0.095) * lensLight;
             const float lightLum = max(lensLight.r, max(lensLight.g, lensLight.b));
-            const float rimSpec = pow(saturate(dot(normalize(vec3(beadGrad, 0.65)), normalize(vec3(-0.4, -0.6, 0.7)))), 110.0) * 0.28 * lightLum * (1.0 - beadAge * 0.7);
-            const vec3 rimTint = mix(vec3(1.0), 0.75 + 0.25 * bNorm, 0.35);
-            const vec3 dropCol = sLin * beer * 0.20 + deepLens * (1.0 - beer) + rimTint * rimSpec;
-            sLin = mix(sLin, dropCol, op * 0.98);
+            const float rimSpec = pow(saturate(dot(normalize(vec3(beadGrad, 0.65)), normalize(vec3(-0.4, -0.6, 0.7)))), 140.0) * 0.16 * lightLum * (1.0 - beadAge * 0.7);
+            const vec3 rimTint = mix(vec3(1.0), 0.72 + 0.28 * bRichL, 0.35);
+            const vec3 dropCol = sLin * beer * 0.52 + deepLens * (1.0 - beer) + rimTint * rimSpec;
+            sLin = mix(sLin, dropCol, op * 0.94);
         }
     }
 

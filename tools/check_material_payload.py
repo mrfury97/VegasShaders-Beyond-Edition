@@ -103,9 +103,9 @@ def check_bindings_and_guards() -> None:
         (
             "BloodApply",
             "src/core/BloodFluid.h",
-            r"\{\s*1,\s*9,\s*NVR_EXT_BIND_STORAGE_IMAGE,\s*9,.*i_payload",
+            r"\{\s*1,\s*10,\s*NVR_EXT_BIND_STORAGE_IMAGE,\s*10,.*i_payload",
             "src/hlsl/NewVegas/Compute/BloodApply.comp",
-            r"layout\(set\s*=\s*1,\s*binding\s*=\s*9,\s*rgba8\)\s*uniform\s+image2D\s+i_payload\b",
+            r"layout\(set\s*=\s*1,\s*binding\s*=\s*10,\s*rgba8\)\s*uniform\s+image2D\s+i_payload\b",
             r"pc\.pad0",
         ),
         (

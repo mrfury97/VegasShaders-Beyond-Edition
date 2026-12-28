@@ -1,0 +1,26 @@
+[_Shaders.Lightning.Main]
+ReplaceWeatherFlash = true          # UNOFFICIAL (2026-12-21), live: suppresses the weather mod's flat full-sky lightning flash while keeping its native thunder audio active.
+SyncToWeatherThunder = true         # UNOFFICIAL (2026-12-21), live: triggers a synced primary lightning strike whenever the weather mod fires a thunder/flash event.
+RainTransitionStart = 0.05          # [0.0-0.5] UNOFFICIAL (2026-12-21), live: weather transition percentage into rain at which distant approach plumes and far strikes begin activating.
+Frequency = 1.0                     # [0.0-3.0] UNOFFICIAL (2026-12-21), live: overall ambient lightning strike and cloud-plume rate during rain and storms.
+PlumeChance = 0.40                  # [0.0-1.0] UNOFFICIAL (2026-12-21), live: share of events that stay as intra-cloud sheet-lightning plumes without forming a ground bolt.
+MultiStrikeChance = 0.30            # [0.0-1.0] UNOFFICIAL (2026-12-21), live: chance to spawn simultaneous plume+strike combos or double/triple horizon strike volleys.
+Branching = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: density and spread of forked secondary lightning branches.
+RestrikeChance = 0.75               # [0.0-1.0] UNOFFICIAL (2026-12-21), live: probability of multi-flicker restrikes re-illuminating the main ionized trunk after the initial return stroke.
+NearWeight = 0.45                   # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of close strikes (~180-550 m, intense flash; set to 0 to disable near strikes).
+MidWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of mid-distance strikes (~550 m - 2.2 km).
+FarWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of distant horizon strikes (~2.2 - 6.5 km).
+BoltBrightness = 1.5                # [0.0-4.0] UNOFFICIAL (2026-12-21), live: HDR brightness multiplier for lightning bolt plasma cores and coronas.
+BoltThickness = 1.0                 # [0.3-3.0] UNOFFICIAL (2026-12-21), live: angular width multiplier for bolt trunks and branches.
+CloudGlowStrength = 1.4             # [0.0-4.0] UNOFFICIAL (2026-12-21), live: intensity of volumetric cloud-deck illumination around bolt origins and intra-cloud plumes.
+CloudGlowRadius = 1.0               # [0.3-3.0] UNOFFICIAL (2026-12-21), live: spread radius of the illuminated cloud plume halo.
+GroundPoolStrength = 1.35           # [0.0-4.0] UNOFFICIAL (2026-12-21), live: strength of the localized RDR2-style illuminated terrain/hill patch beneath each strike or plume.
+WorldFlashStrength = 0.85           # [0.0-3.0] UNOFFICIAL (2026-12-21), live: strength of directional cool-white lightning flash across facing terrain, buildings, and wet surfaces.
+ColorR = 0.78                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: red tint of the lightning plasma corona and atmospheric glow.
+ColorG = 0.88                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: green tint of the lightning plasma corona and atmospheric glow.
+ColorB = 1.00                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: blue tint of the lightning plasma corona and atmospheric glow.
+ForceActive = false                 # UNOFFICIAL (2026-12-21), live: allows storm lightning to fire in any exterior weather for live tuning and preview.
+TestTrigger = 0                     # [0-5] UNOFFICIAL (2026-12-21), live, test only: 1 mid strike, 2 cloud plume, 3 plume+strike combo, 4 triple volley, 5 near strike.
+
+[_Shaders.Lightning.Status]
+Enabled = false                     # UNOFFICIAL (2026-12-21), live, Under Development: RDR2-inspired 3D volumetric storm lightning with branched cloud-to-ground strikes, intra-cloud plumes, behind-ridge depth occlusion, and localized terrain illumination.

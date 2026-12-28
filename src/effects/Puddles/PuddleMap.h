@@ -80,6 +80,73 @@ namespace PuddleMap {
 		DxvkCompute::Drop(Pipeline);
 	}
 
+	// 2026-11-12 diagnostic + 2026-12-25 CPU puddle cache helper: IEEE 754 binary16 -> float
+	inline float Half(unsigned short h) {
+		const unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 0x1F, man = h & 0x3FF;
+		float v = exp == 0 ? std::ldexp((float)man, -24) : exp == 31 ? 65504.0f : std::ldexp((float)(man | 0x400), (int)exp - 25);
+		return sign ? -v : v;
+	}
+
+	// UNOFFICIAL 2026-12-25 Footstep puddle ripples (ring buffer of 8 expanding concentric ripples read by DeferredWetness.hlsl c20..c27)
+	inline constexpr int kMaxStepRipples = 8;
+	struct StepRipple {
+		float  x = 0.0f, y = 0.0f;
+		double bornAt = -1e9;
+		float  strength = 0.0f;
+	};
+	inline StepRipple StepRipples[kMaxStepRipples] = {};
+	inline int StepRippleCursor = 0;
+	inline double RippleClock = -1.0;
+
+	inline void ResetStepRipples() {
+		for (int i = 0; i < kMaxStepRipples; i++) { StepRipples[i] = {}; }
+		StepRippleCursor = 0;
+	}
+
+	inline void PushStepRipple(float wx, float wy, double now, float strength) {
+		if (strength <= 0.01f) return;
+		RippleClock = now;
+		StepRipple& r = StepRipples[StepRippleCursor];
+		StepRippleCursor = (StepRippleCursor + 1) % kMaxStepRipples;
+		r.x = wx;
+		r.y = wy;
+		r.bornAt = now;
+		r.strength = std::clamp(strength, 0.0f, 2.5f);
+	}
+
+	inline void FillStepRipples(float out[kMaxStepRipples][4], double fallbackNow) {
+		const double now = (RippleClock >= 0.0) ? RippleClock : fallbackNow;
+		for (int i = 0; i < kMaxStepRipples; i++) {
+			const StepRipple& r = StepRipples[i];
+			const double age = now - r.bornAt;
+			if (r.strength > 0.01f && age > 0.0 && age < 1.35) {
+				out[i][0] = r.x;
+				out[i][1] = r.y;
+				out[i][2] = (float)age;
+				out[i][3] = r.strength;
+			} else {
+				out[i][0] = out[i][1] = out[i][2] = out[i][3] = 0.0f;
+			}
+		}
+	}
+
+	// UNOFFICIAL 2026-12-25 Zero-stall double-buffered 64x64 async puddle crop around the player (256x256 world units at 4u/texel)
+	// Gives CPU exact standing-water + roof-cover + basin-concavity matching PuddleMap.comp 1:1 with zero GPU pipeline flush.
+	inline constexpr UINT kCropDim = 64;
+	inline IDirect3DDevice9* CropDevice = nullptr;
+	inline IDirect3DTexture9* CropTex[2] = {};
+	inline IDirect3DSurface9* CropRT[2] = {};
+	inline IDirect3DSurface9* CropSys[2] = {};
+	inline bool  CropPending[2] = { false, false };
+	inline float CropOriginX[2] = {};
+	inline float CropOriginY[2] = {};
+	inline float CropBuiltZ[2] = {};
+	inline int   CropWriteIdx = 0;
+	inline UINT  CropLastFrame = 0;
+	inline bool  CpuValid = false;
+	inline float CpuOriginX = 0.0f, CpuOriginY = 0.0f, CpuBuiltZ = 0.0f;
+	inline float CpuPatch[kCropDim * kCropDim * 4] = {};
+
 	inline void ResetState() {
 		HasData = false;
 		Near = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -88,17 +155,159 @@ namespace PuddleMap {
 		BuiltCameraZ = 0.0f;
 		BuiltInvSize = -1.0f;
 		BuiltQuality = -1.0f;
+		CpuValid = false;
+		CropPending[0] = CropPending[1] = false;
+		ResetStepRipples();
+	}
+
+	inline void ReleaseCrop() {
+		for (int i = 0; i < 2; i++) {
+			if (CropSys[i]) { CropSys[i]->Release(); CropSys[i] = nullptr; }
+			if (CropRT[i])  { CropRT[i]->Release();  CropRT[i] = nullptr; }
+			if (CropTex[i]) { CropTex[i]->Release(); CropTex[i] = nullptr; }
+			CropPending[i] = false;
+		}
+		CropDevice = nullptr;
+		CpuValid = false;
+	}
+
+	inline float CpuFract(float x) { return x - floorf(x); }
+	inline float CpuPuddleHash(float px, float py) {
+		float x = CpuFract(px * 0.1031f);
+		float y = CpuFract(py * 0.1030f);
+		float z = CpuFract(7.13f * 0.0973f);
+		const float d = x * (y + 33.33f) + y * (x + 33.33f) + z * (z + 33.33f);
+		x += d; y += d; z += d;
+		return CpuFract((x + y) * z);
+	}
+	inline float CpuPuddleNoise(float px, float py) {
+		const float ix = floorf(px), iy = floorf(py);
+		const float fx = px - ix, fy = py - iy;
+		const float ux = fx * fx * (3.0f - 2.0f * fx);
+		const float uy = fy * fy * (3.0f - 2.0f * fy);
+		const float a = CpuPuddleHash(ix, iy);
+		const float b = CpuPuddleHash(ix + 1.0f, iy);
+		const float c = CpuPuddleHash(ix, iy + 1.0f);
+		const float d = CpuPuddleHash(ix + 1.0f, iy + 1.0f);
+		return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+	}
+
+	// Called once per ~4 frames while puddles are active to keep CpuPatch fresh around (centerX, centerY) with zero stall
+	inline void UpdateCpuCache(IDirect3DDevice9* device, float centerX, float centerY) {
+		if (!MapMode || Failed || !HasData || !Surface || !device) return;
+		if (CropDevice && CropDevice != device) ReleaseCrop();
+		const UINT frame = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0u;
+		if (CropLastFrame != 0u && (frame - CropLastFrame) < 4u) return;
+		CropLastFrame = frame;
+
+		if (!CropRT[0]) {
+			bool ok = true;
+			for (int i = 0; i < 2; i++) {
+				if (FAILED(device->CreateTexture(kCropDim, kCropDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &CropTex[i], nullptr)) ||
+					FAILED(CropTex[i]->GetSurfaceLevel(0, &CropRT[i])) ||
+					FAILED(device->CreateOffscreenPlainSurface(kCropDim, kCropDim, D3DFMT_A16B16G16R16F, D3DPOOL_SYSTEMMEM, &CropSys[i], nullptr))) {
+					ok = false;
+					break;
+				}
+			}
+			if (!ok) { ReleaseCrop(); return; }
+			CropDevice = device;
+		}
+
+		// 1. Harvest the PREVIOUS slot (submitted >= 4 frames ago, non-blocking -> zero flush)
+		const int readIdx = 1 - CropWriteIdx;
+		if (CropPending[readIdx]) {
+			D3DLOCKED_RECT lock = {};
+			const HRESULT lockHr = CropSys[readIdx]->LockRect(&lock, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
+			if (SUCCEEDED(lockHr)) {
+				for (UINT y = 0; y < kCropDim; y++) {
+					const unsigned short* src = (const unsigned short*)((const char*)lock.pBits + y * lock.Pitch);
+					float* dst = CpuPatch + y * kCropDim * 4;
+					for (UINT x = 0; x < kCropDim * 4; x++) dst[x] = Half(src[x]);
+				}
+				CropSys[readIdx]->UnlockRect();
+				CpuOriginX = CropOriginX[readIdx];
+				CpuOriginY = CropOriginY[readIdx];
+				CpuBuiltZ  = CropBuiltZ[readIdx];
+				CpuValid = true;
+				CropPending[readIdx] = false;
+			} else if (lockHr != D3DERR_WASSTILLDRAWING) {
+				CropPending[readIdx] = false;
+			}
+		}
+
+		// 2. Submit a tiny 64x64 crop around (centerX, centerY) from the near cascade into CropWriteIdx
+		const int halfC = (int)(kCropDim / 2);
+		int tx0 = (int)floorf((centerX - Built[0][0]) / kTexel[0]) - halfC;
+		int ty0 = (int)floorf((centerY - Built[0][1]) / kTexel[0]) - halfC;
+		tx0 = std::clamp(tx0, 0, (int)kSize - (int)kCropDim);
+		ty0 = std::clamp(ty0, 0, (int)kSize - (int)kCropDim);
+		RECT srcRect = { tx0, ty0, tx0 + (LONG)kCropDim, ty0 + (LONG)kCropDim };
+		if (SUCCEEDED(device->StretchRect(Surface, &srcRect, CropRT[CropWriteIdx], nullptr, D3DTEXF_POINT)) &&
+			SUCCEEDED(device->GetRenderTargetData(CropRT[CropWriteIdx], CropSys[CropWriteIdx]))) {
+			CropOriginX[CropWriteIdx] = Built[0][0] + (float)tx0 * kTexel[0];
+			CropOriginY[CropWriteIdx] = Built[0][1] + (float)ty0 * kTexel[0];
+			CropBuiltZ[CropWriteIdx]  = BuiltCameraZ;
+			CropPending[CropWriteIdx] = true;
+			CropWriteIdx ^= 1;
+		}
+	}
+
+	// Evaluates standing puddle water (0..1) at world (wx, wy, wz) matching Wetness.hlsl + PuddleMap.comp.
+	inline float SampleStandingWater(float wx, float wy, float wz, float level, float coverage, float edgeSoftness, float invSize, float quality) {
+		if (level <= 0.001f || coverage <= 0.001f || quality < 0.5f) return 0.0f;
+		float field = 0.0f, wander = 0.5f, basin = 0.0f, open = 1.0f;
+		bool usedMap = false;
+		if (CpuValid) {
+			const float fx = (wx - CpuOriginX) / kTexel[0] - 0.5f;
+			const float fy = (wy - CpuOriginY) / kTexel[0] - 0.5f;
+			if (fx >= 0.0f && fy >= 0.0f && fx <= (float)(kCropDim - 1) && fy <= (float)(kCropDim - 1)) {
+				const int x0 = std::clamp((int)floorf(fx), 0, (int)kCropDim - 2);
+				const int y0 = std::clamp((int)floorf(fy), 0, (int)kCropDim - 2);
+				const float tx = std::clamp(fx - (float)x0, 0.0f, 1.0f);
+				const float ty = std::clamp(fy - (float)y0, 0.0f, 1.0f);
+				const float* p00 = CpuPatch + (y0 * kCropDim + x0) * 4;
+				const float* p10 = p00 + 4;
+				const float* p01 = p00 + kCropDim * 4;
+				const float* p11 = p01 + 4;
+				auto bilerp = [&](int ch) {
+					const float a = p00[ch] + (p10[ch] - p00[ch]) * tx;
+					const float b = p01[ch] + (p11[ch] - p01[ch]) * tx;
+					return a + (b - a) * ty;
+				};
+				field = bilerp(0);
+				const float topRel = bilerp(1);
+				wander = bilerp(2);
+				basin = bilerp(3);
+				const float occ = std::clamp(((wz + 2.0f) - (topRel + CpuBuiltZ)) / 16.0f + 0.5f, 0.0f, 1.0f);
+				open = std::clamp(occ * 2.0f, 0.0f, 1.0f);
+				usedMap = true;
+			}
+		}
+		if (!usedMap) {
+			const float px = wx * invSize, py = wy * invSize;
+			const float wx0 = CpuPuddleNoise(px * 1.45f + 3.7f, py * 1.45f + 9.1f) * 2.0f - 1.0f;
+			const float wy0 = CpuPuddleNoise(px * 1.45f + 19.3f, py * 1.45f + 5.4f) * 2.0f - 1.0f;
+			const float pwx = px + wx0 * 0.36f, pwy = py + wy0 * 0.36f;
+			float n = CpuPuddleNoise(pwx, pwy) * 0.52f
+				+ CpuPuddleNoise(pwx * 2.17f + 17.7f, pwy * 2.17f + 8.3f) * 0.30f
+				+ CpuPuddleNoise(pwx * 4.93f + 41.3f, pwy * 4.93f + 27.1f) * 0.18f;
+			if (quality > 2.5f) n = n * 0.88f + CpuPuddleNoise(pwx * 10.3f + 63.1f, pwy * 10.3f + 11.9f) * 0.12f;
+			const float st = std::clamp((n - 0.18f) / 0.64f, 0.0f, 1.0f);
+			field = st * st * (3.0f - 2.0f * st);
+			wander = CpuPuddleNoise(pwx * 3.7f + 5.1f, pwy * 3.7f + 14.2f) * 0.65f
+				+ CpuPuddleNoise(pwx * 8.9f + 29.4f, pwy * 8.9f + 3.8f) * 0.35f;
+		}
+		const float t = 1.0f - level * coverage;
+		const float soft = (std::max)(edgeSoftness, 1e-3f) * (0.5f + wander);
+		const float shore = std::clamp(((field + basin) - t) / soft, 0.0f, 1.0f);
+		return shore * shore * (3.0f - 2.0f * shore) * open;
 	}
 
 	// 2026-11-12 diagnostic: the frame after the first build, the near cascade's texels round the camera are read back once and logged
 	// (field, top height relative to the build's camera z, wander), with the camera's own height: what the map holds, in numbers.
 	inline UINT ReadbackAfter = 0;
 	inline bool ReadbackDone = false;
-	inline float Half(unsigned short h) {
-		const unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 0x1F, man = h & 0x3FF;
-		float v = exp == 0 ? std::ldexp((float)man, -24) : exp == 31 ? 65504.0f : std::ldexp((float)(man | 0x400), (int)exp - 25);
-		return sign ? -v : v;
-	}
 	inline void Readback() {
 		ReadbackDone = true;
 		IDirect3DDevice9* device = TheRenderManager->device;

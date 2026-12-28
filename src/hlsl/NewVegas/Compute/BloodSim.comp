@@ -32,8 +32,8 @@ layout(set = 2, binding = 0, std140) uniform SimUBO {
     vec4 simParams2;  // x = pinStrength, y = heightScale, z = activeCount, w = emitterCount
     vec4 simParams3;  // x = wakeCount, y = bMovieMode, z = 0, w = 0
     PatchInfo patches[64];
-    Emitter emitters[48];
-    Wake wakes[8];
+    Emitter emitters[96];
+    Wake wakes[16];
 } cb;
 
 float Hash21(ivec2 p) {
@@ -53,25 +53,28 @@ float ValueNoise2(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// Deterministic floor micro-roughness in world space so wetting fronts break into organic lobes/fingers
+// Deterministic isotropic multi-octave floor micro-roughness in world space (rotated octaves prevent axis-aligned streaks)
 float MicroRough(vec2 worldXY) {
-    float n0 = ValueNoise2(worldXY * 0.11);
-    float n1 = ValueNoise2(worldXY * 0.31 + vec2(17.3, 41.7));
-    return n0 * 0.65 + n1 * 0.35;
+    const mat2 rot1 = mat2(0.80, -0.60, 0.60, 0.80);
+    const mat2 rot2 = mat2(-0.52, -0.85, 0.85, -0.52);
+    float n0 = ValueNoise2(worldXY * 0.085);
+    float n1 = ValueNoise2((rot1 * worldXY) * 0.21 + vec2(17.3, 41.7));
+    float n2 = ValueNoise2((rot2 * worldXY) * 0.43 + vec2(53.1, 11.9));
+    return n0 * 0.52 + n1 * 0.31 + n2 * 0.17;
 }
 
-// Strictly antisymmetric flux F(p -> q): ComputeEdge(p, q, dir) == -ComputeEdge(q, p, -dir)
+// Strictly antisymmetric 8-neighbor isotropic flux F(p -> q): ComputeEdge(p, q, dir, distScale) == -ComputeEdge(q, p, -dir, distScale)
 void ComputeEdge(
     vec4 fp, vec4 gp, vec2 wp,
     vec4 fq, vec4 gq, vec2 wq,
-    vec2 dir,
+    vec2 dir, float distScale,
     out float outFlux, out float outAgeDonor
 ) {
     const float hScale = cb.simParams2.y;
     const float Hp = gp.r + fp.r * hScale;
     const float Hq = gq.r + fq.r * hScale;
-    // Small viscous inertia term from average flow velocity projected along edge (amplified for wakes & smears)
-    const float velAdv = dot(0.5 * (fp.ba + fq.ba), dir) * 0.085;
+    // Small viscous inertia term from average flow velocity projected along unit edge direction
+    const float velAdv = dot(0.5 * (fp.ba + fq.ba), dir) * (0.085 / distScale);
     const float dH = (Hp - Hq) + velAdv;
 
     const bool pDonor = dH >= 0.0;
@@ -88,17 +91,26 @@ void ComputeEdge(
         return;
     }
 
-    // Wall & sharp step-up barrier: blood dams cleanly against curbs/walls instead of climbing them
-    if (gR.b < 0.52 || (gR.r - gD.r) > 3.2) {
+    // Smooth confidence-weighted wall & step-up barrier: dams cleanly against real curbs/walls while preventing
+    // low-confidence gib/corpse occlusion edges in the ground heightfield from creating razor-straight triangular dams.
+    const float minConf = min(gD.g, gR.g);
+    const float confW = smoothstep(0.45, 0.90, minConf);
+    const float wallPass = smoothstep(0.38, 0.62, gR.b);
+    const float stepLo = mix(4.5, 2.2, confW);
+    const float stepHi = mix(8.5, 4.8, confW);
+    const float stepPass = 1.0 - smoothstep(stepLo, stepHi, gR.r - gD.r);
+    const float barrier = wallPass * stepPass;
+    if (barrier <= 1.0e-4) {
         outFlux = 0.0;
         return;
     }
 
-    // Capillary contact-angle pinning on dry floor + deterministic micro-roughness lobes
+    // Isotropic slope (dH / edgeLength) + capillary contact-angle pinning on dry floor
+    const float slope = abs(dH) * distScale;
     const float dryR = 1.0 - smoothstep(0.0, 0.055, fR.r);
-    const float pinThresh = cb.simParams2.x * dryR * (0.35 + 1.30 * MicroRough(wR));
-    const float effDH = min(max(abs(dH) - pinThresh, 0.0), 6.0);
-    if (effDH <= 1.0e-6) {
+    const float pinThresh = cb.simParams2.x * dryR * (0.30 + 1.40 * MicroRough(wR));
+    const float effSlope = min(max(slope - pinThresh, 0.0), 6.0);
+    if (effSlope <= 1.0e-6) {
         outFlux = 0.0;
         return;
     }
@@ -109,9 +121,10 @@ void ComputeEdge(
     const float thinFilm = (hD * hD) / (hD * hD + 0.015);
     const float mobility = cb.simParams.y * fluidity * thinFilm / max(cb.simParams.z, 0.15);
 
-    // Strictly below 2D 5-point stability (4 * 0.11 = 0.44 < 0.50) and pairwise equilibrium -> eliminates checkerboarding
-    const float maxEquil = 0.22 * effDH / max(hScale, 0.25);
-    const float mag = min(effDH * mobility * cb.simParams.x, min(0.11 * hD, maxEquil));
+    // Strictly below 2D 9-point stability (4*0.062 + 4*0.0438 = 0.423 < 0.50) -> isotropic & checkerboard-free
+    const float maxFrac = 0.062 * distScale;
+    const float maxEquil = 0.125 * effSlope / max(hScale, 0.25);
+    const float mag = min(effSlope * mobility * cb.simParams.x * distScale, min(maxFrac * hD, maxEquil)) * barrier;
     outFlux = pDonor ? mag : -mag;
 }
 
@@ -125,78 +138,116 @@ void main() {
 
     const PatchInfo p = cb.patches[activeIdx];
     const int slot = int(p.meta.w + 0.5);
-    const ivec2 base = ivec2((slot & 7) * 128, (slot >> 3) * 128);
+    const ivec2 base = ivec2((slot & 15) * 128, (slot >> 4) * 128);
     const ivec2 ac = base + ivec2(tx, ty);
 
     const float ts = p.origin.w;
-    const vec2 wC = p.origin.xy + (vec2(tx, ty) + 0.5) * ts;
-    const vec2 wL = p.origin.xy + (vec2(max(tx - 1, 0), ty) + 0.5) * ts;
-    const vec2 wR = p.origin.xy + (vec2(min(tx + 1, 127), ty) + 0.5) * ts;
-    const vec2 wD = p.origin.xy + (vec2(tx, max(ty - 1, 0)) + 0.5) * ts;
-    const vec2 wU = p.origin.xy + (vec2(tx, min(ty + 1, 127)) + 0.5) * ts;
+    const int xm = max(tx - 1, 0), xp = min(tx + 1, 127);
+    const int ym = max(ty - 1, 0), yp = min(ty + 1, 127);
+    const vec2 wC  = p.origin.xy + (vec2(tx, ty) + 0.5) * ts;
+    const vec2 wL  = p.origin.xy + (vec2(xm, ty) + 0.5) * ts;
+    const vec2 wR  = p.origin.xy + (vec2(xp, ty) + 0.5) * ts;
+    const vec2 wD  = p.origin.xy + (vec2(tx, ym) + 0.5) * ts;
+    const vec2 wU  = p.origin.xy + (vec2(tx, yp) + 0.5) * ts;
+    const vec2 wDL = p.origin.xy + (vec2(xm, ym) + 0.5) * ts;
+    const vec2 wDR = p.origin.xy + (vec2(xp, ym) + 0.5) * ts;
+    const vec2 wUL = p.origin.xy + (vec2(xm, yp) + 0.5) * ts;
+    const vec2 wUR = p.origin.xy + (vec2(xp, yp) + 0.5) * ts;
 
-    const ivec2 acL = base + ivec2(max(tx - 1, 0), ty);
-    const ivec2 acR = base + ivec2(min(tx + 1, 127), ty);
-    const ivec2 acD = base + ivec2(tx, max(ty - 1, 0));
-    const ivec2 acU = base + ivec2(tx, min(ty + 1, 127));
+    const ivec2 acL  = base + ivec2(xm, ty);
+    const ivec2 acR  = base + ivec2(xp, ty);
+    const ivec2 acD  = base + ivec2(tx, ym);
+    const ivec2 acU  = base + ivec2(tx, yp);
+    const ivec2 acDL = base + ivec2(xm, ym);
+    const ivec2 acDR = base + ivec2(xp, ym);
+    const ivec2 acUL = base + ivec2(xm, yp);
+    const ivec2 acUR = base + ivec2(xp, yp);
 
     vec4 gC = imageLoad(i_groundIn, ac);
-    const vec4 gL = imageLoad(i_groundIn, acL);
-    const vec4 gR = imageLoad(i_groundIn, acR);
-    const vec4 gD = imageLoad(i_groundIn, acD);
-    const vec4 gU = imageLoad(i_groundIn, acU);
+    const vec4 gL  = imageLoad(i_groundIn, acL);
+    const vec4 gR  = imageLoad(i_groundIn, acR);
+    const vec4 gD  = imageLoad(i_groundIn, acD);
+    const vec4 gU  = imageLoad(i_groundIn, acU);
+    const vec4 gDL = imageLoad(i_groundIn, acDL);
+    const vec4 gDR = imageLoad(i_groundIn, acDR);
+    const vec4 gUL = imageLoad(i_groundIn, acUL);
+    const vec4 gUR = imageLoad(i_groundIn, acUR);
 
-    // Confidence-weighted harmonic ground inpainting + gentle bilateral micro-smoothing on captured ground
+    // 8-neighbor confidence-weighted harmonic ground inpainting + isotropic bilateral micro-smoothing
     if (gC.g < 0.95) {
-        const float w0 = max(gL.g, 0.0) * (gL.b > 0.55 ? 1.0 : 0.15);
-        const float w1 = max(gR.g, 0.0) * (gR.b > 0.55 ? 1.0 : 0.15);
-        const float w2 = max(gD.g, 0.0) * (gD.b > 0.55 ? 1.0 : 0.15);
-        const float w3 = max(gU.g, 0.0) * (gU.b > 0.55 ? 1.0 : 0.15);
-        const float wSum = w0 + w1 + w2 + w3;
-        const float maxConf = max(max(gL.g, gR.g), max(gD.g, gU.g));
+        const float w0 = max(gL.g,  0.0) * (gL.b  > 0.55 ? 1.0 : 0.15);
+        const float w1 = max(gR.g,  0.0) * (gR.b  > 0.55 ? 1.0 : 0.15);
+        const float w2 = max(gD.g,  0.0) * (gD.b  > 0.55 ? 1.0 : 0.15);
+        const float w3 = max(gU.g,  0.0) * (gU.b  > 0.55 ? 1.0 : 0.15);
+        const float w4 = max(gDL.g, 0.0) * (gDL.b > 0.55 ? 0.707 : 0.106);
+        const float w5 = max(gDR.g, 0.0) * (gDR.b > 0.55 ? 0.707 : 0.106);
+        const float w6 = max(gUL.g, 0.0) * (gUL.b > 0.55 ? 0.707 : 0.106);
+        const float w7 = max(gUR.g, 0.0) * (gUR.b > 0.55 ? 0.707 : 0.106);
+        const float wSum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
+        const float maxConf = max(max(max(gL.g, gR.g), max(gD.g, gU.g)), max(max(gDL.g, gDR.g), max(gUL.g, gUR.g)));
         if (wSum > 1.0e-4 && maxConf > gC.g) {
-            const float avgZ = (gL.r * w0 + gR.r * w1 + gD.r * w2 + gU.r * w3) / wSum;
-            const float avgNz = (gL.b * w0 + gR.b * w1 + gD.b * w2 + gU.b * w3) / wSum;
-            gC.r = mix(gC.r, avgZ, 0.45);
-            gC.b = mix(gC.b, avgNz, 0.45);
-            gC.g = min(0.88, max(gC.g, maxConf * 0.96));
+            const float avgZ  = (gL.r*w0 + gR.r*w1 + gD.r*w2 + gU.r*w3 + gDL.r*w4 + gDR.r*w5 + gUL.r*w6 + gUR.r*w7) / wSum;
+            const float avgNz = (gL.b*w0 + gR.b*w1 + gD.b*w2 + gU.b*w3 + gDL.b*w4 + gDR.b*w5 + gUL.b*w6 + gUR.b*w7) / wSum;
+            gC.r = mix(gC.r, avgZ, 0.55);
+            gC.b = mix(gC.b, avgNz, 0.55);
+            gC.g = min(0.90, max(gC.g, maxConf * 0.96));
         }
-    } else if (gC.b > 0.60) {
-        const float bw0 = (gL.g > 0.70 && gL.b > 0.60 && abs(gL.r - gC.r) < 2.2) ? 1.0 : 0.0;
-        const float bw1 = (gR.g > 0.70 && gR.b > 0.60 && abs(gR.r - gC.r) < 2.2) ? 1.0 : 0.0;
-        const float bw2 = (gD.g > 0.70 && gD.b > 0.60 && abs(gD.r - gC.r) < 2.2) ? 1.0 : 0.0;
-        const float bw3 = (gU.g > 0.70 && gU.b > 0.60 && abs(gU.r - gC.r) < 2.2) ? 1.0 : 0.0;
-        const float bwSum = bw0 + bw1 + bw2 + bw3;
+    } else if (gC.b > 0.58) {
+        const float bw0 = (gL.g  > 0.70 && gL.b  > 0.58 && abs(gL.r  - gC.r) < 2.5) ? 1.0   : 0.0;
+        const float bw1 = (gR.g  > 0.70 && gR.b  > 0.58 && abs(gR.r  - gC.r) < 2.5) ? 1.0   : 0.0;
+        const float bw2 = (gD.g  > 0.70 && gD.b  > 0.58 && abs(gD.r  - gC.r) < 2.5) ? 1.0   : 0.0;
+        const float bw3 = (gU.g  > 0.70 && gU.b  > 0.58 && abs(gU.r  - gC.r) < 2.5) ? 1.0   : 0.0;
+        const float bw4 = (gDL.g > 0.70 && gDL.b > 0.58 && abs(gDL.r - gC.r) < 3.2) ? 0.707 : 0.0;
+        const float bw5 = (gDR.g > 0.70 && gDR.b > 0.58 && abs(gDR.r - gC.r) < 3.2) ? 0.707 : 0.0;
+        const float bw6 = (gUL.g > 0.70 && gUL.b > 0.58 && abs(gUL.r - gC.r) < 3.2) ? 0.707 : 0.0;
+        const float bw7 = (gUR.g > 0.70 && gUR.b > 0.58 && abs(gUR.r - gC.r) < 3.2) ? 0.707 : 0.0;
+        const float bwSum = bw0 + bw1 + bw2 + bw3 + bw4 + bw5 + bw6 + bw7;
         if (bwSum > 0.5) {
-            const float smoothZ = (gL.r * bw0 + gR.r * bw1 + gD.r * bw2 + gU.r * bw3) / bwSum;
-            gC.r = mix(gC.r, smoothZ, 0.12);
+            const float smoothZ = (gL.r*bw0 + gR.r*bw1 + gD.r*bw2 + gU.r*bw3 + gDL.r*bw4 + gDR.r*bw5 + gUL.r*bw6 + gUR.r*bw7) / bwSum;
+            gC.r = mix(gC.r, smoothZ, 0.20);
         }
     }
     imageStore(i_groundOut, ac, gC);
 
-    const vec4 fC = imageLoad(i_fluidIn, ac);
-    const vec4 fL = imageLoad(i_fluidIn, acL);
-    const vec4 fR = imageLoad(i_fluidIn, acR);
-    const vec4 fD = imageLoad(i_fluidIn, acD);
-    const vec4 fU = imageLoad(i_fluidIn, acU);
+    const vec4 fC  = imageLoad(i_fluidIn, ac);
+    const vec4 fL  = imageLoad(i_fluidIn, acL);
+    const vec4 fR  = imageLoad(i_fluidIn, acR);
+    const vec4 fD  = imageLoad(i_fluidIn, acD);
+    const vec4 fU  = imageLoad(i_fluidIn, acU);
+    const vec4 fDL = imageLoad(i_fluidIn, acDL);
+    const vec4 fDR = imageLoad(i_fluidIn, acDR);
+    const vec4 fUL = imageLoad(i_fluidIn, acUL);
+    const vec4 fUR = imageLoad(i_fluidIn, acUR);
 
     float fluxL = 0.0, fluxR = 0.0, fluxD = 0.0, fluxU = 0.0;
+    float fluxDL = 0.0, fluxDR = 0.0, fluxUL = 0.0, fluxUR = 0.0;
     float ageL = 0.0, ageR = 0.0, ageD = 0.0, ageU = 0.0;
+    float ageDL = 0.0, ageDR = 0.0, ageUL = 0.0, ageUR = 0.0;
 
-    if (tx > 0)   ComputeEdge(fC, gC, wC, fL, gL, wL, vec2(-1.0,  0.0), fluxL, ageL);
-    if (tx < 127) ComputeEdge(fC, gC, wC, fR, gR, wR, vec2( 1.0,  0.0), fluxR, ageR);
-    if (ty > 0)   ComputeEdge(fC, gC, wC, fD, gD, wD, vec2( 0.0, -1.0), fluxD, ageD);
-    if (ty < 127) ComputeEdge(fC, gC, wC, fU, gU, wU, vec2( 0.0,  1.0), fluxU, ageU);
+    const float kInvSqrt2 = 0.70710678;
+    if (tx > 0)              ComputeEdge(fC, gC, wC, fL,  gL,  wL,  vec2(-1.0,  0.0), 1.0,       fluxL,  ageL);
+    if (tx < 127)            ComputeEdge(fC, gC, wC, fR,  gR,  wR,  vec2( 1.0,  0.0), 1.0,       fluxR,  ageR);
+    if (ty > 0)              ComputeEdge(fC, gC, wC, fD,  gD,  wD,  vec2( 0.0, -1.0), 1.0,       fluxD,  ageD);
+    if (ty < 127)            ComputeEdge(fC, gC, wC, fU,  gU,  wU,  vec2( 0.0,  1.0), 1.0,       fluxU,  ageU);
+    if (tx > 0   && ty > 0)  ComputeEdge(fC, gC, wC, fDL, gDL, wDL, vec2(-kInvSqrt2, -kInvSqrt2), kInvSqrt2, fluxDL, ageDL);
+    if (tx < 127 && ty > 0)  ComputeEdge(fC, gC, wC, fDR, gDR, wDR, vec2( kInvSqrt2, -kInvSqrt2), kInvSqrt2, fluxDR, ageDR);
+    if (tx > 0   && ty < 127)ComputeEdge(fC, gC, wC, fUL, gUL, wUL, vec2(-kInvSqrt2,  kInvSqrt2), kInvSqrt2, fluxUL, ageUL);
+    if (tx < 127 && ty < 127)ComputeEdge(fC, gC, wC, fUR, gUR, wUR, vec2( kInvSqrt2,  kInvSqrt2), kInvSqrt2, fluxUR, ageUR);
 
     // Positive flux means fluid leaves C; negative means fluid enters C
-    const float netFlux = -(fluxL + fluxR + fluxD + fluxU);
+    const float netFlux = -(fluxL + fluxR + fluxD + fluxU + fluxDL + fluxDR + fluxUL + fluxUR);
 
     // Incoming mass & age from donors
-    const float inL = max(-fluxL, 0.0);
-    const float inR = max(-fluxR, 0.0);
-    const float inD = max(-fluxD, 0.0);
-    const float inU = max(-fluxU, 0.0);
-    const float totalOut = max(fluxL, 0.0) + max(fluxR, 0.0) + max(fluxD, 0.0) + max(fluxU, 0.0);
+    const float inL  = max(-fluxL,  0.0);
+    const float inR  = max(-fluxR,  0.0);
+    const float inD  = max(-fluxD,  0.0);
+    const float inU  = max(-fluxU,  0.0);
+    const float inDL = max(-fluxDL, 0.0);
+    const float inDR = max(-fluxDR, 0.0);
+    const float inUL = max(-fluxUL, 0.0);
+    const float inUR = max(-fluxUR, 0.0);
+    const float totalOut = max(fluxL, 0.0) + max(fluxR, 0.0) + max(fluxD, 0.0) + max(fluxU, 0.0) +
+                           max(fluxDL, 0.0) + max(fluxDR, 0.0) + max(fluxUL, 0.0) + max(fluxUR, 0.0);
 
     // Emitter injection (torso, moving drag smear, dismembered stumps, and geyser splash landings)
     float deposit = 0.0;
@@ -244,23 +295,38 @@ void main() {
     }
 
     float hNew = max(fC.r + netFlux + deposit, 0.0);
-    // Soft rim absorption at outer 2 texels so blood never builds a square box wall
-    if (tx <= 1 || tx >= 126 || ty <= 1 || ty >= 126) {
-        hNew *= exp(-4.0 * cb.simParams.x);
+    // UNOFFICIAL 2026-12-25: Noise-warped circular radial rim absorption replaces square box edge damping so spreading
+    // pools terminate in soft organic lobes and can NEVER hit a 90-degree straight square tile corner!
+    const float radFromCenter = length(vec2(float(tx) - 63.5, float(ty) - 63.5));
+    const float radNoise = (MicroRough(wC * 0.14) - 0.5) * 11.0 + (MicroRough(wC * 0.35) - 0.5) * 5.0;
+    const float edgeClearance = (60.5 - radFromCenter) + radNoise;
+    if (edgeClearance < 11.0) {
+        const float rimT = clamp(edgeClearance / 11.0, 0.0, 1.0);
+        const float rimDamp = mix(14.0, 0.40, rimT * rimT);
+        hNew *= exp(-rimDamp * cb.simParams.x);
     }
 
     // Mass-conserving age blend (new deposits arrive at age 0.0)
+    // cb.simParams3.z > 0.5 = RewetAll one-shot reset; cb.simParams.w <= 0.5 = DryTime 0 (never dry).
     const float hRemain = max(fC.r - totalOut, 0.0);
-    const float ageMass = hRemain * fC.g + inL * ageL + inR * ageR + inD * ageD + inU * ageU;
+    const float ageMass = hRemain * fC.g + inL * ageL + inR * ageR + inD * ageD + inU * ageU +
+                          inDL * ageDL + inDR * ageDR + inUL * ageUL + inUR * ageUR;
     float ageNew = 0.0;
     if (hNew > 1.0e-5) {
-        const float ageMix = clamp(ageMass / hNew, 0.0, 1.0);
-        const float dryRate = (1.0 / max(cb.simParams.w, 10.0)) * mix(2.3, 0.72, saturate(hNew * 1.5));
-        ageNew = saturate(ageMix + dryRate * cb.simParams.x);
+        if (cb.simParams3.z > 0.5) {
+            ageNew = 0.0;
+        } else {
+            const float ageMix = clamp(ageMass / hNew, 0.0, 1.0);
+            const float dryRate = (cb.simParams.w <= 0.5)
+                ? 0.0
+                : (1.0 / max(cb.simParams.w, 5.0)) * mix(1.15, 0.75, saturate(hNew * 45.0));
+            ageNew = saturate(ageMix + dryRate * cb.simParams.x);
+        }
     }
 
-    // Damped flow velocity for smear directional persistence & footstep wakes
-    const vec2 flowDir = vec2(fluxR - fluxL, fluxU - fluxD);
+    // Isotropic 8-neighbor damped flow velocity for smear directional persistence & footstep wakes
+    const vec2 flowDir = vec2(fluxR - fluxL, fluxU - fluxD) +
+                         kInvSqrt2 * vec2((fluxDR + fluxUR) - (fluxDL + fluxUL), (fluxUL + fluxUR) - (fluxDL + fluxDR));
     vec2 vNew = fC.ba * exp(-6.0 * cb.simParams.x) + flowDir * 1.6 + addVel * min(cb.simParams.x * 12.0, 1.0) + wakeVel * min(cb.simParams.x * 18.0, 1.0);
     const float vLen = length(vNew);
     if (vLen > 34.0) vNew *= 34.0 / vLen;

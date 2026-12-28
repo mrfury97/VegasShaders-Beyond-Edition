@@ -15,6 +15,11 @@ public:
 		float	Roughness, Darkening, EdgeSoftness, SlopeStart, SlopeFull, Cavity, WetRing;
 		float	Ripples;	// (2026-11-18: Streaks, StreakWidth, StreakSpeed removed with the wall streaks)
 		float	Mirror;		// 2026-11-26 [0-1] mirror puddles: standing water mirrors sharp like WetRoughness
+		float	TracedReflections;		// UNOFFICIAL 2026-12-19 [0-2] full-res hybrid traced puddle & wet-road reflections (screen-space neon + RT/cubemap)
+		float	TracedReflectionsDay;	// UNOFFICIAL 2026-12-22 [-1..2] daytime TracedReflections (-1 = follow TracedReflections)
+		float	TracedReflectionsNight;	// UNOFFICIAL 2026-12-22 [-1..2] nighttime TracedReflections (-1 = follow TracedReflections)
+		float	TracedBounce;		// UNOFFICIAL 2026-12-19 [0-3] multi-ray depth-occluded traced wet bounce light (RTGI-style neon GI on wet ground)
+		float	BounceRadius;		// UNOFFICIAL 2026-12-19 [200-4000] trace reach for wet bounce light & reflections (game units)
 		bool	ReflectionPuddles;
 		bool	ObjectPuddles;	// false: standing water and soaked rims on the land only
 		float	LevelOverride;	// -1 off
@@ -36,6 +41,7 @@ public:
 
 	bool	Active() const;			// on, outdoors, and water standing or the debug view
 	bool	ReflectionsWanted() const;	// the Vulkan reflection passes should mirror standing water
+	float	EffectiveTracedReflections() const;	// UNOFFICIAL 2026-12-22 smooth day/night TracedReflections strength
 	void	ReflectionData(D3DXVECTOR4& puddle, D3DXVECTOR4& puddle2) const;	// Reflections.glsl's cb.puddle / puddle2 (zero: off)
 
 	void	ResetState() { Level = 0.0f; Rain = 0.0f; LastHours = -1.0; Constants.Data.x = 0.0f; }

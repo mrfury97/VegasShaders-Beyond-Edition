@@ -9,6 +9,7 @@ static_assert(sizeof(Actor) == 0x1B4, "Actor");
 static_assert(offsetof(Actor, magicTarget) == 0x94, "Actor::magicTarget");
 static_assert(offsetof(Actor, avOwner) == 0xA4, "Actor::avOwner");
 static_assert(offsetof(Actor, lifeState) == 0x108, "Actor::lifeState");
+static_assert(offsetof(Actor, criticalStage) == 0x10C, "Actor::criticalStage");
 static_assert(offsetof(Actor, inWater) == 0x14C, "Actor::inWater");
 static_assert(sizeof(ActorValuesOwner) == 0x4, "ActorValuesOwner");
 static_assert(sizeof(BGSTerrainManager) == 0x1, "BGSTerrainManager");

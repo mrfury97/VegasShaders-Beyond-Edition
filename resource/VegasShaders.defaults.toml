@@ -1819,6 +1819,16 @@ Speed = 3.0 # [0.0-10.0] Multiplier for the rain speed.
 VerticalScale = 1.6 # [0.1-5.0] Vertical UV tiling for raindrops/streaks (lower stretches longer streaks; higher makes shorter droplets).
 SkipHiddenLayers = true              # UNOFFICIAL: skips the rain layers that lie behind walls and ground (they add nothing): same picture, less work. Off = as before.
 ForceRain = false                    # UNOFFICIAL TEST AID (2026-10-25), live: the rain effects act as if it rained outdoors in any weather (FalloutNV.esm has no rainy weather; the DLCs and weather mods do), like Snow's ForceSnow. Leave off for play.
+WorldSpace = true                    # UNOFFICIAL (2026-12-20) World-space volumetric rain: false = legacy camera-centered cylindrical layers. true = true 3D world-space rain streaks anchored in the world (you walk through the rain, look straight up with radial convergence, wind-slanted trajectories, roof/tree occlusion, flashlight beam illumination, and surface impact micro-splashes). Live.
+WorldDensity = 1.0                   # [0.0-1.5] (WorldSpace) Raindrop density (controls both near hero streaks and distant rain curtains). Live.
+WorldOpacity = 0.52                  # [0.0-2.0] (WorldSpace) Visibility / optical density of the world-space rain streaks. Live.
+WorldDropSize = 1.0                  # [0.3-3.0] (WorldSpace) Thickness of falling rain streaks (with energy-conserving sub-pixel anti-aliasing). Live.
+WorldStreakLength = 1.0              # [0.3-3.0] (WorldSpace) Motion-blur streak length along each drop's 3D velocity vector. Live.
+WorldSpeed = 1.0                     # [0.2-3.0] (WorldSpace) Fall speed multiplier (~720 units/s = 10.3 m/s terminal velocity at 1.0). Live.
+WorldDistance = 1800.0               # [400.0-3200.0] (WorldSpace) Maximum draw distance in game units (~25 m default; blends near hero streaks into distant rain curtains). Live.
+WorldWind = 1.0                      # [0.0-3.0] (WorldSpace) Wind slant strength driven live by the game's weather wind direction and speed. 0 = straight down. Live.
+WorldRefraction = 1.0                # [0.0-2.5] (WorldSpace) Optical lens refraction and neon/bloom backlight catching inside falling drops. Live.
+WorldSplashes = 0.55                 # [0.0-2.0] (WorldSpace) Surface impact micro-spray splashes on upward-facing exposed surfaces (0 = off). Live.
 
 [_Shaders.Precipitations.Status]
 Enabled = true                       # Rain effect that is blocked by objects above and refracts light.
@@ -2635,6 +2645,32 @@ ReflectionDebug = 0                    # UNOFFICIAL [0-2]: checking only. 1: in 
 [_Shaders.VolumetricClouds.Status]
 Enabled = false                        # UNOFFICIAL, EXPERIMENTAL (2026-10-11): real 3D clouds high above the ground, lit by the sun and the sky, moving with the wind and following the weather, in place of the game's flat cloud pictures. About 1 ms at 2560x1440 on a GTX 1070. Exteriors only.
 
+[_Shaders.Lightning.Main]
+ReplaceWeatherFlash = true          # UNOFFICIAL (2026-12-21), live: suppresses the weather mod's flat full-sky lightning flash while keeping its native thunder audio active.
+SyncToWeatherThunder = true         # UNOFFICIAL (2026-12-21), live: triggers a synced primary lightning strike whenever the weather mod fires a thunder/flash event.
+RainTransitionStart = 0.05          # [0.0-0.5] UNOFFICIAL (2026-12-21), live: weather transition percentage into rain at which distant approach plumes and far strikes begin activating.
+Frequency = 1.0                     # [0.0-3.0] UNOFFICIAL (2026-12-21), live: overall ambient lightning strike and cloud-plume rate during rain and storms.
+PlumeChance = 0.40                  # [0.0-1.0] UNOFFICIAL (2026-12-21), live: share of events that stay as intra-cloud sheet-lightning plumes without forming a ground bolt.
+MultiStrikeChance = 0.30            # [0.0-1.0] UNOFFICIAL (2026-12-21), live: chance to spawn simultaneous plume+strike combos or double/triple horizon strike volleys.
+Branching = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: density and spread of forked secondary lightning branches.
+RestrikeChance = 0.75               # [0.0-1.0] UNOFFICIAL (2026-12-21), live: probability of multi-flicker restrikes re-illuminating the main ionized trunk after the initial return stroke.
+NearWeight = 0.45                   # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of close strikes (~180-550 m, intense flash; set to 0 to disable near strikes).
+MidWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of mid-distance strikes (~550 m - 2.2 km).
+FarWeight = 1.0                     # [0.0-2.0] UNOFFICIAL (2026-12-21), live: relative probability of distant horizon strikes (~2.2 - 6.5 km).
+BoltBrightness = 1.5                # [0.0-4.0] UNOFFICIAL (2026-12-21), live: HDR brightness multiplier for lightning bolt plasma cores and coronas.
+BoltThickness = 1.0                 # [0.3-3.0] UNOFFICIAL (2026-12-21), live: angular width multiplier for bolt trunks and branches.
+CloudGlowStrength = 1.4             # [0.0-4.0] UNOFFICIAL (2026-12-21), live: intensity of volumetric cloud-deck illumination around bolt origins and intra-cloud plumes.
+CloudGlowRadius = 1.0               # [0.3-3.0] UNOFFICIAL (2026-12-21), live: spread radius of the illuminated cloud plume halo.
+GroundPoolStrength = 1.35           # [0.0-4.0] UNOFFICIAL (2026-12-21), live: strength of the localized RDR2-style illuminated terrain/hill patch beneath each strike or plume.
+WorldFlashStrength = 0.85           # [0.0-3.0] UNOFFICIAL (2026-12-21), live: strength of directional cool-white lightning flash across facing terrain, buildings, and wet surfaces.
+ColorR = 0.78                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: red tint of the lightning plasma corona and atmospheric glow.
+ColorG = 0.88                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: green tint of the lightning plasma corona and atmospheric glow.
+ColorB = 1.00                       # [0.0-1.0] UNOFFICIAL (2026-12-21), live: blue tint of the lightning plasma corona and atmospheric glow.
+ForceActive = false                 # UNOFFICIAL (2026-12-21), live: allows storm lightning to fire in any exterior weather for live tuning and preview.
+TestTrigger = 0                     # [0-5] UNOFFICIAL (2026-12-21), live, test only: 1 mid strike, 2 cloud plume, 3 plume+strike combo, 4 triple volley, 5 near strike.
+
+[_Shaders.Lightning.Status]
+Enabled = false                     # UNOFFICIAL (2026-12-21), live, Under Development: RDR2-inspired 3D volumetric storm lightning with branched cloud-to-ground strikes, intra-cloud plumes, behind-ridge depth occlusion, and localized terrain illumination.
 [_Shaders.Bodycam.Main]
 FreeViewRestore = true               # UNOFFICIAL BUG FIX (2026-11-02), live: WideView remembers your field of view only while you are not aiming or in a menu, so switching Bodycam off gives back your own FOV. false = as before (switched on while aiming, the zoomed FOV stayed after switching it off).
 Fisheye = 0.45                         # UNOFFICIAL [0-1]: how much the wide lens bends straight lines outward towards the edges. Main = by day; Night and Interiors have their own value of every setting here (all but TextSize).
@@ -2831,10 +2867,15 @@ Enabled = false                        # Blood on the first-person weapon and gl
 [_Shaders.BloodFluid.Main]
 BMovieMode = false                   # UNOFFICIAL (2026-11-28), live: Grindhouse / B-Movie mode — cranked arterial geyser pressure, punchier crimson, sprawling mirror-wet pools, bigger wall blasts, and longer-lasting bloody bootprints.
 Strength = 1.0                       # [0.0-1.5] UNOFFICIAL (2026-11-28), live: overall blood opacity and surface wetting multiplier.
+BrightnessExterior = 0.7             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness OUTDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker. Outdoors the sun lights pools far more than lamps do indoors, so this starts lower.
+BrightnessInterior = 1.0             # [0.0-4.0] UNOFFICIAL (2026-12-09), live: blood colour brightness INDOORS; 1 = the vanilla blood decal as it reads on screen, lower = darker.
+SheenExterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools OUTDOORS (a gleam as you look along the pool, plus a glint in the sun); 0 = matte. Geysers, gibs and mist stay matte.
+SheenInterior = 1.0                  # [0.0-4.0] UNOFFICIAL (2026-12-09), live: the wet sheen on blood pools INDOORS (a gleam from the lamps' light as you look along the pool); 0 = matte.
+Reflectivity = 1.0                   # [0.0-2.0] UNOFFICIAL (2026-12-15), live: real water/puddle-like reflections on fresh wet blood via GBufferV2 + Reflections (0 = matte, 1 = glossy wet liquid, 2 = mirror-wet boost). Fades smoothly as blood dries.
 PoolVolume = 1.0                     # [0.2-3.0] UNOFFICIAL (2026-11-28), live: scales how much blood spills from fallen corpses and severed limbs.
 SpreadSpeed = 1.0                    # [0.2-3.0] UNOFFICIAL (2026-11-28), live: controls how quickly fresh blood creeps downhill and settles.
 Viscosity = 1.0                      # [0.3-3.0] UNOFFICIAL (2026-11-28), live: higher values make blood thicker, slower, and more clumpy.
-DryTime = 90.0                       # [15.0-300.0] UNOFFICIAL (2026-11-28), live: seconds for fresh wet arterial blood to coagulate and dry.
+DryTime = 180.0                      # [0.0-1200.0] UNOFFICIAL (2026-12-15), live: seconds for fresh wet arterial blood to coagulate and dry (higher = dries slower; 0 = stays wet permanently). Updates existing blood live.
 Meniscus = 1.0                       # [0.0-2.5] UNOFFICIAL (2026-11-28), live: raised glossy meniscus rim normal highlight around pooling edges.
 DragSmears = true                    # UNOFFICIAL (2026-11-28), live: leaves wet blood drag streaks along the ground while a ragdoll slides or tumbles.
 DismemberBoost = 1.6                 # [0.0-4.0] UNOFFICIAL (2026-11-28), live: multiplier for arterial spurts from dismembered limb stumps.
@@ -3461,6 +3502,11 @@ Cavity = 1.993                      # [0.0-2.0] How strongly the ground's own re
 WetRing = 0.12                      # [0.0-0.5] Width of the soaked, darker, glossy rim round each puddle (it wanders along the shore).
 Ripples = 2.0                       # [0.0-2.0] Strength of the rain ripples on the puddles.
 Mirror = 0.0                        # [0.0-1.0] PBR puddle reflection boost: 0 = true physical water Fresnel (IOR 1.33, F0 = 0.02: transparent looking straight down so wet mud and pebbles show through, mirroring sky and buildings at grazing angles). Above 0 adds an angle-biased grazing boost for a wetter stylised street look without turning top-down water into opaque chrome.
+TracedReflections = 1.0             # [0.0-2.0] UNOFFICIAL, live: full-resolution hybrid traced reflections on puddles, soaked rims and rain-wet pavement (merges full-res screen-space neon/scene trace with RT and 3D world cubemap, with organic rain-ripple breakup and stretched wet-road sheen). 0 = legacy reflections only.
+TracedReflectionsDay = -1.0         # [-1.0-2.0] UNOFFICIAL, live: daytime strength for TracedReflections (-1 = follow TracedReflections). Keep lower in daylight so puddles do not blow out while boosting night light reflections.
+TracedReflectionsNight = -1.0       # [-1.0-2.0] UNOFFICIAL, live: nighttime strength for TracedReflections (-1 = follow TracedReflections). Raise at night for stronger neon, streetlamp, and wet-road trace glow without over-brightening daytime puddles.
+TracedBounce = 1.0                  # [0.0-3.0] UNOFFICIAL, live: multi-ray depth-occluded traced wet bounce light (RTGI-style colored indirect radiance from neon signs, marquees, lamps and walls onto wet streets, sidewalks and puddle rims, with 3D world cubemap off-screen fill and real contact shadows). 0 = off.
+BounceRadius = 1400.0               # [200.0-4000.0] UNOFFICIAL, live: trace reach in game units for TracedBounce and TracedReflections on wet ground.
 MapMode = true                      # Restart. The large-scale puddle terms (the field, the rim wander, the rain cover) in a world-space map built on the NVR DXVK extension (Compute\PuddleMap), so every surface gets the full puddles (no lean or dry fallbacks; 7-layer land gets its rain cover; its seventh layer's normal map is then flat). Without the extension: the in-shader path.
 ObjectPuddles = true                # Standing water and soaked rims on objects too (road pieces, concrete slabs, rocks). Off: only the land gets puddles; objects keep the rain's dampness and wall streaks. Characters and the first-person model never get them.
 ReflectionPuddles = true            # The reflection passes ([Shaders.Reflections], Vulkan: screen-space and ray-traced) mirror the puddles too, also after the rain.

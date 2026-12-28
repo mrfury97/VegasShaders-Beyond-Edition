@@ -54,6 +54,7 @@ float4 DW_Ctrl  : register(c6);	// x 1 = the linear view z of this frame (Deferr
 float4 DW_Fog   : register(c7);	// rgb the fog colour the records lerped with (stored curve), w 1 = the game's fog is drawn
 float4 TESR_TerrainData      : register(c10);	// (Includes/Terrain.hlsl) w ambient scale
 float4 TESR_TerrainExtraData : register(c11);	// y saturation (the land's ambient takes the graded albedo)
+float4 DW_StepRipples[8]     : register(c20);	// UNOFFICIAL 2026-12-25 xy = world foot pos, z = age (s, <=0 off), w = strength
 #define DD TESR_DeferredDepthFrame
 
 // The copies the pass reads (bound by DeferredWetness::Apply, not by name: it writes the targets they are copies of) and the G-buffer's
@@ -103,6 +104,36 @@ float4 main(PS_IN IN) : COLOR0 {
 static float DWPuddleLevelMul = 1.0f;
 #define PUDDLE_LEVEL (TESR_PuddleData.x * DWPuddleLevelMul)
 #include "includes/Wetness.hlsl"
+
+// UNOFFICIAL 2026-12-25 Expanding concentric footstep/landing water ripples on standing puddles
+float3 ApplyPuddleStepRipples(float2 worldXY, float standing, float3 baseN) {
+#ifdef PUDDLES_COMPILED
+    [branch] if (standing <= 0.04f) return baseN;
+    float2 grad = 0.0f;
+    [loop] for (int i = 0; i < 8; i++) {
+        const float4 r = DW_StepRipples[i];
+        [branch] if (r.z > 0.0f && r.z < 1.35f) {
+            const float2 d = worldXY - r.xy;
+            const float d2 = dot(d, d);
+            const float ringR = 5.0f + r.z * 48.0f;
+            const float outer = ringR + 18.0f;
+            [branch] if (d2 < outer * outer && d2 > 0.25f) {
+                const float dist = sqrt(d2);
+                const float delta = dist - ringR;
+                const float env = exp(-delta * delta * 0.018f) * (1.0f - saturate(r.z / 1.35f));
+                const float wave = cos(delta * 0.78f) * env * r.w * 0.14f;
+                grad += (d / dist) * wave;
+            }
+        }
+    }
+    const float g2 = dot(grad, grad);
+    [branch] if (g2 > 1.0e-7f) {
+        const float3 rN = normalize(float3(grad * standing, 1.0f));
+        return WetReorient(baseN, rN);
+    }
+#endif
+    return baseN;
+}
 
 // UNOFFICIAL 2026-11-20 step 2: an object's or a parallax record's lighting-free pixel (ObjectTemplate.hlsl OBJ_WET_DEFERRED, ParallaxTemplate.hlsl:
 // with the switch every such record leaves its water layer here): albedo alpha 1 + keep (with a sun: the lamp-first records, 3 + keep, never had
@@ -190,6 +221,9 @@ FB_OUT main(PS_IN IN) {
     DWPuddleLevelMul = unwritten ? DW_FB.z : abs(model - 4.0f) < 0.5f ? 1.0f :
         abs(model - 2.0f) < 0.5f || abs(model - 8.0f) < 0.5f || abs(model - 5.0f) < 0.5f ? 0.0f : DW_FB.z;
     Wetness wet = GetWetness(P, N, N, -1.0f);
+#ifdef PUDDLES_COMPILED
+    wet.normal = ApplyPuddleStepRipples(TESR_WetnessCamera.xy + P.xy, wet.flatten, wet.normal);
+#endif
     // faded out toward DW_FB.y (no fog round trip: the fog the game's own shaders drew is not known here), the film with the colour (review:
     // the screen pass takes the film's sky back out where the film is)
     const float fade = 1.0f - smoothstep(0.7f * DW_FB.y, DW_FB.y, viewZ);
@@ -302,6 +336,9 @@ PS_OUT main(PS_IN IN) {
 #endif
 
     Wetness wet = GetWetness(P, geoN, land > 0.5f ? Nb : (bumped ? Nb : geoN), height);
+#ifdef PUDDLES_COMPILED
+    wet.normal = ApplyPuddleStepRipples(TESR_WetnessCamera.xy + P.xy, wet.flatten, wet.normal);
+#endif
     // the albedo, as the forward templates darken it before any light sees it: porosity 1 on the land, 1 - sqrt(metal) on objects
     const float porosity = land > 0.5f ? 1.0f : 1.0f - sqrt(objMetal);
     float3 wetAlbedo = WetAlbedo(albedo.rgb, wet.darkening, porosity);

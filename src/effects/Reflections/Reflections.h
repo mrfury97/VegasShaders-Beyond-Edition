@@ -296,6 +296,21 @@ private:
 	bool				panoSkyJumped = false;
 	ExtPass				extPanoPass;
 	void				RenderSkyPano(IDirect3DDevice9* Device);
+	// UNOFFICIAL 2026-12-19 Puddles Traced Wet Bounce Light (half-res PuddleBounceTrace -> separable PuddleBounceBlur H/V).
+	struct PuddleBounceStruct {
+		IDirect3DTexture9* RawTex = nullptr;  IDirect3DSurface9* RawSurf = nullptr;
+		IDirect3DTexture9* TempTex = nullptr; IDirect3DSurface9* TempSurf = nullptr;
+		IDirect3DTexture9* BlurTex = nullptr; IDirect3DSurface9* BlurSurf = nullptr;
+		UINT Width = 0, Height = 0;
+		bool Failed = false;
+		bool Drawing = false;
+		bool ReadyThisFrame = false;
+		UINT BlurAxis = 0;
+		IDirect3DTexture9* BlurInput = nullptr;
+	};
+	PuddleBounceStruct	PuddleBounce;
+	ExtPass				extPuddlePasses[2];	// [0] PuddleBounceTrace (tech 11), [1] PuddleBounceBlur (tech 12)
+	void				RenderPuddleBounce(IDirect3DDevice9* Device);
 	UINT				rtWaterFrame = 0;		// the FrameNumber whose Buffer holds the water's RT reflection (0 none)
 	D3DXMATRIX			rtWaterView, rtWaterInvView, rtWaterProj;	// that frame's camera
 	D3DXVECTOR4			rtWaterCameraPos = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
