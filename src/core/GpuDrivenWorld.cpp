@@ -791,10 +791,15 @@ namespace {
 		UINT   slot;
 		UInt32 readyFrame;
 	};
+	struct RetiredAlphaMipTex {
+		IDirect3DTexture9* tex;
+		UInt32             readyFrame;
+	};
 	SpanAllocator                sVertAlloc;
 	SpanAllocator                sIdxAlloc;
 	std::vector<RetiredMeshSpan> sRetiredMeshSpans;
 	std::vector<RetiredBindlessSlot> sRetiredBindlessSlots;
+	std::vector<RetiredAlphaMipTex>  sRetiredAlphaMipTexes;
 	UInt32                       sRetiredVerts = 0u;
 	UInt32                       sRetiredIndices = 0u;
 	UInt32                       sInnerFrameSeq = 0;
@@ -1909,6 +1914,15 @@ namespace {
 				i++;
 			}
 		}
+		for (size_t i = 0; i < sRetiredAlphaMipTexes.size(); ) {
+			if ((SInt32)(sInnerFrameSeq - sRetiredAlphaMipTexes[i].readyFrame) >= 0) {
+				if (sRetiredAlphaMipTexes[i].tex) sRetiredAlphaMipTexes[i].tex->Release();
+				sRetiredAlphaMipTexes[i] = sRetiredAlphaMipTexes.back();
+				sRetiredAlphaMipTexes.pop_back();
+			} else {
+				i++;
+			}
+		}
 	}
 
 	void DrainRetiredInnerSpans() {
@@ -2101,7 +2115,7 @@ namespace {
 		if (clearAlphaMips && !sAlphaMipByKey.empty()) {
 			for (auto& kv : sAlphaMipByKey) {
 				if (kv.second.tex) {
-					kv.second.tex->Release();
+					sRetiredAlphaMipTexes.push_back({ kv.second.tex, sInnerFrameSeq + 10u });
 					kv.second.tex = nullptr;
 				}
 			}
@@ -10292,6 +10306,10 @@ void ReleaseResources() {
 	sIdxAlloc.Reset(kMaxIndices);
 	sRetiredMeshSpans.clear();
 	sRetiredBindlessSlots.clear();
+	for (auto& rt : sRetiredAlphaMipTexes) {
+		if (rt.tex) rt.tex->Release();
+	}
+	sRetiredAlphaMipTexes.clear();
 	sRetiredVerts = 0u;
 	sRetiredIndices = 0u;
 	sInnerFrameSeq = 0;

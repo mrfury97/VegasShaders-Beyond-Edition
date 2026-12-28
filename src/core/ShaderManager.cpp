@@ -1228,11 +1228,98 @@ void ShaderManager::UpdateConstants() {
 		dirLight->direction.y != writtenLightDir.y || dirLight->direction.z != writtenLightDir.z) {
 		gameLightDir = dirLight->direction;
 	}
+	// UNOFFICIAL 2026-12-18 (moon ring fix): measure the actual solid lunar disc diameter inside the loaded moon/shadow texture
+	// (moonshadow.dds / masser_*.dds) once per texture pointer. Different moon mods (vanilla, OptPatch03 0.607, NillaPlus 0.304)
+	// pack the lunar disc into very different fractions of the square billboard quad; a hardcoded 0.68 multiplier leaves a huge
+	// sharp starfield cutout ring around the moon (especially visible against alpha-blended starfields like Accurate NASA Stars).
+	static auto measureMoonDiscRadius = [](Sky* sky, float fallbackRad) -> float {
+		if (!sky || !sky->masserMoon || !TheRenderManager || !TheRenderManager->device) return fallbackRad * 0.42f;
+		Moon* moon = sky->masserMoon;
+		NiGeometry* mesh = moon->ShadowMesh ? moon->ShadowMesh : moon->MoonMesh;
+		if (!mesh) return fallbackRad * 0.42f;
+		float meshRad = (mesh->m_kWorldBound && mesh->m_kWorldBound->Radius > 0.0f) ? mesh->m_kWorldBound->Radius : fallbackRad;
+		SkyShaderProperty* prop = mesh->propertyState.GetShadeProperty<SkyShaderProperty>();
+		if ((!prop || !prop->spBaseTexture || !prop->spBaseTexture->rendererData || !prop->spBaseTexture->rendererData->dTexture) && moon->MoonMesh && mesh != moon->MoonMesh) {
+			mesh = moon->MoonMesh;
+			if (mesh->m_kWorldBound && mesh->m_kWorldBound->Radius > 0.0f) meshRad = mesh->m_kWorldBound->Radius;
+			prop = mesh->propertyState.GetShadeProperty<SkyShaderProperty>();
+		}
+		if (!prop || !prop->spBaseTexture || !prop->spBaseTexture->rendererData || !prop->spBaseTexture->rendererData->dTexture)
+			return meshRad * 0.42f;
+		IDirect3DBaseTexture9* baseTex = prop->spBaseTexture->rendererData->dTexture;
+		if (baseTex->GetType() != D3DRTYPE_TEXTURE) return meshRad * 0.42f;
+		IDirect3DTexture9* tex = static_cast<IDirect3DTexture9*>(baseTex);
+		const char* texName = prop->strTextureName.m_data ? prop->strTextureName.m_data : "";
+		static IDirect3DTexture9* sLastTex = nullptr;
+		static std::string sLastTexName;
+		static float sCachedScale = 0.42f;
+		if (tex != sLastTex || sLastTexName != texName) {
+			float measuredScale = 0.42f;
+			bool measuredOk = false;
+			IDirect3DDevice9* dev = TheRenderManager->device;
+			const UINT levels = tex->GetLevelCount();
+			UINT chosenLevel = 0;
+			D3DSURFACE_DESC ldesc = {};
+			for (UINT lv = 0; lv < levels; ++lv) {
+				if (SUCCEEDED(tex->GetLevelDesc(lv, &ldesc))) {
+					chosenLevel = lv;
+					if (ldesc.Width <= 128 && ldesc.Height <= 128) break;
+				}
+			}
+			IDirect3DSurface9* srcSurf = nullptr;
+			IDirect3DSurface9* rtSurf = nullptr;
+			IDirect3DSurface9* sysSurf = nullptr;
+			constexpr UINT kProbe = 64;
+			if (SUCCEEDED(tex->GetSurfaceLevel(chosenLevel, &srcSurf)) && srcSurf &&
+				SUCCEEDED(dev->CreateRenderTarget(kProbe, kProbe, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &rtSurf, nullptr)) && rtSurf &&
+				SUCCEEDED(dev->CreateOffscreenPlainSurface(kProbe, kProbe, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sysSurf, nullptr)) && sysSurf) {
+				if (SUCCEEDED(dev->StretchRect(srcSurf, nullptr, rtSurf, nullptr, D3DTEXF_LINEAR)) &&
+					SUCCEEDED(dev->GetRenderTargetData(rtSurf, sysSurf))) {
+					D3DLOCKED_RECT lr = {};
+					if (SUCCEEDED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY)) && lr.pBits) {
+						int minX = (int)kProbe, maxX = -1, minY = (int)kProbe, maxY = -1;
+						for (UINT y = 0; y < kProbe; ++y) {
+							const BYTE* row = static_cast<const BYTE*>(lr.pBits) + y * lr.Pitch;
+							for (UINT x = 0; x < kProbe; ++x) {
+								const BYTE a = row[x * 4 + 3];
+								if (a >= 128) {
+									if ((int)x < minX) minX = (int)x;
+									if ((int)x > maxX) maxX = (int)x;
+									if ((int)y < minY) minY = (int)y;
+									if ((int)y > maxY) maxY = (int)y;
+								}
+							}
+						}
+						sysSurf->UnlockRect();
+						measuredOk = true;
+						if (maxX > minX && maxY > minY) {
+							const float diamFrac = 0.5f * ((float)(maxX - minX + 1) + (float)(maxY - minY + 1)) / (float)kProbe;
+							// Square billboard quad bounding sphere radius = sqrt(2) * halfWidth; tuck 1.5% inside solid limb
+							const float scale = (diamFrac / 1.41421356f) * 0.985f;
+							measuredScale = scale < 0.12f ? 0.12f : (scale > 0.72f ? 0.72f : scale);
+							Logger::Log("UNOFFICIAL MoonDisc: measured solid disc fill %.3f (scale %.4f, meshRad %.1f) from '%s'",
+								diamFrac, measuredScale, meshRad, texName[0] ? texName : "(moon)");
+						}
+					}
+				}
+			}
+			if (sysSurf) sysSurf->Release();
+			if (rtSurf) rtSurf->Release();
+			if (srcSurf) srcSurf->Release();
+			if (measuredOk) {
+				sLastTex = tex;
+				sLastTexName = texName;
+				sCachedScale = measuredScale;
+			}
+		}
+		return meshRad * sCachedScale;
+	};
 	D3DXVECTOR3 moonDir;
 	float moonDist = 0.0f, moonRad = 0.0f;
 	const bool haveMoon = GameState.isExterior && VolumetricCloudsEffect::MoonPlace(theSky, moonDir, moonDist, moonRad);
 	if (haveMoon && moonDist > 1.0f && moonRad > 0.0f && moonRad < moonDist && moonDir.z > -0.15f) {
-		ShaderConst.MoonDisc = D3DXVECTOR4(moonDir.x, moonDir.y, moonDir.z, cosf(atan2f(moonRad * 0.68f, moonDist)));
+		const float effMoonRad = measureMoonDiscRadius(theSky, moonRad);
+		ShaderConst.MoonDisc = D3DXVECTOR4(moonDir.x, moonDir.y, moonDir.z, cosf(atan2f(effMoonRad, moonDist)));
 	} else {
 		ShaderConst.MoonDisc = D3DXVECTOR4(0.0f, 0.0f, 1.0f, 2.0f);
 	}

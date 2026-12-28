@@ -537,7 +537,14 @@ namespace {
 		if (S.restirDI < 0) S.restirDI = 0;
 		if (!S.denoise) S.restirDI = 0;	// (a running mean of reused samples would converge to the reuse's own picture: the reference stays plain)
 		S.gameLamps = std::clamp(TheSettingManager->GetSettingI(kSection, "PTGameLamps"), 0, 4);
-		if (S.enabled && RtCore::LeftOut(kUserName)) S.enabled = false;	// (2026-11-05) its images did not fit at the helper start: no picture of its own
+		if (S.enabled && (RtCore::LeftOut(kUserName) || (RtCore::Running() && imageA < 0))) {
+			static bool toldNotSetup = false;
+			if (!toldNotSetup && RtCore::Running() && imageA < 0 && !RtCore::LeftOut(kUserName)) {
+				toldNotSetup = true;
+				Logger::Log("UNOFFICIAL RT path trace: PTRealtime/ReferencePT was off when the RT helper started; restart the game or run reloadshaders to allocate its shared images.");
+			}
+			S.enabled = false;
+		}
 		// UNOFFICIAL 2026-11-12 (ptbump) PTMatteNoHighlight: the object shaders code "the game draws no highlight on this mesh" into their
 		// record only while the path tracer is on and wants it (Render.cpp MaterialForPass): off, every record is bit for bit what it was
 		CapturedNormals::NoHighlightFlag = S.enabled && S.matteNoHighlight;
@@ -947,6 +954,25 @@ namespace {
 	}
 
 	void Setup() {
+		const bool wantPt = (TheSettingManager->GetSettingI(kSection, "PTRealtime") != 0)
+			|| (RtPathTrace::InternalTools() && TheSettingManager->GetSettingI(kSection, "ReferencePT") != 0);
+		if (!wantPt) {
+			// Skip allocating ~16 full-res shared images + helper scratch when path tracing is off at startup
+			// (saves >1 GB VRAM at 4K and prevents pushing RT fog lamps past the 64-image protocol cap).
+			imageA = imageB = imageDisplay = imageDepth = imageNormals = imageAlbedo = imagePano = imageFrame = -1;
+			imageMaterial = imageAlbedoOut = imageSpec = imageLamps = -1;
+			imageSunVis = imageSunHit = imageSunDirect = imageSunMotion = -1;
+			imageGIResult = -1;
+			for (int i = 0; i < 2; i++) imageResA[i] = imageResB[i] = imageResC[i] = imageSurf[i] = -1;
+			cacheLog2Setup = 0;
+			splitScratchReady = false;
+			sunSplitScratchReady = false;
+			giHistory = false;
+			samples = 0;
+			DxvkCompute::Drop(showPipeline);
+			showTried = false;
+			return;
+		}
 		const UINT w = TheRenderManager->width, h = TheRenderManager->height;
 		imageA = RtCore::AddImage("NVR RT path trace mean rg", w, h, NVR_EXT_SHARED_RG32F);
 		imageB = RtCore::AddImage("NVR RT path trace mean b", w, h, NVR_EXT_SHARED_RG32F);

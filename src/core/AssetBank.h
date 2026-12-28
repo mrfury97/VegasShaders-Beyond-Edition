@@ -245,9 +245,11 @@ namespace AssetBank {
 	inline bool TrimDxvkMemory(UINT flags, const char* reason, bool purgeGamebryo) {
 		if (purgeGamebryo) {
 			PurgeGamebryoUnusedTextures();
-			// Temporarily clear bindless texture slots so shared textures surviving the transition
-			// are unpinned and DXVK defragmentation can collapse all fragmented DEVICE_LOCAL chunks.
-			GpuDrivenWorld::ResetBindlessForTrim();
+			// Only wipe bindless slots when live defragmentation is explicitly requested;
+			// freeing empty chunks (NVR_EXT_TRIM_FREE_EMPTY) must never yank live descriptors.
+			if ((flags & NVR_EXT_TRIM_DEFRAG) != 0u) {
+				GpuDrivenWorld::ResetBindlessForTrim();
+			}
 		}
 		if (!detail::Asset3) return false;
 		NVR_EXT_VRAM_STATS before = {}, after = {};
@@ -1048,10 +1050,14 @@ namespace AssetBank {
 			PollCompletions();
 			const uint64_t nowMs = GetTickCount64();
 
-			// Worldspace / interior-exterior transition settle: purge unused Gamebryo textures + defrag/free DXVK chunks
+			// Worldspace / interior-exterior transition settle: free genuinely empty DXVK chunks safely
+			// without live chunk defragmentation (NVR_EXT_TRIM_DEFRAG) or bindless resets, which can
+			// trigger nvlddmkm 153 / VK_ERROR_DEVICE_LOST when relocating active GPU textures/buffers.
 			if (detail::PendingWsTrimAtMs != 0ull && nowMs >= detail::PendingWsTrimAtMs) {
 				detail::PendingWsTrimAtMs = 0ull;
-				TrimDxvkMemory(NVR_EXT_TRIM_DEFAULT, "worldspace", true);
+				const VramGovernorState gov = GetVramGovernor();
+				const bool purgeGamebryo = gov.valid && gov.pressure >= VramPressure::Elevated;
+				TrimDxvkMemory(NVR_EXT_TRIM_FREE_EMPTY, "worldspace", purgeGamebryo);
 				detail::LastPressureTrimMs = nowMs;
 			}
 

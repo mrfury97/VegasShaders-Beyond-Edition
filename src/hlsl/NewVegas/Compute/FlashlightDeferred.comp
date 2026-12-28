@@ -229,6 +229,10 @@ void main() {
         }
         beamSceneDist = min(rawSceneDist, cb.flPos.w + length(cb.flPos.xyz));
     } else {
+        // Wave 3: reject ~85% empty pixels on R32F depth in 1st-person viewmodel pass before G-buffer fetches.
+        if (HasFlag(kFlagViewModel)) {
+            if (HasFlag(kFlagReversedZ) ? (rawDepth <= 1.0e-5) : (rawDepth >= 1.0 - 1.0e-5)) return;
+        }
         if (HasFlag(kFlagDepthIsLinear)) {
             if (rawDepth > 1.0e-4) rawSceneDist = rawDepth / viewFwdCos;
         } else {

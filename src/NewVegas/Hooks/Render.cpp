@@ -2373,6 +2373,34 @@ namespace RmaosDraw {
 	static double WsPurgeReadyAtMs = 0.0;
 	static unsigned long long WsPurgeDropped = 0;
 	static unsigned long long WsPurgeDroppedBytes = 0;
+	struct DeferredDrop {
+		IDirect3DTexture9*      Tex        = nullptr;
+		ID3D9NvrExtSharedImage* SharedImg  = nullptr;
+		uint64_t                RemoteId   = 0;
+		UInt32                  ReadyFrame = 0;
+	};
+	static std::vector<DeferredDrop> DeferredDrops;
+	static UInt32 DropFrameSeq = 0;
+	static constexpr UInt32 kRmaosGpuReleaseDelay = 10u;
+
+	static void DrainDeferredDrops(bool forceAll = false) {
+		auto* asset = AssetBank::GetExtAsset();
+		for (size_t i = 0; i < DeferredDrops.size(); ) {
+			if (forceAll || (SInt32)(DropFrameSeq - DeferredDrops[i].ReadyFrame) >= 0) {
+				DeferredDrop d = DeferredDrops[i];
+				DeferredDrops[i] = DeferredDrops.back();
+				DeferredDrops.pop_back();
+				if (d.SharedImg) {
+					if (asset && d.Tex) asset->SetTextureOverride(d.Tex, nullptr);
+					d.SharedImg->Release();
+				}
+				if (d.RemoteId && AssetBank::IsReady()) AssetBank::ReleaseRemoteResource(d.RemoteId);
+				if (d.Tex) d.Tex->Release();
+			} else {
+				i++;
+			}
+		}
+	}
 	static bool Trimming = false, ToldBudget = false, ToldAllInUse = false;
 	static int Converted = 0;	// UNOFFICIAL 2026-11-18 DdsTranscode: maps converted so far (a line each for the first 40)
 	static double SettingsAtMs = -1.0e30, ScanAtMs = 0.0, CountAtMs = 0.0;
@@ -2635,18 +2663,12 @@ namespace RmaosDraw {
 			if (!tex) return;
 			dropped = true;
 			DetachTexture(tex, stages);
-			if (sharedImg) {
-				if (auto* asset = AssetBank::GetExtAsset())
-					asset->SetTextureOverride(tex, nullptr);
-				sharedImg->Release();
-				sharedImg = nullptr;
-			}
-			if (remoteId) {
-				AssetBank::ReleaseRemoteResource(remoteId);
-				remoteId = 0;
-			}
-			tex->Release();
+			// Keep the D3D9 texture and shared VkImage alive past GpuDrivenWorld's 6-frame bindless retirement
+			// so in-flight GPU draws never sample a freed VkImageView / freed memory.
+			DeferredDrops.push_back({ tex, sharedImg, remoteId, DropFrameSeq + kRmaosGpuReleaseDelay });
 			tex = nullptr;
+			sharedImg = nullptr;
+			remoteId = 0;
 			HeldBytes -= (std::min)(HeldBytes, bytes);
 			ReleasedBytes += bytes;
 			bytes = 0;
@@ -2700,6 +2722,7 @@ namespace RmaosDraw {
 			cleanHeldTex(bk.Tex, bk.Bytes, bk.SharedImg, bk.RemoteId);
 			cleanHeldTex(bk.CoatTexture, bk.CoatBytes, bk.CoatSharedImg, bk.CoatRemoteId);
 		}
+		DrainDeferredDrops(true);
 	}
 
 	static void QueueFile(Map* map, bool isCoat) {
@@ -2742,6 +2765,8 @@ namespace RmaosDraw {
 	// loading screen does not find the whole view released. When every loaded map was drawn within KeepSeconds the place really
 	// needs more than the budget: nothing is released (it would only load again next frame) and the log says so once.
 	static void Trim() {
+		DropFrameSeq++;
+		DrainDeferredDrops(false);
 		static const size_t kPerFrame = 8;
 		const double lastFrameMs = FrameNowMs;
 		FrameNowMs = CpuTimer::NowMs();
@@ -4043,8 +4068,15 @@ namespace GrassFirst {
 		float scale[4] = {};
 		if (FAILED(TheRenderManager->device->GetVertexShaderConstantF(2, scale, 1))) return;
 		NiDX9RenderState* state = TheRenderManager->renderState;
-		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)instData, (std::min)((UINT)instCount, (UINT)NewGrass::kTufts),
-			NewGrass::GetModel(geometry).VertsPerModel, scale, state->GetRenderState(D3DRS_ALPHAREF));
+		const UINT vpm = NewGrass::GetModel(geometry).VertsPerModel;
+		UINT rtTufts = (std::min)((UINT)instCount, (UINT)NewGrass::kTufts);
+		if (vpm > 0u) {
+			const UINT byVerts = (UINT)geometry->geomData->m_usVertices / vpm;
+			if (byVerts == 0u) return;
+			if (rtTufts > byVerts) rtTufts = byVerts;
+		}
+		RtCore::NoteGrass(geometry, state->GetTexture(0), (const float*)instData, rtTufts,
+			vpm, scale, state->GetRenderState(D3DRS_ALPHAREF));
 	}
 
 	static void NoteGpuGrass(void* pass, UInt32 passId) {

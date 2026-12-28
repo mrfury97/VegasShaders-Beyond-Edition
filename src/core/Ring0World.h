@@ -106,7 +106,9 @@ namespace Ring0World {
 	struct Ring0Cell {
 		CellKey key = {};
 		TESObjectCELL* cellPtr = nullptr;
-		std::vector<TESObjectREFR*> pendingRefs;
+		// UNOFFICIAL 2026-12-27: store formIDs instead of raw TESObjectREFR* so incremental ingestion across frames
+		// (especially after save load) never dereferences a freed/recycled TESObjectREFR (fixes crash at Ring0World GetNode).
+		std::vector<uint32_t> pendingRefFids;
 		uint32_t ingestCursor = 0u;
 		bool     ingested     = false;
 		bool     alive        = false;
@@ -342,22 +344,49 @@ namespace Ring0World {
 			}
 		}
 
-		inline bool CollectCellRefPtrs(TESObjectCELL* cell, std::vector<TESObjectREFR*>& outRefs) {
-			outRefs.clear();
+		inline TESObjectREFR* ResolveLiveRefSafe(uint32_t fid) {
+			if (!fid) return nullptr;
+			__try {
+				TESForm* f = CdeclCall<TESForm*>(0x004839C0u, fid);
+				if (!f || (uintptr_t)f < 0x10000u) return nullptr;
+				if (f->formType != 0x3Au) return nullptr; // placed world TESObjectREFR
+				TESObjectREFR* refr = (TESObjectREFR*)f;
+				if (!refr->baseForm || (uintptr_t)refr->baseForm < 0x10000u) return nullptr;
+				return refr;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return nullptr;
+			}
+		}
+
+		inline NiNode* GetNodeSafe(TESObjectREFR* refr) {
+			if (!refr || (uintptr_t)refr < 0x10000u) return nullptr;
+			__try {
+				const uintptr_t rs = *(const uintptr_t*)((const uint8_t*)refr + 0x64u);
+				if (rs < 0x10000u) return nullptr;
+				NiNode* root = *(NiNode* const*)(rs + 0x14u);
+				if (!root || (uintptr_t)root < 0x10000u) return nullptr;
+				return root;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return nullptr;
+			}
+		}
+
+		inline bool CollectCellRefPtrs(TESObjectCELL* cell, std::vector<uint32_t>& outRefFids) {
+			outRefFids.clear();
 			if (!cell) return false;
 			__try {
 				uint32_t guard = 0u;
 				for (auto* node = &cell->objectList.First; node && guard < 16384u; node = node->next, guard++) {
 					TESObjectREFR* refr = node->item;
-					if (!refr || !refr->baseForm) continue;
+					if (!refr || !refr->baseForm || !refr->refID) continue;
 					const uint8_t ft = refr->baseForm->formType;
 					if (ft == Ring0Classifier::kFormStat || ft == Ring0Classifier::kFormScol ||
 						ft == Ring0Classifier::kFormMstt || ft == Ring0Classifier::kFormTree)
-						outRefs.push_back(refr);
+						outRefFids.push_back(refr->refID);
 				}
 				return true;
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
-				outRefs.clear();
+				outRefFids.clear();
 				return false;
 			}
 		}
@@ -434,7 +463,8 @@ namespace Ring0World {
 			c.refs.clear();
 			c.geoms.clear();
 			c.shadowInstSlots.clear();
-			c.pendingRefs.clear();
+			c.pendingRefFids.clear();
+			c.ingestCursor = 0u;
 			c.ingested = false;
 			c.alive = false;
 			sWholeNodeMapDirty = true;
@@ -591,8 +621,12 @@ namespace Ring0World {
 		Ring0RefEntry& r = c.refs[e->refIdx];
 		if (r.demoted || !r.wholeRefRetained || r.node != fadeNode || !r.refr) return false;
 
+		TESObjectREFR* refr = r.refFid ? detail::ResolveLiveRefSafe(r.refFid) : nullptr;
+		if (!refr || refr != r.refr) {
+			detail::DemoteRefInternal(c, e->refIdx);
+			return false;
+		}
 		__try {
-			TESObjectREFR* refr = r.refr;
 			if ((refr->flags & Ring0Classifier::kFlagDeleted) != 0u ||
 				Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap) ||
 				Ring0Classifier::HasTransformChanged(detail::SnapshotNodeWorld(r.node), r.nodeWorldSnap)) {
@@ -769,7 +803,7 @@ namespace Ring0World {
 							ec.key = k;
 							ec.cellPtr = cell;
 							ec.alive = true;
-							detail::CollectCellRefPtrs(cell, ec.pendingRefs);
+							detail::CollectCellRefPtrs(cell, ec.pendingRefFids);
 						}
 						found = true;
 						break;
@@ -787,7 +821,7 @@ namespace Ring0World {
 					nc.ingestCursor = 0u;
 					nc.ingested = false;
 					nc.alive = true;
-					detail::CollectCellRefPtrs(cell, nc.pendingRefs);
+					detail::CollectCellRefPtrs(cell, nc.pendingRefFids);
 				}
 			}
 
@@ -808,16 +842,17 @@ namespace Ring0World {
 		for (uint32_t ci = 0u; ci < (uint32_t)detail::sCells.size() && refsIngested < kMaxRefsPerFrame; ci++) {
 			Ring0Cell& c = detail::sCells[ci];
 			if (!c.alive || c.ingested) continue;
-			while (c.ingestCursor < (uint32_t)c.pendingRefs.size() && refsIngested < kMaxRefsPerFrame) {
+			while (c.ingestCursor < (uint32_t)c.pendingRefFids.size() && refsIngested < kMaxRefsPerFrame) {
 				if (refsIngested > 0u && (refsIngested & 7u) == 0u) {
 					QueryPerformanceCounter(&t1);
 					if (detail::sQpcInvMs > 0.0 && (double)(t1.QuadPart - t0.QuadPart) * detail::sQpcInvMs >= kIngestBudgetMs)
 						break;
 				}
-				TESObjectREFR* refr = c.pendingRefs[c.ingestCursor++];
+				const uint32_t refFid = c.pendingRefFids[c.ingestCursor++];
 				refsIngested++;
+				TESObjectREFR* refr = detail::ResolveLiveRefSafe(refFid);
 				if (!refr || !refr->baseForm) continue;
-				NiNode* node = refr->GetNode();
+				NiNode* node = detail::GetNodeSafe(refr);
 				Ring0Classifier::RefrClassifyInput rIn = {};
 				rIn.formType = refr->baseForm->formType;
 				rIn.formFlags = refr->flags;
@@ -940,10 +975,10 @@ namespace Ring0World {
 					detail::sBucketMasksDirty = true;
 				}
 			}
-			if (c.ingestCursor >= (uint32_t)c.pendingRefs.size()) {
+			if (c.ingestCursor >= (uint32_t)c.pendingRefFids.size()) {
 				c.ingested = true;
-				c.pendingRefs.clear();
-				c.pendingRefs.shrink_to_fit();
+				c.pendingRefFids.clear();
+				c.pendingRefFids.shrink_to_fit();
 			}
 		}
 
@@ -961,12 +996,12 @@ namespace Ring0World {
 					polled++;
 					Ring0RefEntry& r = c.refs[ri];
 					if (r.demoted) continue;
-					TESObjectREFR* refr = r.refr;
-					if (!refr || (refr->flags & Ring0Classifier::kFlagDeleted) != 0u) {
+					TESObjectREFR* refr = r.refFid ? detail::ResolveLiveRefSafe(r.refFid) : nullptr;
+					if (!refr || refr != r.refr || (refr->flags & Ring0Classifier::kFlagDeleted) != 0u) {
 						detail::DemoteRefInternal(c, ri);
 						continue;
 					}
-					NiNode* curNode = refr->GetNode();
+					NiNode* curNode = detail::GetNodeSafe(refr);
 					if (!curNode || curNode != r.node) {
 						detail::DemoteRefInternal(c, ri);
 						continue;
