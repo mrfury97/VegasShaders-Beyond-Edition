@@ -134,7 +134,15 @@ VS_OUTPUT main(VS_INPUT vin) {
         vout.lightDir.xyz = mul(toTangent, lPos);
     #endif
 
-    vout.viewDir.xyz = mul(toTangent, EyePosition.xyz - pos.xyz);
+    #ifndef SKIN
+        vout.viewDir.xyz = (TESR_InvViewTransform[0][3] > 0.5f)
+            ? GetShadowViewDirTS(ModelViewProj, toTangent, vout.sPosition)
+            : mul(toTangent, EyePosition.xyz - pos.xyz);
+    #else
+        vout.viewDir.xyz = (TESR_InvViewTransform[0][3] > 0.5f)
+            ? GetShadowViewDirTS(SkinModelViewProj, toTangent, vout.sPosition)
+            : mul(toTangent, EyePosition.xyz - pos.xyz);
+    #endif
     vout.viewDir.w = pos.z;
 
     #ifdef OBJ_LAMP2
@@ -308,7 +316,15 @@ VS_OUTPUT main(VS_INPUT vin) {
         vout.sPosition.xyzw = mul(SkinModelViewProj, pos.xyzw);
     #endif
     
-    float3 viewDir = mul(toTangent, EyePosition.xyz - pos.xyz);
+    #ifndef SKIN
+        float3 viewDir = (TESR_InvViewTransform[0][3] > 0.5f)
+            ? GetShadowViewDirTS(ModelViewProj, toTangent, vout.sPosition)
+            : mul(toTangent, EyePosition.xyz - pos.xyz);
+    #else
+        float3 viewDir = (TESR_InvViewTransform[0][3] > 0.5f)
+            ? GetShadowViewDirTS(SkinModelViewProj, toTangent, vout.sPosition)
+            : mul(toTangent, EyePosition.xyz - pos.xyz);
+    #endif
     
     vout.lPosition.xyz = pos.xyz;
     vout.lPosition.w = LightData[0].w;

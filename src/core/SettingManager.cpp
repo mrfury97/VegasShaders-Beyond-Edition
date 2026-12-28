@@ -826,6 +826,7 @@ bool SettingManager::Configuration::GetSettingRange(const char* section, const c
 		{ "Shaders.Skin.Main.SkyReflection", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Main.RainWetness", { 0.0f, 1.0f } },
 		{ "Shaders.Skin.Main.VanillaMatchedHighlights", { 0.0f, 1.0f } },
+		{ "Shaders.Skin.Main.MatchBodyToHead", { 0.0f, 1.0f } },
 		{ "Shaders.Skin.Interiors.SpecularStrength", { 0.0f, 2.0f } },
 		{ "Shaders.Skin.Interiors.Roughness", { 0.1f, 1.0f } },
 		{ "Shaders.Skin.Interiors.Saturation", { 0.0f, 2.0f } },

@@ -953,6 +953,24 @@ float4 GetShadowSmoothNormal(float4x4 modelViewProj, float3 position, float3 nor
     return float4(len2 > 1.0e-12f ? worldN * rsqrt(len2) : 0.0f, SHADOW_VS_SENTINEL);
 }
 
+// UNOFFICIAL 2026-12-19: First-person tangent-space view vector reconstructed from MVP + fpInvProj when
+// RenderFirstPersonHook sets TESR_InvViewTransform[0][3] = 1.0f. Immune to FNV's world-camera c16 EyePosition
+// becoming stale/inverted when B42 True Leaning translates B42TLTrn (e.g. Y = -50 during lean+ADS).
+float3 GetShadowViewDirTS(float4x4 modelViewProj, float3x3 toTangent, float4 clip) {
+    float4 vp = mul(clip, TESR_InvProjectionTransform);
+    float safeW = vp.w < 0.0f ? min(vp.w, -1e-6f) : max(vp.w, 1e-6f);
+    vp.xyz /= safeW;
+    float safeZ = vp.z < 0.0f ? min(vp.z, -1e-6f) : max(vp.z, 1e-6f);
+    float3 toEyeV = -(vp.xyz * (clip.w / safeZ));
+    float4 dT = mul(modelViewProj, float4(toTangent[0], 0.0f));
+    float4 dB = mul(modelViewProj, float4(toTangent[1], 0.0f));
+    float4 dN = mul(modelViewProj, float4(toTangent[2], 0.0f));
+    float3 vT = mul(float4(dT.x, dT.y, 0.0f, dT.w), TESR_InvProjectionTransform).xyz;
+    float3 vB = mul(float4(dB.x, dB.y, 0.0f, dB.w), TESR_InvProjectionTransform).xyz;
+    float3 vN = mul(float4(dN.x, dN.y, 0.0f, dN.w), TESR_InvProjectionTransform).xyz;
+    return float3(dot(vT, toEyeV), dot(vB, toEyeV), dot(vN, toEyeV));
+}
+
 // UNOFFICIAL 2026-10-24 SmoothObjectNormals ([Shaders.PBR.Main] SmoothObjectNormals, restart: OBJECT_SMOOTH_NORMALS from
 // ShaderRecord::BuildDefines; user 2026-10-24: in lamp-lit interiors every triangle of a character's clothes showed, flat with hard
 // edges). The object shaders get their normal in tangent space and had no world normal in the pixel shader, so GetShadowGeometricNormal
@@ -1059,9 +1077,17 @@ float GetOldSunShadowPass(float3 P, float3 Nw, out float covered) {
     ShadowSlopeBias = 2.0f * TESR_ShadowBlur.x * min(sqrt(saturate(1.0f - nDL * nDL)) / max(nDL, 0.035f), 14.0f);
 #if SHADOW_SLACK_CAP
     float slackCapLive = ShadowSlackCap;
+    // UNOFFICIAL 2026-12-27: On NPC skin outside CharacterShadowMap, floor reach at 0.90 * Near texel so curved faces don't
+    // self-shadow in coarse MapNear texels. (Avoids extra float3 temp register for P - CharShadowCenter that caused X4505
+    // in SKIN2010/2011 & DeferredSun.pso; inside CharShadowCenter, CharacterMapShadow overrides cascadeShadow.)
     [flatten] if (SHADOW_CHARACTER_REACH > 0.0f) {
-        offD = min(offD, SHADOW_CHARACTER_REACH * rad / max(rad.x, 0.001f));
-        ShadowSlackCap = SHADOW_CHARACTER_REACH / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
+#if defined(SHADOW_SKIN_SOFTNESS) && SHADOW_SKIN_SOFTNESS
+        float effReach = max(SHADOW_CHARACTER_REACH, 0.90f * tw.x);
+#else
+        float effReach = SHADOW_CHARACTER_REACH;
+#endif
+        offD = min(offD, effReach * rad / max(rad.x, 0.001f));
+        ShadowSlackCap = effReach / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
     }
 #endif
     float bi = 0.0002f * (1.0f + SHADOW_SLOPE_BIAS * offS) * grazeBoost;
@@ -1218,9 +1244,17 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
     // CharacterShadowReach (see ShadowSlackCap): the normal offset capped at the reach, in world units on Near and growing with
     // the map's texel on the coarser cascades; the depth slacks capped at the reach along the sun's ray (reach / N.L) in Near's
     // depth units (the same on every cascade, which is that same growth). Off (0): no cap, the texel slack alone.
+    // UNOFFICIAL 2026-12-27: On NPC skin outside CharacterShadowMap, floor reach at 0.90 * Near texel so curved faces don't
+    // self-shadow in coarse MapNear texels. (Avoids extra float3 temp register for P - CharShadowCenter that caused X4505
+    // in SKIN2010/2011 & DeferredSun.pso; inside CharShadowCenter, CharacterMapShadow overrides cascadeShadow.)
     [flatten] if (SHADOW_CHARACTER_REACH > 0.0f) {
-        offD = min(offD, SHADOW_CHARACTER_REACH * rad / max(rad.x, 0.001f));
-        ShadowSlackCap = SHADOW_CHARACTER_REACH / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
+#if defined(SHADOW_SKIN_SOFTNESS) && SHADOW_SKIN_SOFTNESS
+        float effReach = max(SHADOW_CHARACTER_REACH, 0.90f * tw.x);
+#else
+        float effReach = SHADOW_CHARACTER_REACH;
+#endif
+        offD = min(offD, effReach * rad / max(rad.x, 0.001f));
+        ShadowSlackCap = effReach / (2.0f * max(rad.x, 0.001f) * ((SHADOW_REACH_ALONG_RAY) ? max(nDL, 0.2f) : 1.0f));
     }
 #endif
 #endif
@@ -1425,8 +1459,10 @@ float GetSunShadowMaps(float3 P, float3 Nw) {
 
 // UNOFFICIAL 2026-11-13 RT sun shadows' ForwardLookup (see RT_SUN_FORWARD near the top): the traced visibility where last frame's trace
 // saw this point, the cascades elsewhere. Without it: the cascades' lookup, as it always was.
+// UNOFFICIAL 2026-12-27: Skip TESR_RtSunForward on forward skin shaders (SHADOW_SKIN_SOFTNESS), matching DeferredSun.comp's actorPx rule,
+// so animated/FaceGen heads never pick up lagged or self-intersecting RT face masks.
 float GetSunShadow(float3 P, float3 Nw) {
-#if RT_SUN_LOOKUP
+#if RT_SUN_LOOKUP && !(defined(SHADOW_SKIN_SOFTNESS) && SHADOW_SKIN_SOFTNESS)
     // The cascades first, the traced lookup after them: nothing of the lookup is alive across the cascades' code, so it adds nothing to
     // the most temp registers a shader needs (the 5-layer land with lamps is at ps_3_0's 32 already; wrapped round the cascades the
     // lookup took it over, X4505). The price: the cascades are looked up even where the traced shadow replaces them.

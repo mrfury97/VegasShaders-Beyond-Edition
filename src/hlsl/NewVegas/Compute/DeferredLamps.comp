@@ -963,13 +963,14 @@ float PointShadowCube(vec4 tile, vec4 light, float fade, vec3 surfacePos, float 
     return PointShadowDone(lit, rayLit, fade);
 }
 
-float DLShadow(int lampIdx, vec3 surfacePos, float precPush, vec3 smoothFacingN, float att, int loopIdx) {
+float DLShadow(int lampIdx, vec3 surfacePos, float precPush, vec3 smoothFacingN, float att, int loopIdx, bool skinPx) {
     const int tileRow = int(cb.dlTable.y + 0.5);
     const vec4 sTile = texelFetch(t_lampTable, ivec2(lampIdx * 2, tileRow), 0);
+    const float effPush = skinPx ? max(precPush, 0.65) : precPush;
 #ifdef DL_FAST_PATH
     if (sTile.z > 0.0) {
         const vec4 sLight = texelFetch(t_lampTable, ivec2(lampIdx * 2 + 1, tileRow), 0);
-        return PointShadowCube(sTile, sLight, sTile.w, surfacePos, precPush, smoothFacingN, att, -1.0, loopIdx);
+        return PointShadowCube(sTile, sLight, sTile.w, surfacePos, effPush, smoothFacingN, att, -1.0, loopIdx);
     }
 #else
     float rtId = -1.0;
@@ -980,10 +981,13 @@ float DLShadow(int lampIdx, vec3 surfacePos, float precPush, vec3 smoothFacingN,
             const float t = PointShadowTraced(rtId, surfacePos);
             return t >= 0.0 ? 0.5 + 0.5 * t : t > -1.5 ? 0.15 : t < -3.5 ? 0.35 : 0.45;
         }
+        // Refrain 3: On skin pixels with a shadow cube, prefer the cube map over flat-triangle RT actor BLAS
+        // (matching DeferredSun.comp's actorPx rule) so ActorsFromCubeMaps min(rayLit, cubeLit) never etches RT self-shadow facets onto faces.
+        if (skinPx && sTile.z > 0.0) rtId = -1.0;
     }
     if (sTile.z > 0.0 || (HasFlag(kFlagRtCompiled) && rtId >= 0.0)) {
         const vec4 sLight = texelFetch(t_lampTable, ivec2(lampIdx * 2 + 1, tileRow), 0);
-        return PointShadowCube(sTile, sLight, sTile.w, surfacePos, precPush, smoothFacingN, att, rtId, loopIdx);
+        return PointShadowCube(sTile, sLight, sTile.w, surfacePos, effPush, smoothFacingN, att, rtId, loopIdx);
     }
 #endif
     return cb.dlGrid.w;
@@ -1288,7 +1292,7 @@ void main() {
             const vec4 lp = texelFetch(t_lampTable, ivec2(lampIdx * 2, 0), 0);
             const vec3 lampCam = vec3(dot(vec4(lp.xyz, 1.0), cb.dlRows[0]), dot(vec4(lp.xyz, 1.0), cb.dlRows[1]), dot(vec4(lp.xyz, 1.0), cb.dlRows[2]));
             const float att = lp.w > 0.0 ? vanillaAtt(lampCam - shadowPos, lp.w) : 0.0;
-            const float sh = att > 0.0 ? DLShadow(lampIdx, surfacePos, precPush, smoothFacingN, att, 0) : 0.0;
+            const float sh = att > 0.0 ? DLShadow(lampIdx, surfacePos, precPush, smoothFacingN, att, 0, isDeferredSkin) : 0.0;
             if (k == 0) dbg8.r = sh; else if (k == 1) dbg8.g = sh; else dbg8.b = sh;
         }
         const vec4 dst = imageLoad(i_scene, px);
@@ -1417,7 +1421,7 @@ void main() {
 #endif
         }
 
-        float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, surfacePos, precPush, smoothFacingN, att, k) : 1.0;
+        float sh = cb.dlDebug.y > 0.5 ? DLShadow(lampIdx, surfacePos, precPush, smoothFacingN, att, k, isDeferredSkin) : 1.0;
         if (HasFlag(kFlagLampSSS) && sh > 0.0) {
             const float lf = float(lampIdx);
             const vec4 pick = vec4(
@@ -1427,7 +1431,8 @@ void main() {
                 abs(cb.lampSssSlots.w - lf) < 0.5 ? 1.0 : 0.0);
             if (dot(pick, vec4(1.0)) > 0.0) {
                 const float contact = dot(lampSssSample, pick);
-                sh *= mix(contact, 1.0, lampSssFadeT);
+                const float effContact = isDeferredSkin ? mix(1.0, contact, 0.20) : contact;
+                sh *= mix(effContact, 1.0, lampSssFadeT);
             }
         }
         if (!(sh > 0.0)) continue;
@@ -1445,7 +1450,7 @@ void main() {
             const vec3 rad = color * (linScaleLight * EvalLampAtt(att, fp.shaped, skinExp));
             vec3 dOut, sOut;
             SkinLampBoth(albedo4.rgb, N, smoothN, skinNsoft, V, L, rad, rough, skinSpecScale, skinThin, skinCurv, skinVMatch, dOut, sOut);
-            light += (dOut + sOut) * sh;
+            light += dOut * SkinShadow(sh) + sOut * sh;
             skinSpecSum += sOut * sh;
         } else if (isDeferredGrass) {
             const float fAtt = EvalLampAtt(att, fp.shaped, fp.expOther);
@@ -1501,7 +1506,7 @@ void main() {
             const vec3 rad = color * (linScaleLight * EvalLampAtt(att, fp.shaped, skinExp));
             vec3 dOut, sOut;
             SkinLampBoth(albedo4.rgb, N, smoothN, skinNsoft, V, L, rad, rough, skinSpecScale, skinThin, skinCurv, skinVMatch, dOut, sOut);
-            light += (dOut + sOut) * sh;
+            light += dOut * SkinShadow(sh) + sOut * sh;
             skinSpecSum += sOut * sh;
         } else if (isDeferredGrass) {
             const float fAtt = EvalLampAtt(att, fp.shaped, fp.expOther);

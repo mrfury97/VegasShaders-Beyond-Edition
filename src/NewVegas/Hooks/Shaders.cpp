@@ -1,4 +1,6 @@
 #pragma once
+#include "../../core/GpuDrivenWorld.h"
+#include "../../core/SkinBodyMatch.h"
 
 // 0xB89D80
 VirtFuncDetour kSkyShaderConstantsDetour;
@@ -138,6 +140,27 @@ void* __fastcall SkinShader__PrepareGeometryForRendering(void* apThis, void*, vo
     // the diffusion to the screen-space blur; y 1 while the FaceGen maps are bound to a light-only pass.
     const float ScreenSpace[4] = { (Scattering && Scattering->Bound) ? 1.0f : 0.0f, FaceGenBound ? 1.0f : 0.0f, 0.0f, 0.0f };
     TheRenderManager->device->SetPixelShaderConstantF(194, ScreenSpace, 1);
+
+    // UNOFFICIAL 2026-12-27: Automatic per-actor Head-to-Body Skin Color Matching (NVR_SkinBodyMatch, c221).
+    if (NVRSkin && SkinPixelShader) {
+        float BodyMatch[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        if (apGeometry) {
+            NiGeometry* geo = (NiGeometry*)apGeometry;
+            BSShaderPPLightingProperty* pp = static_cast<BSShaderPPLightingProperty*>(geo->GetProperty(NiProperty::PropertyType::kType_Shade));
+            if (pp && pp->IsLightingProperty()) {
+                const UInt32 refFid = GpuDrivenWorld::ResolveGeometryRefFid(geo);
+                if (refFid != 0u) {
+                    if (SkinBodyMatch::IsHeadGeometry(geo, pp)) {
+                        SkinBodyMatch::ObserveHead(refFid, pp);
+                    } else {
+                        const float strength = TheShaderManager->Shaders.Skin->MatchBodyToHead;
+                        SkinBodyMatch::ComputeBodyTint(refFid, pp, strength, BodyMatch);
+                    }
+                }
+            }
+        }
+        TheRenderManager->device->SetPixelShaderConstantF(221, BodyMatch, 1);
+    }
     return Result;
 }
 

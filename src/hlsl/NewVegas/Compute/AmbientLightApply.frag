@@ -330,7 +330,20 @@ vec4 Apply(vec2 uv, bool sky) {
         lin = lin + gridBounce * albedo;
     } else if (AL_INTERIOR_X > 0.5) {
         const float linLum = max(luma(lin), 1.0e-5);
-        const float ambFrac = clamp(luma(albedo * cb.alScene.rgb * (1.0 - cb.alBump.y)) / linLum, 0.0, 1.0);
+        float ambFrac = clamp(luma(albedo * cb.alScene.rgb * (1.0 - cb.alBump.y)) / linLum, 0.0, 1.0);
+        // Refrain 3: Water draws before AmbientLight and does not write to TESR_AlbedoBuffer (albTex4.a <= 0.5),
+        // so AlbedoFallbackCap (0.12) starved ambFrac and left interior water glowing with un-darkened vanilla
+        // RefractionMap ambient while the surrounding tunnel darkened by 75%. Match AmbientReplaceInterior on
+        // flat upward-facing non-G-buffer water planes while naturally preserving bright specular highlights.
+        if (albTex4.a <= 0.5) {
+            const float wnZ = GetWorldNormalLod(t_normals, ruv).z;
+            const float wz = cb.cameraPosition.z + toWorld(uv).z * depth;
+            const bool isIntWater = (wnZ > 0.85) || (abs(wz - cb.waterSettings.x) < max(8.0, depth * 0.01));
+            if (isIntWater) {
+                const float waterAmbFrac = clamp(luma(cb.alScene.rgb * (1.0 - cb.alBump.y)) * 0.85 / linLum, 0.0, 1.0);
+                ambFrac = max(ambFrac, waterAmbFrac);
+            }
+        }
         const float q = max(AL_INTERIOR_X - 1.0, 0.0);
         lin = lin * (1.0 - ((1.0 - ao) + ao * q) * ambFrac) + gridBounce * albedo;
     } else {

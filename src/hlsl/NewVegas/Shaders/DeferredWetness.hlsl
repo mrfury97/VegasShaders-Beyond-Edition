@@ -180,8 +180,8 @@ FB_OUT main(PS_IN IN) {
     const float3 nv = tex2Dlod(TESR_NormalsBuffer, uv4).xyz * 2.0f - 1.0f;	// view space (x right, y up, z forward)
     float3 N = normalize(DD[0].xyz * nv.x + DD[1].xyz * nv.y + DD[2].xyz * nv.z);
     if (dot(N, P) > 0.0f) N = -N;	// toward the camera
-    // the water plane draws its own (Reflections.glsl's test: facing up, at the water's height)
-    const bool water = N.z > 0.75f && abs(DD[4].z + P.z - TESR_WaterSettings.x) < max(2.0f, viewZ * 0.002f);
+    // the water plane draws its own (Reflections.glsl's test: facing up, at the water's height; never on a fresh G-buffer solid)
+    const bool water = (unwritten || stale) && N.z > 0.75f && abs(DD[4].z + P.z - TESR_WaterSettings.x) < max(2.0f, viewZ * 0.002f);
     [branch] if (!water) {
     // the water level as the forward records got it (review 2026-11-20; effects/Puddles/Puddles.cpp SetDrawConstants): the land the real level;
     // worn gear and hair 0; other objects, and the game's own shaders (LOD, statics without a record), only with ObjectPuddles

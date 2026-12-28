@@ -44,6 +44,7 @@ public:
 	float SkyReflection = 1.0f;		// outdoors only: nothing occludes the sky the reflection samples, so indoors it is off
 	float RainWetness = 0.5f;		// outdoors only
 	float VanillaMatchedHighlights = 0.0f;	// UNOFFICIAL 2026-11-05 (PB NVR's skin lighting): 1 = the highlights as strong as vanilla's (Includes/Skin.hlsl SkinSetup)
+	float MatchBodyToHead = 0.85f;	// UNOFFICIAL 2026-12-27: auto color-match body/arm/hand skin to the actor's FaceGen head (0 = off, 1 = full)
 
 	// [Shaders.Skin.Debug] DebugView. 1-7 are drawn by the skin shader (SkinTemplate.hlsl); 8-10 by the screen-space blur
 	// (SkinScattering.fx.hlsl), which steps aside for 1-7 so it does not blur them.

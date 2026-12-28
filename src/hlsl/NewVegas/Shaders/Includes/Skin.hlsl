@@ -43,6 +43,7 @@ float4 TESR_SkinLook     : register(c193); // x SkyReflection (0 indoors), y wet
 #ifndef SKIN_IN_SCREEN_PASS	// (DeferredSkin: c194 is Object.hlsl's TESR_MicroShadow in the screen passes, which need no per-draw value)
 float4 NVR_SkinDraw      : register(c194);
 float4 TESR_SkinColor    : register(c196); // x Saturation (1 = unchanged, 0 = greyscale, 2 = vivid), y interior ambient chroma power (0 = off)
+float4 NVR_SkinBodyMatch : register(c221); // UNOFFICIAL 2026-12-27: rgb per-actor head-to-body skin match multiplier, w > 0.5 active (c221 avoids c197 TESR_MaterialRule)
 
 float3 SkinApplySaturation(float3 linearRgb) {
     const float y = luma(linearRgb);

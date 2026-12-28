@@ -220,11 +220,13 @@ HitShade ShadeHit(uint instance, uint prim, vec2 bary, mat3 toScene, vec3 hitPos
 	}
 #endif
 #ifdef RT_GLOW
-	// 2026-10-30: a glowing draw glows only where its glow map is lit (sign letters, lamp globes): there the shade carries the glow
-	// colour and the glow flag stays (Resolve adds it x GlowBrightness); elsewhere on the mesh it is lit like any surface.
+	// 2026-10-30 / 2026-12-28: a glowing draw glows only where its glow map is lit, modulated by the hit's diffuse albedo
+	// (matching FNV / GpuWorld.frag `baseColor * glowLin`), so white-mask *_g.dds textures on colored signs/slits keep their
+	// true hue instead of reflecting pure blinding white; elsewhere on the mesh it is lit like any surface.
 	if ((h.flags & 8u) != 0u) {
 		const vec3 glow = rtHitGeomGlow(hg);
-		if (max(glow.r, max(glow.g, glow.b)) > 0.02) h.albedo = glow;
+		const vec3 emitted = h.albedo * glow;
+		if (max(emitted.r, max(emitted.g, emitted.b)) > 0.015) h.albedo = emitted;
 		else h.flags &= ~8u;
 	}
 #endif

@@ -197,10 +197,15 @@ VS_OUTPUT main(VS_INPUT vin) {
     // The world frame for the sky and the shadows (Shadow.hlsl's round trip through the draw's own projection), the
     // tangent-space view and sun for the direct light.
     const float3 worldPos = GetShadowWorldPos(vout.clipPos);
-    const float3 viewTS = mul(tbn, EyePosition.xyz - pos.xyz);
-    vout.frameT = float4(GetShadowSmoothNormal(MVP, pos.xyz, tbn[0], worldPos).xyz, 0.0f);
-    vout.frameB = float4(GetShadowSmoothNormal(MVP, pos.xyz, tbn[1], worldPos).xyz, viewTS.x);
-    vout.frameN = float4(GetShadowSmoothNormal(MVP, pos.xyz, tbn[2], worldPos).xyz, viewTS.y);
+    const float3 fT = GetShadowSmoothNormal(MVP, pos.xyz, tbn[0], worldPos).xyz;
+    const float3 fB = GetShadowSmoothNormal(MVP, pos.xyz, tbn[1], worldPos).xyz;
+    const float3 fN = GetShadowSmoothNormal(MVP, pos.xyz, tbn[2], worldPos).xyz;
+    const float3 viewTS = (TESR_InvViewTransform[0][3] > 0.5f)
+        ? float3(dot(fT, -worldPos), dot(fB, -worldPos), dot(fN, -worldPos))
+        : mul(tbn, EyePosition.xyz - pos.xyz);
+    vout.frameT = float4(fT, 0.0f);
+    vout.frameB = float4(fB, viewTS.x);
+    vout.frameN = float4(fN, viewTS.y);
     vout.worldPos = float4(worldPos, viewTS.z);
 
     #ifndef DIFFUSE	// not: extra-lamp pass
@@ -479,6 +484,7 @@ PS_OUTPUT main(PS_INPUT pin) {
         const float2 uvDy = ddy(pin.uv.xy);
         [branch] if (NVR_SkinDraw.y > 0.0f)
             adAlbedo = 2.0f * ((expand(tex2Dgrad(FaceGenMap0, uv, uvDx, uvDy).rgb) + texColor.rgb) * (2.0f * tex2Dgrad(FaceGenMap1, uv, uvDx, uvDy).rgb));
+        adAlbedo = clamp(adAlbedo * NVR_SkinBodyMatch.rgb, 0.0f, 1.5f);
         texColor.rgb = 1.0f;
     #else
         const float4 baseTexture = HUD_RAIN_TEX(BaseMap, pin.uv.xy);
@@ -487,6 +493,7 @@ PS_OUTPUT main(PS_INPUT pin) {
         const float3 faceGenVar = HUD_RAIN_TEX(FaceGenMap0, pin.uv.xy).rgb;
         const float3 faceGenBlend = HUD_RAIN_TEX(FaceGenMap1, pin.uv.xy).rgb;
         float4 texColor = float4(2.0f * ((expand(faceGenVar) + baseTexture.rgb) * (2.0f * faceGenBlend)), baseTexture.a);
+        texColor.rgb = clamp(texColor.rgb * NVR_SkinBodyMatch.rgb, 0.0f, 1.5f);
         texColor.rgb = Toggles.x <= 0.0f ? texColor.rgb : texColor.rgb * pin.color.rgb;
         const float3 adAlbedo = 1.0f;
     #endif

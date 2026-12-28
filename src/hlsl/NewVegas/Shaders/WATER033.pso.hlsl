@@ -72,6 +72,7 @@ PS_OUTPUT main(PS_INPUT pa, float2 outerVPos : VPOS) {
     // color = getDiffuse(surfaceNormal, TESR_SunDirection.xyz, eyeDirection, distance, linHorizonColor, color);
     pix = getFresnel(surface_normal, eye_direction, refl_c, TESR_WaveParams.w, pix);
     pix = getSpecular(surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, pix);
+    pix.rgb += getWaterGlints(pa, surface_normal, TESR_SunDirection.xyz, eye_direction, lin_sun_color.rgb, is_day_time);
     pix.a = 1;
 
     pix = delinearize(pix); //delinearise

@@ -46,7 +46,7 @@ void main() {
 
     vec3 glow = vec3(0.0);
     if (v_texSlots.y != 0u) {
-        glow = pow(max(texture(sampler2D(u_textures[nonuniformEXT(v_texSlots.y)], u_samplers[0]), v_uv, 2.0).rgb, vec3(0.0)), vec3(2.2)) * 2.0;
+        glow = albedo * pow(max(texture(sampler2D(u_textures[nonuniformEXT(v_texSlots.y)], u_samplers[0]), v_uv, 2.0).rgb, vec3(0.0)), vec3(2.2)) * 2.0;
     }
 
     vec3 lit = albedo * (direct + hemi + lamps) + glow;

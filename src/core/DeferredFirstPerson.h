@@ -253,12 +253,12 @@ namespace DeferredFirstPerson {
 			if (now < AimHoldUntil - 5.0) AimHoldUntil = 0.0;
 			const bool rawAiming = Player->process && Player->IsAiming();
 			if (rawAiming) AimHoldUntil = now + 0.75;
-			const bool aiming = rawAiming || now < AimHoldUntil;
-			const float maxEyeOffSq = aiming ? 4096.0f : 4.0f;	// iron sights / red dot / optics move the first-person eye onto the sight
-			const float minTurn = aiming ? 0.90f : 0.9999f;
-			if (!_finite(dx) || dx * dx + dy * dy + dz * dz > maxEyeOffSq) why = aiming
-				? "the first-person eye sits more than 64 units off the world eye while aiming"
-				: "the first-person eye sits more than 2 units off the world eye (a sight, a scope or a camera mod)";
+			// UNOFFICIAL 2026-12-16 (B42 True Leaning + ADS chrome fallback fix): MakeFrame already uses Camera->m_worldTransform
+			// (pos + rot) directly, so camera-lean / sight offsets up to 64 units and ~25 deg turn render cleanly in deferred
+			// first-person both during and after aiming instead of dropping back to forward env-mapped shaders at 0.75 s.
+			const float maxEyeOffSq = 4096.0f;
+			const float minTurn = 0.90f;
+			if (!_finite(dx) || dx * dx + dy * dy + dz * dz > maxEyeOffSq) why = "the first-person eye sits more than 64 units off the world eye (a scope or a camera mod)";
 			else if (turn < minTurn) why = "the first-person camera is turned away from the world camera (a camera mod)";
 			else { Eye = D3DXVECTOR3(eye.x, eye.y, eye.z); Offset = D3DXVECTOR3(offset.x, offset.y, offset.z); EyeOff = sqrtf(dx * dx + dy * dy + dz * dz); Turn = turn; }
 		}

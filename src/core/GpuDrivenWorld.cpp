@@ -26,6 +26,7 @@
 #include "PlantWind.h"
 #include "RenderRect.h"
 #include "SkinBones.h"
+#include "SkinBodyMatch.h"
 #include "NewGrass.h"
 #include "GrassShadows.h"
 #include "GrassWind.h"
@@ -5101,6 +5102,26 @@ namespace {
 			inst.matParams2[1] = packedMatIdx;
 			inst.matParams2[2] = packedShine;
 		}
+		if (isSkinShader) {
+			// UNOFFICIAL 2026-12-27: Automatic per-actor Head-to-Body Skin Color Matching (GpuWorld.frag isSkin reads matParams.zw + matParams2.x).
+			float bodyMatch[3] = { 1.0f, 1.0f, 1.0f };
+			if (!ce.hasOuterRef) {
+				ce.outerRefFid = SafeResolveGeometryRefFid(g);
+				ce.hasOuterRef = true;
+			}
+			if (ce.outerRefFid != 0u) {
+				if (SkinBodyMatch::IsHeadGeometry(g, pp)) {
+					SkinBodyMatch::ObserveHead(ce.outerRefFid, pp);
+				} else {
+					const SkinShaders* skinSh = TheShaderManager ? TheShaderManager->Shaders.Skin : nullptr;
+					const float strength = skinSh ? skinSh->MatchBodyToHead : 0.85f;
+					SkinBodyMatch::ComputeBodyTint(ce.outerRefFid, pp, strength, bodyMatch);
+				}
+			}
+			inst.matParams[2]  = bodyMatch[0];
+			inst.matParams[3]  = bodyMatch[1];
+			inst.matParams2[0] = bodyMatch[2];
+		}
 		inst.matParams2[3] = matInfo.roughMax;
 
 		float plantC[24] = {};
@@ -9167,7 +9188,20 @@ void RenderReflCubePass(
 			UINT glowSlot = 0u;
 			if ((shade->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) == 0u && shade->uiShaderIndex != 0xEu) {
 				NiSourceTexture* glowTex = pp->ppTextures[2] ? *pp->ppTextures[2] : nullptr;
-				if (glowTex && !RegisterSourceTexture(glowTex, glowSlot)) {
+				bool emitLive = true;
+				if (glowTex) {
+					const NiMaterialProperty* mat = (const NiMaterialProperty*)g->propertyState.m_spMaterialProperty;
+					if (mat) {
+						const NiColor* extEmit = mat->pExternalEmittance;
+						const NiColor baseEmit = (extEmit && (uintptr_t)extEmit > 0x10000u) ? *extEmit : mat->emit;
+						const float mult = (mat->fEmitMult > 0.0f) ? (std::min)(mat->fEmitMult, 8.0f) : 0.0f;
+						const float peak = (std::max)(baseEmit.r * mult, (std::max)(baseEmit.g * mult, baseEmit.b * mult));
+						const float scale = (std::max)(peak, 1.0f);
+						const float linPeak = powf((std::max)(peak, 0.0f) / scale, 2.2f) * scale;
+						emitLive = (linPeak > 0.04f);
+					}
+				}
+				if (glowTex && emitLive && !RegisterSourceTexture(glowTex, glowSlot)) {
 					pushFallback(fbTex);
 					continue;
 				}
@@ -10221,6 +10255,7 @@ void OnFrameEnd() {
 }
 
 void ReleaseResources() {
+	SkinBodyMatch::Clear();
 	StripCoalesce::ReleaseResources();
 	Active = false;
 	sPendingPayload = {};
@@ -10516,6 +10551,7 @@ void ForgetRawTexture(IDirect3DTexture9* tex) {
 
 void ForgetSourceTexture(IDirect3DBaseTexture9* dTex) {
 	if (!dTex) return;
+	SkinBodyMatch::ForgetTexture(dTex);
 	sFrameTexCache.Clear();
 	sFrameRawTexCache.Clear();
 	sSteadyTexSlots.erase(dTex);

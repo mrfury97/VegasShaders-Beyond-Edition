@@ -354,6 +354,13 @@ void main() {
         const vec3 fg1 = sampleBindlessGrad(mat.env.y, smpIdx, objUV, objGx, objGy).rgb;
         diffSample.rgb = 2.0 * (((fg0 - 0.5) * 2.0 + diffSample.rgb) * (2.0 * fg1));
     }
+    if (isSkin) {
+        // UNOFFICIAL 2026-12-27: Automatic head-to-body skin color match ([Shaders.Skin.Main] MatchBodyToHead).
+        const vec3 bodyMatch = vec3(inst.matParams.z, inst.matParams.w, inst.matParams2.x);
+        if (bodyMatch.r > 0.01 && bodyMatch.g > 0.01 && bodyMatch.b > 0.01) {
+            diffSample.rgb = clamp(diffSample.rgb * bodyMatch, vec3(0.0), vec3(1.5));
+        }
+    }
 
     const vec3 albedoStored = hasVColor ? (diffSample.rgb * v_color.rgb) : diffSample.rgb;
     const float gamma = f.ambientColor.w;
@@ -434,12 +441,25 @@ void main() {
                 if (softLum > 1.0e-6) skinFlat = softFlat * (flatLum / softLum);
             }
         }
-        const vec3 skySharp = skyAmbientRadiance(shadeN) * f.sunDir.w;
-        const vec3 skySoft = skyAmbientRadiance(skinWorldNsoft) * f.sunDir.w;
-        const vec3 skinSky = vec3(skySoft.r, mix(skySharp.g, skySoft.g, 0.6), mix(skySharp.b, skySoft.b, 0.3));
-        const float skyLum = dot(skinSky, vec3(0.2126, 0.7152, 0.0722));
-        const float groundW = clamp(0.55 - 0.55 * skinWorldNsoft.z, 0.0, 1.0);
-        const vec3 warmGround = vec3(1.05, 0.78, 0.58) * (skyLum * groundW * 0.55);
+        // UNOFFICIAL 2026-12-27: Decode gamma-encoded skyAmbientRadiance() with pow(..., gamma) matching
+        // Skin.hlsl SkinAmbient() & world objects, and guard with isExterior. Without pow(..., gamma),
+        // linear-lighting body/arm/hand skin received ~3x too much sky ambient + warm ground bounce vs D3D9 heads!
+        vec3 skinSky = vec3(0.0);
+        vec3 warmGround = vec3(0.0);
+        if (isExterior && f.sunDir.w > 0.0) {
+            vec3 skySharp = skyAmbientRadiance(shadeN);
+            vec3 skySoft  = skyAmbientRadiance(skinWorldNsoft);
+            if (gamma > 1.0) {
+                skySharp = pow(max(skySharp, vec3(0.0)), vec3(gamma));
+                skySoft  = pow(max(skySoft,  vec3(0.0)), vec3(gamma));
+            }
+            skySharp *= f.sunDir.w;
+            skySoft  *= f.sunDir.w;
+            skinSky = vec3(skySoft.r, mix(skySharp.g, skySoft.g, 0.6), mix(skySharp.b, skySoft.b, 0.3));
+            const float skyLum = dot(skinSky, vec3(0.2126, 0.7152, 0.0722));
+            const float groundW = clamp(0.55 - 0.55 * skinWorldNsoft.z, 0.0, 1.0);
+            warmGround = vec3(1.05, 0.78, 0.58) * (skyLum * groundW * 0.55);
+        }
         const vec3 skinLit = (skinFlat + skinSky + warmGround) * baseColor;
         vec3 skinShaded = (gamma > 1.0) ? pow(max(skinLit, vec3(0.0)), vec3(invGamma)) : skinLit;
         float skinFogKeep = 1.0;

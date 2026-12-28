@@ -72,6 +72,11 @@ void SkinShaders::UpdateSettings() {
 	SkyReflection = std::clamp(TheSettingManager->GetSettingF("Shaders.Skin.Main", "SkyReflection"), 0.0f, 2.0f);
 	RainWetness = std::clamp(TheSettingManager->GetSettingF("Shaders.Skin.Main", "RainWetness"), 0.0f, 1.0f);
 	VanillaMatchedHighlights = std::clamp(TheSettingManager->GetSettingF("Shaders.Skin.Main", "VanillaMatchedHighlights"), 0.0f, 1.0f);	// UNOFFICIAL 2026-11-05 (PB NVR's skin lighting)
+	{
+		SettingManager::Configuration::ConfigNode matchNode;
+		MatchBodyToHead = TheSettingManager->Config.FillNode(&matchNode, "Shaders.Skin.Main", "MatchBodyToHead")
+			? std::clamp(matchNode.FloatValue, 0.0f, 1.0f) : 0.85f;
+	}
 	MuteGameHighlights = TheSettingManager->GetSettingI("Shaders.Skin.Main", "MuteGameHighlights") != 0;
 	DebugView = std::clamp(TheSettingManager->GetSettingI("Shaders.Skin.Debug", "DebugView"), 0, DebugViewCount);
 	BindFaceGenMaps = TheSettingManager->GetSettingI("Shaders.Skin.Debug", "BindFaceGenMaps") != 0;

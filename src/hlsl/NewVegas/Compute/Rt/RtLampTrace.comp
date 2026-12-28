@@ -154,6 +154,10 @@ bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float
 			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
 			continue;
 		}
+		if (pass == 0 && !oneSided && !frontHit && hitDist < 1.5) {
+			curTMin = min(1.5 * invLen, tMax);
+			continue;
+		}
 		return !oneSided || !frontHit;
 	}
 	return false;
@@ -192,6 +196,10 @@ float closestBlocker(vec3 origin, vec3 segment, float tMin, float tMax, uint mas
 		const bool frontHit = rayQueryGetIntersectionFrontFaceEXT(q, true);
 		if (pass == 0 && (ci & NVR_RT_CUSTOM_ACTOR) != 0u && (hitDist < 3.5 || (!oneSided && !frontHit && hitDist < 5.5))) {
 			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
+			continue;
+		}
+		if (pass == 0 && !oneSided && !frontHit && hitDist < 1.5) {
+			curTMin = min(1.5 * invLen, tMax);
 			continue;
 		}
 		if (oneSided && frontHit) return -1.0;
@@ -311,12 +319,13 @@ void main() {
 					vec3 t = normalize(cross(dir, abs(dir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
 					vec3 bt = cross(dir, t);
 					// a uniform point of the disc: a per-pixel pattern stepped per frame and decorrelated per lamp (golden ratios)
-					float rr = lb.w * sqrt(fract(u1 + p.sigma.y * 0.61803399 + float(k) * 0.38196601));
+					float rr = min(lb.w * sqrt(fract(u1 + p.sigma.y * 0.61803399 + float(k) * 0.38196601)), sqrt(d2) * 0.35);
 					float ang = 6.2831853 * fract(u2 + p.sigma.y * 0.75487767 + float(k) * 0.56984029);
 					vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+					if (dot(segment, normal) <= 0.0) segment = toLamp;
 					float invLen = inversesqrt(dot(segment, segment));
 					float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
-					float tMin = min(offset * invLen, tEnd);
+					float tMin = min(min(offset * 0.45, 0.40) * invLen, tEnd);
 					float th;
 					if (sigmaFar == sigmaNear) {
 						th = closestBlocker(origin, segment, tMin, tEnd, sigmaFar, invLen);
@@ -361,12 +370,13 @@ void main() {
 			vec3 bt = cross(dir, t);
 			uint lit = 0u;
 			for (uint i = 0u; i < rays; i++) {
-				float rr = lb.w * sqrt((float(i) + 0.5) / float(rays));
+				float rr = min(lb.w * sqrt((float(i) + 0.5) / float(rays)), dist * 0.35);
 				float ang = float(i) * 2.3999632 + spin;
 				vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+				if (dot(segment, normal) <= 0.0) segment = toLamp;
 				float invLen = inversesqrt(dot(segment, segment));
 				float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
-				float tMin = min(offset * invLen, tEnd);
+				float tMin = min(min(offset * 0.45, 0.40) * invLen, tEnd);
 				bool ok;
 				if (farMask == nearMask) {
 					ok = !blocked(origin, segment, tMin, tEnd, farMask, invLen);

@@ -23,9 +23,13 @@ void main() {
     float roughness;
     float amount = Reflectivity(pixelUV, depth, N, roughness);
     if (amount <= 0.0) { o_color = vec4(0.0); o_dir = vec4(0.0); o_ray = vec4(0.0); return; }
+    // On water and curved clutter glass (bottles/cups/jars), disable MirrorJitter consistently across RayGen / RT helper / Resolve
+    // so tiny curved glass silhouettes and coastlines never hop between jittered and un-jittered texels frame-to-frame.
+    const bool skipMirrorJitter = SurfaceWater || (SurfaceGlass && SurfaceGlassData.b > 0.5);
+    if (skipMirrorJitter && RtOn && rtc.rt5.w > 0.5) roughness = max(roughness, RtMirrorJitterRoughness);
     // UNOFFICIAL 2026-11-08 (perf-reflfix4) MirrorJitter: a mirror pixel's ray leaves from this frame's point of the texel (RtMirrorJitter.glsl;
     // the helper and Resolve move the same point), where that point is the same reflecting surface (else the centre, as before)
-    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV)) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
+    if (RtOn && rtc.rt5.w > 0.5 && !ViewModelAt(pixelUV) && !skipMirrorJitter) {   // (2026-11-09: ViewModelAt, any first-person pixel: its depth is not the world's)
         const vec2 j = RtMirrorJitter(rtc.rt5.w, roughness);
         if (j != vec2(0.0)) {
             const vec2 at = pixelUV + j * LowTexel;
@@ -33,7 +37,7 @@ void main() {
             const vec3 jN = ViewNormal(at);
             float jRough;
             const float jAmount = Reflectivity(at, jDepth, jN, jRough);
-            if (jAmount > 0.0 && jRough < RtMirrorJitterRoughness && abs(jDepth - depth) < depth * 0.05 + 4.0 && !ViewModelAt(at)) {
+            if (jAmount > 0.0 && jRough < RtMirrorJitterRoughness && abs(jDepth - depth) < depth * 0.05 + 4.0 && dot(jN, N) > 0.96 && !ViewModelAt(at)) {
                 pixelUV = at; depth = jDepth; N = jN; amount = jAmount; roughness = jRough;
             }
             else {   // the centre's surface globals back; marked not a jittered mirror pixel (0.03: the helper and Resolve then use the centre)
@@ -86,12 +90,14 @@ void main() {
         vec3 Ht = normalize(vec3(a * Nh.x, a * Nh.y, max(0.0, Nh.z)));
         H = normalize(tangent * Ht.x + bitangent * Ht.y + N * Ht.z);
     }
-    // Smooth ramp from exact mirror ray at <= 0.02 to full GGX half-vector spread by 0.06, eliminating the hard 0.03 cliff.
-    float mirrorBlend = smoothstep(0.02, 0.06, roughness);
+    // Smooth ramp from exact mirror ray at <= 0.02 to full GGX half-vector spread by 0.06.
+    // Keep water at exact mirrorBlend = 0.0 (zero random GGX scatter & zero SSR step jitter) even when
+    // roughness is bumped to RtMirrorJitterRoughness to suppress MirrorJitter along coastlines.
+    float mirrorBlend = SurfaceWater ? 0.0 : smoothstep(0.02, 0.06, roughness);
     H = normalize(mix(N, H, mirrorBlend));
     vec3 R = reflect(V, H);
     if (dot(R, N) <= 0.0) R = reflect(V, N);   // spread below the surface: the plain mirror direction
-    if (!weapon) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons (depth finite differences scatter across curved folds)
+    if (!weapon && !SurfaceGlass) R = AboveSurface(pixelUV, position, R);   // (2026-11-05/21) never under world surfaces; skip on weapons & curved glass (depth finite differences scatter/facet)
 
     // March: steps that grow along the ray (fine near the surface, coarse far off), the first one shifted by the noise.
     float jitter = mix(0.5, GradientNoise(vpos + vec2(11.0, 71.0)), mirrorBlend);
@@ -111,7 +117,7 @@ void main() {
             float sceneZ = readDepthLod(at);
             float behind = p.z - sceneZ;
             float thickness = (max(abs(p.z - lastZ), 20.0) * 1.5 + t * 0.03) * ThicknessScale;
-            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - cb.waterSettings.x) < max(6.0, sceneZ * 0.004);
+            bool isSelfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(at).z * sceneZ - cb.waterSettings.x) < min(max(4.0, sceneZ * 0.0012), 16.0);
             if (!isSelfWater && behind > 0.0 && behind < thickness && sceneZ < farZ * 0.98) { hitT = t; searching = false; }
             else { lastT = t; lastZ = p.z; }
         }
@@ -133,12 +139,16 @@ void main() {
         // back-face test on a farther stretch of the same plane (dot < 0.2 at a grazing angle), so the water reflected its own dark colour
         // (a band below the far shore, smears under posts: a tester's shot, og-lake). Such a hit is no hit: the ray goes to the helper.
         float hitDepth = readDepthLod(hit);
-        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < max(6.0, hitDepth * 0.004);
+        // Only reject hits that are actually flat water at water height (not distant beaches, piers, or cliffs just above waterline)
+        bool selfWater = SurfaceWater && abs(cb.cameraPosition.z + toWorld(hit).z * hitDepth - cb.waterSettings.x) < min(max(4.0, hitDepth * 0.0012), 16.0)
+            && ViewToWorldDir(hitNormal).z > 0.88;
         if (!IsWeapon(hit) && dot(hitNormal, R) < 0.2 && !selfWater) {
             o_marchHit = vec4(hi, 0.0, 0.0, 0.0);   // (2026-11-07)
             colour = linearize(textureLod(sampler2D(t_rendered, LINEAR_S), hit, 0.0).rgb);
             vec2 edge = min(rectToScreen(hit), 1.0 - rectToScreen(hit));   // (2026-11-03: the screen's edges, as the .fx)
-            confidence = saturate(min(edge.x, edge.y) * 12.0) * (1.0 - smoothstep(0.75, 1.0, hi / RayLength));
+            // Keep sharp water SSR all the way near the left/right screen edges (~1.5% border vs 8.3%) so distant mountains
+            // beyond RtDistance do not blur into the low-res cubemap along the outer edges of the viewport.
+            confidence = saturate(min(edge.x, edge.y) * (SurfaceWater ? 64.0 : 12.0)) * (1.0 - smoothstep(0.75, 1.0, hi / RayLength));
         }
     }
     // RT: the ray for the helper where the screen did not fully answer (RT DebugView 3 drops the screen's answer: a ray everywhere).

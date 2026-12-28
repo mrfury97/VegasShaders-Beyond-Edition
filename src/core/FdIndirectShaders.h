@@ -42,7 +42,8 @@ namespace FdIndirectShaders {
 		"  float distTol = vm ? (d * max(G.x, 0.12f) + max(G.y, 4.0f)) : (d * G.x + G.y);"
 		"  bool vmValid = vm && c.a > 0.99f && abs(c.b - d) <= distTol;"
 		"  float3 smoothFallback = vmValid ? vs : vb;"
-		"  bool take = m.r > 0.5f && abs(m.g) <= 1.001f && c.a > 0.99f && abs(c.b - d) <= distTol && z < P.w * 0.99f &&"
+		"  bool isSkin = c.a > 3.5f;"
+		"  bool take = !isSkin && m.r > 0.5f && abs(m.g) <= 1.001f && c.a > 0.99f && abs(c.b - d) <= distTol && z < P.w * 0.99f &&"
 		"    (vmValid || dot(vb, vs) > P.z) && ndv < -0.02f * d;"
 		"  float fade = G.w > G.z ? max(smoothstep(G.z, G.w, d), smoothstep(-0.12f, -0.02f, ndv / max(d, 1e-4f))) : 0.0f;"
 		"  float3 bl = fade > 0.0f ? lerp(vn, smoothFallback, fade) : vn;"
@@ -67,6 +68,7 @@ namespace FdIndirectShaders {
 		"  float metal = abs(model - 4.0f) < 0.5f ? 0.0f : saturate((m.r - floor(m.r + 0.004f)) / 0.484375f);"
 		"  if (model > 4.5f && model < 9.5f) return float4(1.0f, 0.0f, 0.5f, 0.0f);"
 		"  float b = m.b < -1.99f && m.b > -3.01f ? -2.0f - m.b : m.b; clip(b);"
+		"  if (abs(model - 15.0f) < 0.5f && spec > 0.5f) return float4(saturate(b), 0.0f, 1.0f, 0.0f);"
 		"  return float4(saturate(b), metal, (spec > 0.5f || metal > 0.02f) && (model < 3.5f || model > 10.5f) ? 1.0f : 0.5f, 0.0f); }";
 
 	// AmbientLight's albedo (NVR_ALAlbedo, s12 of its Apply and balance passes): validates COLOR1 against TESR_DepthBuffer
@@ -96,7 +98,8 @@ namespace FdIndirectShaders {
 		"  float metal = 0.0f;"
 		"  if (G.y > 0.5f) {"
 		"    float4 m = tex2D(M, uv);"
-		"    metal = (m.r > 0.5f && abs(floor(m.r + 0.01f) - 4.0f) >= 0.5f && abs(floor(m.r + 0.01f) - 20.0f) >= 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
+		"    float mc = floor(m.r + 0.01f); float mMod = mc >= 15.5f ? mc - 16.0f : mc;"
+		"    metal = (m.r > 0.5f && abs(mMod - 4.0f) > 0.5f && abs(mMod - 15.0f) > 0.5f) ? saturate((m.r - floor(m.r + 0.004f)) / 0.484375f) : 0.0f;"
 		"  }"
 		"  float gain = G.y > 0.5f ? G.x : 1.0f;"
 		"  return float4(max(a.rgb, 0.0f) * (1.0f - metal) * gain, a.a); }";

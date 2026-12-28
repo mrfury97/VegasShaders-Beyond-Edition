@@ -5,6 +5,7 @@
 #include "Reflections.glsl"
 #include "ReflLampHighlight.glsl"   // (2026-11-08 perf-reflfix3) MirrorLampHighlight
 #include "ReflMetalF0.glsl"         // (2026-11-08 perf-reflfix4) fallback metal F0 when AlbedoBuffer is unavailable
+#include "SplitSumGGX.glsl"
 
 // (2026-11-22 upstream 1.1.3 merge) upstream's t_albedo (binding 28) and t_capNormals (29) are the textures Reflections.glsl declares as
 // t_gbAlbedo (30) and t_gbNormals (31), whose bindings 28 / 29 here hold this fork's film and smooth normals: read through those
@@ -17,11 +18,7 @@ float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
 
 vec3 MultiScatterMetalBoost(vec3 f0, float r, float NdotV, float metal) {
     if (metal <= 0.001) return vec3(1.0);
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 mixed = r * c0 + c1;
-    float a004 = min(mixed.x * mixed.x, exp2(-9.28 * NdotV)) * mixed.x + mixed.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + mixed.zw;
+    vec2 ab = SplitSumGGX(r, NdotV);
     float ess = clamp(ab.x + ab.y, 0.12, 1.0);
     vec3 comp = 1.0 + f0 * (1.0 / ess - 1.0);
     return mix(vec3(1.0), min(comp, vec3(2.2)), metal);
@@ -100,11 +97,7 @@ vec3 CandyCoatAbsorption(vec3 metalCol, float NdotV, float coatAmt, float metal)
 }
 
 vec3 EnvironmentFresnelF0Tinted(float roughness, float NdotV, vec3 F0, vec3 f90Scale) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    vec2 ab = SplitSumGGX(roughness, NdotV);
     float f90 = clamp(50.0 * dot(F0, vec3(0.3333)), 0.0, 1.0) * clamp(1.0 - roughness, 0.0, 1.0);
     vec3 F90 = max(vec3(f90) * f90Scale, F0);
     return F0 * ab.x + F90 * ab.y;
@@ -160,11 +153,7 @@ vec3 WetSkyReflectionLinear(vec3 r) {
 }
 
 float WetFilmReflectance(float NdotV, float rough, float gloss) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = rough * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
-    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    vec2 ab = SplitSumGGX(rough, NdotV);
     return clamp((0.02 * ab.x + ab.y) * gloss, 0.0, 1.0);
 }
 
@@ -353,7 +342,9 @@ void main() {
                 float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
                 float zDiff = abs(tapDepth - depth);
                 weight *= exp(-zDiff / tolerance);
-                weight *= max(pow(max(dot(centerNs, SmoothViewNormal(tapPixelUV)), 0.0), 12.0), 1.0e-3);
+                const vec3 upRefN = SurfaceGlass ? N : centerNs;
+                float nd = max(dot(upRefN, SmoothViewNormal(tapPixelUV)), 0.0);
+                weight *= (SurfaceGlass && SurfaceGlassData.b > 0.5) ? max(nd * nd, 0.15) : max(pow(nd, 12.0), 1.0e-3);
                 if (zDiff > tolerance * 4.0) weight *= 1.0e-4;
                 if (WeaponAt(tapPixelUV) != pixelWeapon) weight *= 1.0e-4;
                 vec4 tap = textureLod(sampler2D(t_buffer, POINT_S), at, 0.0);
@@ -466,6 +457,17 @@ void main() {
         float grazingBoost = pow(saturate(1.0 - NdotV), 3.2);
         float mirrorFloor = MirrorPuddleShare * saturate(PuddleMirror) * mix(0.02, 1.0, grazingBoost);
         share = max(share, vec3(mirrorFloor * SurfaceStanding * saturate(amount) * saturate(reflection.a)));
+    }
+    if (SurfaceGlass) {
+        // UNOFFICIAL 2026-12-28: Smooth physical-plus glass Fresnel decoupled from the 0.05 MirrorSmoothOnly cliff.
+        // SurfaceGlassData.a encodes glass polish class (1.0 display/poster/Vigor Tester, 0.75 exterior, 0.22 bottles, 0.0 dusty interior window).
+        float polish = SurfaceGlassData.a;
+        float roughKeep = 1.0 - smoothstep(0.04, 0.38, effRough);
+        float glassF0 = mix(0.04, mix(0.08, 0.42, polish), roughKeep);
+        float glassGraze = mix(0.55, 0.96, polish) * mix(0.55, 1.0, roughKeep);
+        float fres = pow(saturate(1.0 - NdotV), mix(4.2, 2.4, polish));
+        float glassFres = mix(glassF0, glassGraze, fres);
+        share = vec3(saturate(amount * glassFres) * saturate(reflection.a));
     }
     vec3 reflected = Untame(reflection.rgb / max(reflection.a, 1.0e-4));
     if (any(isnan(reflected)) || any(isinf(reflected)) || isnan(reflection.a)) { o_color = color; return; }

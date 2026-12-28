@@ -429,11 +429,11 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0x68E20A2Cu }, { "ReflectionsRTResolve", 0xCF570959u }, { "ReflectionsRayGen", 0x65804B04u }, { "ReflectionsTemporal", 0x8CD48D79u },
-		{ "ReflectionsCapture", 0x48C95434u }, { "ReflectionsFilter", 0xD2A3D198u },
+		{ "ReflectionsComposite", 0xCC98FCDBu }, { "ReflectionsRTResolve", 0xCF75AEF1u }, { "ReflectionsRayGen", 0x9C74328Fu }, { "ReflectionsTemporal", 0xBBDA27A2u },
+		{ "ReflectionsCapture", 0x0E38E01Bu }, { "ReflectionsFilter", 0xD4D2500Fu },
 		{ "RtReflDenoiseOursReproject", 0x68822988u }, { "Rt\\ReflectionsRT", 0x5DB278C7u },
-		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x5B941841u }, { "Rt\\ReflectionsRTTexGlow", 0xCADF2215u },
-		{ "Rt\\ReflectionsRTAlphaTex", 0xC3195738u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0x77E8EF1Bu },
+		{ "Rt\\ReflectionsRTAlpha", 0xDE40151Fu }, { "Rt\\ReflectionsRTTex", 0x44557EC7u }, { "Rt\\ReflectionsRTTexGlow", 0x6E671285u },
+		{ "Rt\\ReflectionsRTAlphaTex", 0x518C1A10u }, { "Rt\\ReflectionsRTAlphaTexGlow", 0xD95BE588u },
 	};
 	char line[1024];
 	int n = sprintf_s(line, "UNOFFICIAL Reflections shader files (perf-reflfix4: silver mirror F0, rough metal's 5 x 5 tent, MirrorJitter; 2026-11-09: weapon mask):");

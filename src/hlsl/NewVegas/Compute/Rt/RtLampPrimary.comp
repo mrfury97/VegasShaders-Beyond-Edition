@@ -40,12 +40,12 @@ layout(set = 0, binding = 12, r16f) uniform readonly image2D alphaAtlas;
 #include "RtAlpha.glsl"
 #include "RtHit.glsl"
 
-struct Primary { bool hit; float t; uint instance; uint primitive; mat4x3 toScene; };
+struct Primary { bool hit; float t; uint instance; uint primitive; vec2 bary; mat4x3 toScene; };
 
 #define NVR_RT_CUSTOM_HIDDEN 2u
 Primary closest(vec3 origin, vec3 dir, uint mask, bool alpha, float tMax) {
 	Primary r;
-	r.hit = false; r.t = 1e30; r.instance = 0u; r.primitive = 0u; r.toScene = mat4x3(1.0);
+	r.hit = false; r.t = 1e30; r.instance = 0u; r.primitive = 0u; r.bary = vec2(0.0); r.toScene = mat4x3(1.0);
 	if (mask == 0u) return r;
 	rayQueryEXT q;
 	rayQueryInitializeEXT(q, scene, alpha ? 0u : gl_RayFlagsOpaqueEXT, mask, origin, 0.5, dir, tMax);
@@ -60,6 +60,7 @@ Primary closest(vec3 origin, vec3 dir, uint mask, bool alpha, float tMax) {
 		r.t = rayQueryGetIntersectionTEXT(q, true);
 		r.instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
 		r.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+		r.bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
 		r.toScene = rayQueryGetIntersectionObjectToWorldEXT(q, true);
 	}
 	return r;
@@ -89,6 +90,9 @@ void main() {
 	mat3 m = mat3(a.toScene);
 	vec3 n = normalize(transpose(inverse(m)) * objectNormal);
 	if (dot(n, dir) > 0.0) n = -n;   // face the camera (both faces are in the scene)
+	// UNOFFICIAL 2026-12-28: Use smooth interpolated vertex normals when available so curved thin furniture
+	// (plastic shell chairs, curved trims) does not lock shadows into sharp flat-triangle patches or self-intersect.
+	n = rtHitSmoothNormal(a.instance, a.primitive, a.bary, n, m, dir);
 	vec3 viewNormal = vec3(dot(n, normalize(p.right.xyz)), dot(n, normalize(p.up.xyz)), dot(n, p.forward.xyz));
 	imageStore(depthImage, pixel, vec4(viewZ / p.forward.w));
 	imageStore(normalImage, pixel, vec4(viewNormal * 0.5 + 0.5, 1.0));

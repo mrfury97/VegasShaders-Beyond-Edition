@@ -61,7 +61,10 @@ namespace GlassMask {
 	}
 
 	inline IDirect3DPixelShader9* Compile(IDirect3DDevice9* d, const char* profile) {
-		static const char kSource[] = "float4 main() : COLOR0 { return float4(1.0, 1.0, 1.0, 1.0); }";
+		// UNOFFICIAL 2026-12-28: c0 encodes per-object glass rules into A8R8G8B8 GlassMask:
+		//   r = reflection strength weight (0..1; >0.02 = glass), g = min roughness floor,
+		//   b = curved clutter flag (bottles/cups/jars), a = glass polish / Fresnel boost (0 dusty interior window .. 1 crisp display/poster).
+		static const char kSource[] = "float4 c0 : register(c0); float4 main() : COLOR0 { return c0; }";
 		ID3DXBuffer* code = nullptr;
 		ID3DXBuffer* errors = nullptr;
 		IDirect3DPixelShader9* ps = nullptr;
@@ -110,12 +113,14 @@ namespace GlassMask {
 	}
 
 	// Right after a see-through draw: the same draw once more into the mask (the bound vertex shader and streams as they are).
-	template <typename DrawFn> inline void Redraw(IDirect3DDevice9* d, DrawFn draw) {
+	template <typename DrawFn> inline void Redraw(IDirect3DDevice9* d, const float rgba[4], DrawFn draw) {
 		IDirect3DVertexShader9* vs = nullptr;
 		d->GetVertexShader(&vs);
 		const bool isVs3 = IsVertexShader3(vs);
 		if (vs) vs->Release();
 		IDirect3DPixelShader9* mine = isVs3 ? PS3 : PS2;	// vs_3_0 needs ps_3_0; fixed function / vs_2_x take ps_2_0
+		float prevC0[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		const bool gotC0 = SUCCEEDED(d->GetPixelShaderConstantF(0, prevC0, 1));
 		IDirect3DSurface9* rt0 = nullptr;
 		IDirect3DSurface9* extra[3] = {};
 		IDirect3DPixelShader9* ps = nullptr;
@@ -149,6 +154,7 @@ namespace GlassMask {
 		d->SetViewport(&vp);
 		if (scissorOn) d->SetScissorRect(&scissor);
 		d->SetPixelShader(mine);
+		d->SetPixelShaderConstantF(0, rgba, 1);
 		d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
 		d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
 		// Broken/shattered glass uses alpha-test cutouts in the main pass; match only the depth that survived alpha test.
@@ -163,6 +169,7 @@ namespace GlassMask {
 		d->SetViewport(&vp);
 		if (scissorOn) d->SetScissorRect(&scissor);
 		d->SetPixelShader(ps);
+		if (gotC0) d->SetPixelShaderConstantF(0, prevC0, 1);
 		d->SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
 		d->SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
 		d->SetRenderState(D3DRS_ZFUNC, zfunc);

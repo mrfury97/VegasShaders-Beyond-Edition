@@ -467,6 +467,18 @@ TerrainBlendGap terrainBlendGap(float2 screenPos, float3 landPos, float landView
         float3 oD = terrainBlendObject(uv + float2(0.0f, texel.y), landPos + dPy, landViewDepth + dZy, eye);
         float3 oU = terrainBlendObject(uv - float2(0.0f, texel.y), landPos - dPy, landViewDepth - dZy, eye);
         float3 eR = oR - o, eL = o - oL, eD = oD - o, eU = o - oU;
+        // UNOFFICIAL 2026-12-27: Suppress false blend seams along the buried outer silhouette border of flat meshes
+        // lying parallel beneath terrain (e.g., Searchlight glowing muckpool quads). A real ground-contact seam emerges
+        // from the terrain (a neighbor has covered <= 0.25) or remains continuous; a buried mesh's outer border is
+        // underground (covered > 0.5, cMin > 0.25) while an adjacent pixel drops sharply into empty void (> limit + 48).
+        const float cR = gap.covered - dot(eR - dPx, normal);
+        const float cL = gap.covered + dot(eL - dPx, normal);
+        const float cD = gap.covered - dot(eD - dPy, normal);
+        const float cU = gap.covered + dot(eU - dPy, normal);
+        if (gap.covered > 0.5f && min(min(cR, cL), min(cD, cU)) > 0.25f && max(max(cR, cL), max(cD, cU)) > max(limit, gap.covered + 48.0f)) {
+            gap.covered = -1.0f;
+            return gap;
+        }
         float lenR = length(eR), lenL = length(eL), lenD = length(eD), lenU = length(eU);
         float3 ex = lenR < lenL ? eR : eL;   // the side without a jump
         float3 ey = lenD < lenU ? eD : eU;

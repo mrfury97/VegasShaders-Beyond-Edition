@@ -194,10 +194,11 @@ namespace RtScenePick {
 	// RtHit.glsl rtHitMap multiplies the skin texture's colour by it (record kind skin, flag 0x40, bits 8-15 non-zero).
 	constexpr uint32_t kSkinGainShift = 8u;
 	constexpr float kSkinGainUnit = 32.0f;
+	constexpr uint32_t kSkinGainRgbSentinel = 255u;	// UNOFFICIAL 2026-12-27: skinCode == 255 -> RtHit.glsl reads per-channel linear RGB tint from record.albedo.rgb
 	inline uint32_t SkinGainCode(float gainLinear) {
 		if (!(gainLinear > 0.0f)) return 0u;
 		int k = (int)(gainLinear * kSkinGainUnit + 0.5f);
-		return (uint32_t)(k < 1 ? 1 : k > 255 ? 255 : k);
+		return (uint32_t)(k < 1 ? 1 : k > 254 ? 254 : k);
 	}
 	inline float SkinGainOf(uint32_t flags) { return float((flags >> kSkinGainShift) & 0xFFu) / kSkinGainUnit; }
 	inline float SrgbEncode(float l) { l = l < 0.0f ? 0.0f : l > 1.0f ? 1.0f : l; return l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f; }

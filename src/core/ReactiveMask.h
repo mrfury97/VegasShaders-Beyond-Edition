@@ -76,13 +76,21 @@ namespace ReactiveMask {
 
 	inline bool Compile(IDirect3DDevice9* d) {
 		if (PS) return true;
-		// s0 the opaque copy, s1 the final copy; c0 x ReactiveMask, y ReactiveMax, z ReactiveThreshold.
+		// s0 the opaque copy, s1 the final copy, s2 optional GlassMask; c0 x ReactiveMask, y ReactiveMax, z ReactiveThreshold, w glassMaskValid.
+		// UNOFFICIAL 2026-12-28: Add a dark-room relative-contrast term (gated on dAbs > 0.012) plus curved GlassMask (.b > 0.5)
+		// so semi-transparent glass bottles/pitchers in dim interiors cross DlssBiasMask's 0.45 cutoff and do not dissolve/ghost
+		// into the shelf behind them under DLSS motion, while keeping puddles (0.25) and grass (0.40) untouched.
 		static const char* kPS =
-			"sampler2D O : register(s0); sampler2D C : register(s1); float4 K : register(c0);"
+			"sampler2D O : register(s0); sampler2D C : register(s1); sampler2D G : register(s2); float4 K : register(c0);"
 			"float reactive(float2 uv) {"
 			"  float3 o = max(tex2D(O, uv).rgb, 0.0f); float3 c = max(tex2D(C, uv).rgb, 0.0f);"
-			"  float3 e = abs(c / (1.0f + c) - o / (1.0f + o));"
-			"  float r = max(max(e.r, e.g), e.b) * K.x;"
+			"  float3 eo = o / (1.0f + o); float3 ec = c / (1.0f + c);"
+			"  float3 e = abs(ec - eo);"
+			"  float dAbs = max(max(e.r, e.g), e.b);"
+			"  float baseL = max(max(eo.r, eo.g), eo.b);"
+			"  float dRel = dAbs > 0.012f ? (dAbs / (baseL + 0.08f)) * 2.2f : 0.0f;"
+			"  float r = max(dAbs * K.x, dRel);"
+			"  if (K.w > 0.5f && tex2D(G, uv).b > 0.5f) r = max(r, 0.85f);"
 			"  return r < K.z ? 0.0f : min(r, K.y); }"
 			"float4 main(float2 uv : TEXCOORD0) : COLOR0 { float r = reactive(uv); return float4(r, r, r, 1.0f); }"
 			"float4 count(float2 uv : TEXCOORD0) : COLOR0 { clip(reactive(uv) - 0.1f); return 0.0f; }";
@@ -121,7 +129,7 @@ namespace ReactiveMask {
 	}
 
 	// RenderWorldSceneGraphHook, after the world scene and its depth resolve (before any NVR effect, the weapon and a v2 upscale).
-	inline void Build(IDirect3DDevice9* d) {
+	inline void Build(IDirect3DDevice9* d, IDirect3DTexture9* glassMaskTex = nullptr) {
 		const float scale = Scale();
 		if (!Failed && !(scale > 0.0f) && WantCopies && OpaqueFrame == FrameNumber() && CopiesFrame != FrameNumber()) {	// (2026-11-10) the copies alone
 			D3DSURFACE_DESC ct = {};
@@ -166,8 +174,9 @@ namespace ReactiveMask {
 		d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
 		d->SetTexture(0, Opaque);
 		d->SetTexture(1, Final);
+		d->SetTexture(2, glassMaskTex ? glassMaskTex : Final);
 		const float k[4] = { scale, std::clamp(TheSettingManager->GetSettingF("Shaders.TAA.FSR", "ReactiveMax"), 0.0f, 1.0f),
-			(std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.TAA.FSR", "ReactiveThreshold")), 0.0f };
+			(std::max)(0.0f, TheSettingManager->GetSettingF("Shaders.TAA.FSR", "ReactiveThreshold")), glassMaskTex ? 1.0f : 0.0f };
 		d->SetPixelShaderConstantF(0, k, 1);
 		struct V { float x, y, z, w, u, v; };
 		const float w = (float)Width, h = (float)Height;

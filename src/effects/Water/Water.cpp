@@ -33,6 +33,7 @@ void WaterShaders::UpdateConstants() {
 	d.waterSettings.z = TheShaderManager->GameState.isUnderwater;
 	p.waterSettings.x = d.waterSettings.x;
 	p.waterSettings.z = d.waterSettings.z;
+	p.shorelineParams.y = TheShaderManager->GameState.isExterior ? 1.0f : 0.0f;
 
 	// distant (LOD) water takes TESWorldSpace::GetLODWaterType (follows parent world & falls back to pDefaultWater)
 	if (TESWorldSpace* worldSpace = Player->GetWorldSpace()) {

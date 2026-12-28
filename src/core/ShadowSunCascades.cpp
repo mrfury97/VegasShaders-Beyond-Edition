@@ -454,7 +454,39 @@ void ShadowManager::WalkSunObject(NiAVObject* Object, unsigned mask, bool isLODL
 	};
 	const int skinned = geo->skinInstance ? skinnedGeoPass->TestObject(geo) : 0;
 	const UInt8 dyn = (WalkSunDynamic || skinned == 1) ? 1 : 0;
-	if (skinned) { if (skinned == 1) add(mask, geo, kSunSkinned, 1); return; }
+	if (skinned) {
+		// UNOFFICIAL 2026-12-27: Non-actor bone-skinned waving flags/banners (e.g. NV_NCRFlag01BASE19:0 & BASE20:0)
+		// are two 0.1 mm-apart back-to-back waving sheets; rendering them into sun shadow cascades causes severe
+		// blotchy self-shadowing across the flag folds whenever evaluated via ShadowNear/Dynamic.
+		if (skinned == 1 && !WalkSunIsActor) {
+			bool isSkinnedFlagOrCloth = false;
+			if (const char* gname = geo->m_pcName) {
+				auto containsCI = [](const char* s, const char* pat) {
+					const size_t n = strlen(pat);
+					for (; *s; ++s) if (!_strnicmp(s, pat, n)) return true;
+					return false;
+				};
+				if (containsCI(gname, "flag") || containsCI(gname, "banner")) isSkinnedFlagOrCloth = true;
+			}
+			if (!isSkinnedFlagOrCloth) {
+				BSShaderProperty* sp = (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade);
+				if (sp && sp->IsLightingProperty()) {
+					NiSourceTexture** textures = ((BSShaderPPLightingProperty*)sp)->ppTextures[0];
+					const NiSourceTexture* diffuse = textures ? *textures : nullptr;
+					if (diffuse && diffuse->ddsPath1) {
+						auto it = ClothWind::ByTexture.find(diffuse);
+						if (it != ClothWind::ByTexture.end() && it->second.first == diffuse->ddsPath1)
+							isSkinnedFlagOrCloth = it->second.second;
+						else
+							isSkinnedFlagOrCloth = ClothWind::IsClothTexture(diffuse->ddsPath1);
+					}
+				}
+			}
+			if (isSkinnedFlagOrCloth) return;
+		}
+		if (skinned == 1) add(mask, geo, kSunSkinned, 1);
+		return;
+	}
 	if (speedTreePass->TestObject(geo)) { add(mask, geo, kSunTree, dyn); return; }
 
 	int lodLand = -1, alpha = -1, opaque = -1;	// -1: not tested yet

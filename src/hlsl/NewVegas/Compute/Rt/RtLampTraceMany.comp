@@ -114,6 +114,10 @@ bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float
 			curTMin = min(((!oneSided && !frontHit) ? 5.5 : 3.5) * invLen, tMax);
 			continue;
 		}
+		if (pass == 0 && !oneSided && !frontHit && hitDist < 1.5) {
+			curTMin = min(1.5 * invLen, tMax);
+			continue;
+		}
 		if (oneSided && frontHit) return false;
 		if (trackPeople && (ci & NVR_RT_CUSTOM_ACTOR) != 0u) peopleBlock = true;
 		return true;
@@ -123,7 +127,7 @@ bool blocked(vec3 origin, vec3 segment, float tMin, float tMax, uint mask, float
 
 // One ray from the point to a point of lamp s's disc (radius r, angle ang): true when it reaches the lamp. As RtLampTrace.comp: two
 // segments (far mask, then the near mask over the last LampModelDistance), stopping short of the lamp.
-bool reaches(vec3 origin, float offset, int s, float rr, float ang) {
+bool reaches(vec3 origin, vec3 normal, float offset, int s, float rr, float ang) {
 	vec3 toLamp = lampA[s].xyz - origin;
 	float dist = length(toLamp);
 	float stop = max(p.params.z, lampB[s].z);
@@ -131,10 +135,14 @@ bool reaches(vec3 origin, float offset, int s, float rr, float ang) {
 	vec3 dir = toLamp / dist;
 	vec3 t = normalize(cross(dir, abs(dir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
 	vec3 bt = cross(dir, t);
-	vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * rr;
+	// UNOFFICIAL 2026-12-27: Clamp oversized lamp discs so disc samples never fire downward under floors/behind walls
+	float clampedR = min(rr, dist * 0.35);
+	vec3 segment = toLamp + (t * cos(ang) + bt * sin(ang)) * clampedR;
+	if (dot(segment, normal) <= 0.0) segment = toLamp;
 	float invLen = inversesqrt(dot(segment, segment));
 	float tEnd = clamp(1.0 - stop * invLen, 0.0, 1.0);
-	float tMin = min(offset * invLen, tEnd);
+	// origin is already displaced off the surface by normal * offset; keep tMin small so rays don't skip doorway/floor seams
+	float tMin = min(min(offset * 0.2, 0.25) * invLen, tEnd);
 	uint farMask = uint(p.params2.y), nearMask = uint(p.params2.z);
 	if (farMask == nearMask) return !blocked(origin, segment, tMin, tEnd, farMask, invLen);
 	float tSplit = clamp(1.0 - p.params2.x * invLen, tMin, tEnd);
@@ -242,7 +250,7 @@ void main() {
 			rr = lampB[s].w * sqrt(random01());
 			ang = 6.2831853 * random01();
 		}
-		bool ok = reaches(origin, offset, s, rr, ang);
+		bool ok = reaches(origin, normal, offset, s, rr, ang);
 		if (j < exact0) lit0 += ok ? 1u : 0u;
 		else if (j < exact0 + exact1) lit1 += ok ? 1u : 0u;
 		else litRest += ok ? 1.0 : 0.0;

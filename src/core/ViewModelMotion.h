@@ -197,7 +197,9 @@ namespace ViewModelMotion {
 		camRelView._44 = 1.0f;
 		D3DXMATRIX fpInvView;
 		if (TheRenderManager && D3DXMatrixInverse(&fpInvView, nullptr, &camRelView)) {
-			fpInvView._14 = fpInvView._24 = fpInvView._34 = 0.0f;
+			// UNOFFICIAL 2026-12-19: _14 = 1.0f keeps first-person camera viewDir flag active (matches RenderFirstPersonHook).
+			fpInvView._14 = 1.0f;
+			fpInvView._24 = fpInvView._34 = 0.0f;
 			fpInvView._41 = fpInvView._42 = fpInvView._43 = 0.0f;
 			fpInvView._44 = 1.0f;
 			TheRenderManager->InvViewMatrix = fpInvView;

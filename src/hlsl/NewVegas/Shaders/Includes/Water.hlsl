@@ -120,14 +120,18 @@ float4 getRTWaterReflection(PS_INPUT IN, float3 surfaceNormal, float3 eyeDir, fl
     float4 clipBase = mul(float4(pBase, 1.0), TESR_RTWaterReproject);
     float2 uvBase = clipBase.xy / max(clipBase.w, 1.0e-4) * float2(0.5, -0.5) + 0.5;
     float3 p = pBase;
-    p.xy += (refractionCoeff * 0.65) * surfaceNormal.xy;
+    // Gently damp wave-reprojection offset at very far LOD distances so distant shorelines/piers don't hop onto dry land
+    float farWaveDamp = 1.0 / (1.0 + length(pBase) * 0.00018);
+    p.xy += (refractionCoeff * 0.65 * farWaveDamp) * surfaceNormal.xy;
     float4 clip = mul(float4(p, 1.0), TESR_RTWaterReproject);
     float2 uv = clip.xy / max(clip.w, 1.0e-4) * float2(0.5, -0.5) + 0.5;
 
-    float fadeW = max(0.035 * edge, 1.0e-4);
-    float edgeFade = (clip.w > 0.0 ? 1.0 : 0.0)
-        * smoothstep(0.0, fadeW, uv.x) * smoothstep(0.0, fadeW, edge - uv.x)
-        * smoothstep(0.0, fadeW, uv.y) * smoothstep(0.0, fadeW, edge - uv.y);
+    // Never permanently fade out valid in-frame RT water pixels at left/right screen edges: only fade smoothly into
+    // the 360 cubemap when fast camera pan pushes reprojection past the frame border (overDist > 1.5%..6% of screen).
+    float2 over = max(max(-uvBase, uvBase - edge), float2(0.0, 0.0));
+    float overDist = max(over.x, over.y);
+    float edgeFade = (clipBase.w > 0.0 ? 1.0 : 0.0)
+        * (TESR_RTWaterData.y > 1.5 ? (1.0 - smoothstep(0.015 * edge, 0.06 * edge, overDist)) : (overDist < 0.06 * edge ? 1.0 : 0.0));
 
     const float validWaterMax = -0.95;
     float2 uvC = clamp(uv, uvLo, uvHi);
@@ -182,8 +186,8 @@ float4 getRTWaterReflection(PS_INPUT IN, float3 surfaceNormal, float3 eyeDir, fl
         float3 r = reflect(-eyeDir, cubeN);
         r.z = max(r.z, 0.015);
         float waterRough = saturate(TESR_RTWaterData.y - 2.0);
-        float envLod = clamp(waterRough * 6.0, 0.1, 4.0);
-        float envCoarseLod = min(envLod + 2.0, 6.0);
+        float envLod = clamp(waterRough * 4.0, 0.0, 2.5);
+        float envCoarseLod = min(envLod + 1.25, 4.0);
         float4 envSharp = texCUBElod(TESR_ReflectionsEnv, float4(r, envLod));
         float4 envCoarse = texCUBElod(TESR_ReflectionsEnv, float4(r, envCoarseLod));
         float4 envM = envSharp + envCoarse * (1.0 - saturate(envSharp.a));
@@ -249,6 +253,94 @@ float4 getSpecular(float3 waveN, float3 toSun, float3 toEye, float3 sunTint, flo
     float cosV = shades(N, toEye);
     float3 F = FresnelShlick(0.08, H, toEye);
     return float4(under.rgb + BRDF(0.02, F, cosV, cosL, cosH) * sunTint * boost * cosL, 1);
+}
+
+// Experimental fork (RayEngine Glitter.h — Cox & Munk 1954 + Deliot & Belcour 2023):
+// Aliasing-free microfacet sun glints on sunlit water: world-locked capillary cells with
+// soft round sparks up close that converge analytically to the Cox-Munk glitter path at distance.
+float waterGlintHash(float3 p3) {
+    p3 = frac(p3 * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float waterGlintDot(float2 inCell, float2 cid, float seed) {
+    float radius = 0.34f + 0.14f * waterGlintHash(float3(cid, seed + 2.0f));
+    float room = 1.0f - 2.0f * radius;
+    float2 center = float2(
+        radius + room * waterGlintHash(float3(cid, seed + 3.0f)),
+        radius + room * waterGlintHash(float3(cid.yx, seed + 4.0f)));
+    float edge = saturate((length(inCell - center) / radius - 0.65f) * (1.0f / 0.35f));
+    return (1.0f - edge * edge * (3.0f - 2.0f * edge)) / (0.727f * 3.14159265f * radius * radius);
+}
+
+float waterGlintLevel(float2 uv, float cell, float level, float perArea, float tSec, float roundAmt) {
+    float2 scaled = uv / cell;
+    float2 cid = floor(scaled);
+    float2 cidW = frac(cid * (1.0f / 256.0f)) * 256.0f;
+    float mean = perArea * cell * cell;
+    if (mean <= 1.0e-5f) return 0.0f;
+    float turns = tSec + waterGlintHash(float3(cidW, level * 17.3f + 5.1f));
+    float whole = floor(turns);
+    float fade = turns - whole;
+    fade = fade * fade * (3.0f - 2.0f * fade);
+    float t0 = frac(whole * (1.0f / 256.0f)) * 256.0f;
+    float t1 = frac((whole + 1.0f) * (1.0f / 256.0f)) * 256.0f;
+    float u0 = waterGlintHash(float3(cidW, level * 31.7f + t0 * 7.13f));
+    float u1 = waterGlintHash(float3(cidW, level * 31.7f + t1 * 7.13f));
+    float pHit = 1.0f - exp(-mean);
+    float invMean = min(1.0f / max(mean, 0.045f), 7.5f);
+    float invSqrtM = rsqrt(max(mean, 1.0f));
+    float a = (mean > 4.0f) ? clamp(1.0f + (u0 - 0.5f) * 2.0f * invSqrtM, 0.0f, 3.0f) : ((u0 < pHit) ? invMean : 0.0f);
+    float b = (mean > 4.0f) ? clamp(1.0f + (u1 - 0.5f) * 2.0f * invSqrtM, 0.0f, 3.0f) : ((u1 < pHit) ? invMean : 0.0f);
+    if (roundAmt > 0.0f) {
+        float2 inCell = scaled - cid;
+        if (a > 0.0f) a *= 1.0f + roundAmt * (waterGlintDot(inCell, cidW, level * 19.1f + t0 * 11.7f) - 1.0f);
+        if (b > 0.0f) b *= 1.0f + roundAmt * (waterGlintDot(inCell, cidW, level * 19.1f + t1 * 11.7f) - 1.0f);
+    }
+    return lerp(a, b, fade);
+}
+
+float3 getWaterGlints(PS_INPUT v, float3 waveN, float3 toSun, float3 toEye, float3 sunTint, float sunAmt) {
+    // Compute screen-space UV footprint unconditionally before branching (valid quad derivatives)
+    float2 glintUv = v.LTEXCOORD_7;
+    float glintFp = max(max(length(ddx(glintUv)), length(ddy(glintUv))), 0.0022f);
+    [branch] if (sunAmt <= 0.02f || toSun.z <= 0.02f) return float3(0.0f, 0.0f, 0.0f);
+    float3 N = normalize(waveN);
+    if (N.z < 0.35f) return float3(0.0f, 0.0f, 0.0f);
+    float3 hSum = toEye + toSun;
+    float hLen2 = dot(hSum, hSum);
+    if (hLen2 < 1.0e-6f) return float3(0.0f, 0.0f, 0.0f);
+    float3 H = hSum * rsqrt(hLen2);
+    float cosV = dot(toEye, N);
+    float cosH = dot(H, N);
+    if (H.z < 0.04f || cosV <= 0.02f || cosH <= 0.02f) return float3(0.0f, 0.0f, 0.0f);
+    const float varS = 0.0085f;
+    float2 slope = -H.xy / H.z + N.xy / N.z;
+    float reach = dot(slope, slope) / varS;
+    [branch] if (reach > 11.0f) return float3(0.0f, 0.0f, 0.0f);
+    float cosH2 = cosH * cosH;
+    float share = exp(-0.5f * reach) / (6.28318531f * varS * 4.0f * max(cosV, 0.05f) * cosH2 * cosH2);
+    float catching = min(share * max(cosV, 0.05f) * cosH * 3.14159265f * 0.0065f * 0.0065f, 1.0f);
+    // ~1.4e5 capillary facets per unit LTEXCOORD_7^2 (1 UV tile ~= 4m x 4m => ~8500 facets/m^2)
+    float perArea = 140000.0f * catching;
+    float sz = log2(glintFp);
+    float lo = floor(sz);
+    float blend = sz - lo;
+    float cellA = exp2(lo);
+    float cellB = cellA * 2.0f;
+    float ra = saturate(cellA / glintFp - 1.5f);
+    float rb = saturate(cellB / glintFp - 1.5f);
+    float tSec = TESR_GameTime.x * 2.5f;
+    float ratio = lerp(
+        waterGlintLevel(glintUv, cellA, lo, perArea, tSec, ra),
+        waterGlintLevel(glintUv, cellB, lo + 1.0f, perArea, tSec, rb),
+        blend);
+    float omh = 1.0f - saturate(dot(toEye, H));
+    float omh2 = omh * omh;
+    float fresnel = 0.02f + 0.98f * (omh2 * omh2 * omh);
+    float intensity = min(share * min(ratio, 5.5f) * fresnel * 0.14f, 3.5f) * sunAmt;
+    return sunTint * intensity;
 }
 
 // Highlight from a point light (lightPos.w = radius, 0 = no light), with the windowed falloff of Pointlights.hlsl's lisyarusAtt

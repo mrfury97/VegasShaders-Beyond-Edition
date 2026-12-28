@@ -91,11 +91,14 @@ vec2 rtHitTexcoord(uint instance, uint primitive, vec2 bary) {
 vec3 rtHitMap(uint instance, uint primitive, vec2 bary, bool glow) {
 	const bool hasUv = rtHitHasTexcoords(instance);
 	const vec2 uv = hasUv ? rtHitTexcoord(instance, primitive, bary) : vec2(0.0);   // (once for every read below)
-	// (2026-11-07 perf-mirrorfix2) a FaceGen face (record kind skin 0x0A, no glow 0x04, not alpha-tested 0x20, bits 8-15 non-zero): the
-	// face pass's colour gain over its base texture (RtScenePick.h FaceGenGain, k / 32), else the faces were their bare base texture: dark
+	// (2026-11-07 perf-mirrorfix2) a FaceGen face (record kind skin 0x0A, no glow 0x04, not alpha-tested 0x20, bits 8-15 non-zero):
+	// UNOFFICIAL 2026-12-27: skinCode == 255 reads the exact per-channel linear RGB skin tint from records[instance].albedo.rgb
+	// (FaceGen RGB complexion + MatchBodyToHead), while 1..254 remains backward-compatible with legacy scalar gain (k / 32).
 	const uint hitFlags = records[instance].flags;
+	const uint skinCode = (hitFlags & 0x2Eu) == 0x0Au ? ((hitFlags >> 8u) & 0xFFu) : 0u;
 	const vec3 tint = (hitFlags & RT_HIT_TINTED_FLAGS) == RT_HIT_TINTED_FLAGS ? records[instance].albedo.rgb * 4.5947934 :
-		(hitFlags & 0x2Eu) == 0x0Au && ((hitFlags >> 8u) & 0xFFu) != 0u ? vec3(float((hitFlags >> 8u) & 0xFFu) * (1.0 / 32.0)) : vec3(1.0);
+		skinCode == 255u ? records[instance].albedo.rgb :
+		skinCode != 0u ? vec3(float(skinCode) * (1.0 / 32.0)) : vec3(1.0);
 	for (int pass = glow ? 0 : 1; pass < 2; pass++) {	// 0 the glow map, 1 the diffuse
 #ifndef RT_NO_REAL_TEXTURES
 		if (hasUv) {	// (2026-11-07) the game's own texture, filtered, its mip by the footprint (rtConeWidth)
@@ -292,8 +295,10 @@ void rtHitGeomComputeGrads(inout RtHitGeom g) {
 
 vec3 rtHitGeomMap(const RtHitGeom g, bool glow) {
 	const uint hitFlags = g.flags;
+	const uint skinCode = (hitFlags & 0x2Eu) == 0x0Au ? ((hitFlags >> 8u) & 0xFFu) : 0u;
 	const vec3 tint = (hitFlags & RT_HIT_TINTED_FLAGS) == RT_HIT_TINTED_FLAGS ? records[g.instance].albedo.rgb * 4.5947934 :
-		(hitFlags & 0x2Eu) == 0x0Au && ((hitFlags >> 8u) & 0xFFu) != 0u ? vec3(float((hitFlags >> 8u) & 0xFFu) * (1.0 / 32.0)) : vec3(1.0);
+		skinCode == 255u ? records[g.instance].albedo.rgb :
+		skinCode != 0u ? vec3(float(skinCode) * (1.0 / 32.0)) : vec3(1.0);
 	for (int pass = glow ? 0 : 1; pass < 2; pass++) {
 #ifndef RT_NO_REAL_TEXTURES
 		if (g.hasUv) {

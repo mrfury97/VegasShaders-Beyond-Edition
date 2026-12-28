@@ -28,6 +28,7 @@ const char* RtMaterialClassOf(NiGeometry* geometry);	// UNOFFICIAL 2026-11-07 pt
 #include "RtVideoMemory.h"	// (2026-11-07) the GPU's video memory for RealTextureMaxSize / RealTextureBudgetMB = 0 (auto)
 #include "RtFaceMorph.h"	// (2026-11-07) faces and lip-sync: a head's change detection and feed (tested by tools/nvr-rt-host "facemorph")
 #include "RtHairTint.h"	// (2026-11-07 perf-mirrorfix) the hair shaders' tint, noted per geometry by Render.cpp
+#include "SkinBodyMatch.h"	// UNOFFICIAL 2026-12-27: RGB FaceGen skin tone & head-to-body match for RT reflections
 #include "DisplaceShadows.h"	// (2026-11-07 rtgap-tessblas) the land draws' LandHeight (which layers have a height)
 
 // UNOFFICIAL 2026-11-05 (rtrefl-only: the demo room's ceiling met by no reflection ray) the first 64 distinct meshes a cell that the
@@ -320,15 +321,44 @@ namespace {
 	bool SlotTwoIsLayer(BSShaderProperty* shaderProperty) {
 		return (shaderProperty->ulFlags[0] & (BSShaderProperty::Hair | BSShaderProperty::FaceGen)) != 0 || shaderProperty->uiShaderIndex == 0xE;
 	}
-	bool HasGlowMap(BSShaderProperty* shaderProperty) {
+	// UNOFFICIAL 2026-12-28: Check NiMaterialProperty emittance before flagging a slot-2 texture as a glowing emitter.
+	// FNV architectural kits (sewers, subways, vaults) share white *_g.dds glow maps on unlit ceiling/grate pieces whose
+	// NiMaterialProperty::emit or fEmitMult is zero (or near-zero); flagging them NVR_RT_RECORD_GLOW turns dark off-screen
+	// ceilings into blinding white stripes in RT water, blood-pool, and weapon reflections.
+	bool MaterialHasEmittance(const NiGeometry* geo, float outEmit[3] = nullptr) {
+		if (!geo) {
+			if (outEmit) { outEmit[0] = outEmit[1] = outEmit[2] = 1.0f; }
+			return true;
+		}
+		const NiMaterialProperty* mat = (const NiMaterialProperty*)geo->propertyState.m_spMaterialProperty;
+		if (!mat) {
+			if (outEmit) { outEmit[0] = outEmit[1] = outEmit[2] = 1.0f; }
+			return true;
+		}
+		const NiColor* extEmit = mat->pExternalEmittance;
+		const NiColor baseEmit = (extEmit && (uintptr_t)extEmit > 0x10000u) ? *extEmit : mat->emit;
+		const float mult = (mat->fEmitMult > 0.0f) ? (std::min)(mat->fEmitMult, 8.0f) : 0.0f;
+		const float er = (std::max)(baseEmit.r * mult, 0.0f);
+		const float eg = (std::max)(baseEmit.g * mult, 0.0f);
+		const float eb = (std::max)(baseEmit.b * mult, 0.0f);
+		const float peak = (std::max)(er, (std::max)(eg, eb));
+		const float scale = (std::max)(peak, 1.0f);
+		const float linR = powf(er / scale, 2.2f) * scale;
+		const float linG = powf(eg / scale, 2.2f) * scale;
+		const float linB = powf(eb / scale, 2.2f) * scale;
+		if (outEmit) { outEmit[0] = linR; outEmit[1] = linG; outEmit[2] = linB; }
+		return (std::max)(linR, (std::max)(linG, linB)) > 0.04f;
+	}
+	bool HasGlowMap(const NiGeometry* geo, BSShaderProperty* shaderProperty) {
 		const UInt32 type = static_cast<NiShadeProperty*>((NiProperty*)shaderProperty)->m_eShaderType;
 		if (!shaderProperty->IsLightingProperty() && type != NiShadeProperty::kProp_PPLighting && type != NiShadeProperty::kProp_Lighting30) return false;
 		if (SlotTwoIsLayer(shaderProperty)) return false;
 		NiSourceTexture** glow = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2];
-		return glow && *glow && (*glow)->rendererData && (*glow)->rendererData->dTexture;
+		if (!glow || !*glow || !(*glow)->rendererData || !(*glow)->rendererData->dTexture) return false;
+		return MaterialHasEmittance(geo);
 	}
-	IDirect3DBaseTexture9* GlowTextureOf(BSShaderProperty* shaderProperty) {
-		return HasGlowMap(shaderProperty) ? (*((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2])->rendererData->dTexture : nullptr;
+	IDirect3DBaseTexture9* GlowTextureOf(const NiGeometry* geo, BSShaderProperty* shaderProperty) {
+		return HasGlowMap(geo, shaderProperty) ? (*((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[2])->rendererData->dTexture : nullptr;
 	}
 	// UNOFFICIAL 2026-11-02 the draw's normal map (texture slot 1, the _n.dds) for NormalTextures, or null
 	IDirect3DBaseTexture9* NormalTextureOf(BSShaderProperty* shaderProperty) {
@@ -366,6 +396,8 @@ namespace {
 		ID3D9NvrExtRtSeq*		rtSeq = nullptr;	// fork patch 0034 (the arena's sequence texel, 2026-10-30); null without it
 		bool		actorsOn = false;					// [Main.Main.RayTracing] Actors (read at each helper start)
 		bool		walkingPlayer = false;				// Gather's walk of the player's own node (NVR_RT_MASK_PLAYER on its rigid parts)
+		UInt32		walkingActorRefId = 0;				// UNOFFICIAL 2026-12-27: actor refID currently walked (Player or cell NPC) for SkinBodyMatch in RT reflections
+		float		matchBodyToHead = 0.0f;				// UNOFFICIAL 2026-12-27: cached [Shaders.Skin.Main] MatchBodyToHead strength per Gather()
 		bool		playerHidden = false;				// (2026-11-07) ... in first person: its instances get NVR_RT_CUSTOM_HIDDEN (not drawn)
 		bool		firstPersonBody = false;			// UNOFFICIAL 2026-11-05 [Main.Main.RayTracing] FirstPersonBody: the body is traced in first person too (off 2026-11-07, on again with ptaaa-firstperson: RtHidden.glsl)
 		bool		walkingFar = false;					// UNOFFICIAL 2026-10-31: Gather's walk of the far object LOD (FarObjectLOD; NVR_RT_MASK_FAR)
@@ -603,6 +635,111 @@ namespace {
 		IDirect3DTexture9* normalUpload = nullptr;
 		int			normalAtlasImage = -1;
 		UInt32		normalSlots = 0;
+		// UNOFFICIAL 2026-12-27: tiny 16x16 one-time GPU readback surfaces (2.5 KB VRAM) for non-CPU-lockable D3DPOOL_DEFAULT FaceGen skin maps
+		ID3D9NvrExtPipeline* atlasPipelines[2] = {};
+		UInt64		atlasPipelineRetryAt[2] = {};
+		bool		atlasPipelineTried[2] = {};
+		IDirect3DTexture9* skinSampleRt = nullptr;
+		IDirect3DTexture9* skinSampleScratch = nullptr;
+		IDirect3DSurface9* skinSampleSys = nullptr;
+		UInt32		skinSampleThisFrame = 0;
+		uint32_t	skinSampleEpoch = 0;
+		std::unordered_set<const void*> skinSampleTried;
+		ID3D9NvrExtPipeline* EnsureAtlasPipeline(int want) {
+			ID3D9NvrExtPipeline*& made = atlasPipelines[want];
+			if (!made && (!atlasPipelineTried[want] || (pipelineRetry && frame >= atlasPipelineRetryAt[want]))) {
+				atlasPipelineTried[want] = true;
+				atlasPipelineRetryAt[want] = frame + pipelineRetry;
+				std::vector<char> spirv;
+				ID3D9NvrExt* ext = DxvkCompute::Extension();
+				if (ext && DxvkCompute::LoadSpirv(want ? "RtTextureToAtlas" : "RtAlphaToAtlas", spirv)) {
+					NVR_EXT_BINDING_DESC bindings[2] = {
+						{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
+						{ 0, 0, NVR_EXT_BIND_SAMPLER, 0, NVR_EXT_VIEW_2D, FALSE, 4 },
+					};
+					NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
+					desc.pFragmentSpirv = spirv.data();
+					desc.FragmentSpirvSize = (UINT)spirv.size();
+					desc.BindingCount = 2;
+					desc.pBindings = bindings;
+					desc.PushConstantSize = 16;
+					desc.UsesSamplerHeap = TRUE;
+					desc.SamplerHeapSet = 0;
+					desc.SamplerHeapBinding = 0;
+					desc.ColorTargetCount = want ? 2 : 1;
+					desc.Blend = NVR_EXT_BLEND_NONE;
+					desc.ColorWriteMask = 0xFu;
+					desc.pDebugName = want ? "RtTextureToAtlas" : "RtAlphaToAtlas";
+					if (FAILED(ext->CreateGraphicsPipeline(&desc, &made))) made = nullptr;
+				}
+				if (!made) Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RT alpha-tested casters: the alpha pass could not be made (Compute\\RtAlphaToAtlas.spv; the DXVK log says why)");
+			}
+			return made;
+		}
+		bool ReadSkinTexSrgb(IDirect3DBaseTexture9* d3d, bool skinFilter, float outSrgb[3], bool* usedGpu = nullptr) {
+			if (usedGpu) *usedGpu = false;
+			if (!d3d) return false;
+			if (skinSampleEpoch != SkinBodyMatch::sForgetEpoch) {
+				skinSampleEpoch = SkinBodyMatch::sForgetEpoch;
+				skinSampleTried.clear();
+			}
+			const SkinBodyMatch::SrgbAvg& cpu = SkinBodyMatch::GetTextureSrgb(d3d, skinFilter);
+			if (cpu.valid) {
+				outSrgb[0] = cpu.rgb[0]; outSrgb[1] = cpu.rgb[1]; outSrgb[2] = cpu.rgb[2];
+				return true;
+			}
+			if (skinSampleTried.count(d3d) || skinSampleThisFrame >= 2u) return false;
+			ID3D9NvrExtPipeline* pipe = EnsureAtlasPipeline(1);
+			ID3D9NvrExtSampler* sampler = DxvkCompute::MipSampler(false, NVR_EXT_ADDRESS_WRAP);
+			ID3D9NvrExt* ext = DxvkCompute::Extension();
+			if (!pipe || !sampler || !ext || !TheRenderManager || !TheRenderManager->device) return false;
+			constexpr UINT kSz = 16u;
+			if (!skinSampleRt) TheRenderManager->device->CreateTexture(kSz, kSz, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &skinSampleRt, nullptr);
+			if (!skinSampleScratch) TheRenderManager->device->CreateTexture(kSz, kSz, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R16F, D3DPOOL_DEFAULT, &skinSampleScratch, nullptr);
+			if (!skinSampleSys) TheRenderManager->device->CreateOffscreenPlainSurface(kSz, kSz, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &skinSampleSys, nullptr);
+			if (!skinSampleRt || !skinSampleScratch || !skinSampleSys) return false;
+			IDirect3DSurface9* s0 = nullptr;
+			IDirect3DSurface9* s1 = nullptr;
+			bool ok = false;
+			if (SUCCEEDED(skinSampleScratch->GetSurfaceLevel(0, &s0)) && SUCCEEDED(skinSampleRt->GetSurfaceLevel(0, &s1))) {
+				skinSampleThisFrame++;
+				if (skinSampleTried.size() > 4096u) skinSampleTried.clear();
+				skinSampleTried.insert(d3d);
+				NVR_EXT_RESOURCE_BINDING bindings[2] = {};
+				bindings[0].Slot = 0; bindings[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE; bindings[0].pResource = d3d;
+				bindings[1].Slot = 0; bindings[1].Type = NVR_EXT_BIND_SAMPLER; bindings[1].pResource = sampler;
+				const UInt32 push[4] = { 0, 0, 0, 0 };
+				NVR_EXT_DRAW_DESC draw = {};
+				draw.pPipeline = pipe;
+				draw.TargetCount = 2;
+				draw.Targets[0].pResource = s0;
+				draw.Targets[1].pResource = s1;
+				draw.BindingCount = 2;
+				draw.pBindings = bindings;
+				draw.pPushData = push;
+				draw.PushDataSize = sizeof(push);
+				if (SUCCEEDED(ext->Draw(&draw)) && SUCCEEDED(TheRenderManager->device->GetRenderTargetData(s1, skinSampleSys))) {
+					D3DLOCKED_RECT lr = {};
+					if (SUCCEEDED(skinSampleSys->LockRect(&lr, nullptr, D3DLOCK_READONLY)) && lr.pBits) {
+						float avgFilt[3] = {}, avgAll[3] = {};
+						const bool okF = SkinBodyMatch::ComputeAverageFromBgra((const uint8_t*)lr.pBits, (UINT)lr.Pitch, kSz, kSz, true, avgFilt);
+						const bool okA = SkinBodyMatch::ComputeAverageFromBgra((const uint8_t*)lr.pBits, (UINT)lr.Pitch, kSz, kSz, false, avgAll);
+						skinSampleSys->UnlockRect();
+						if (okF) SkinBodyMatch::StoreTextureSrgb(d3d, true, avgFilt);
+						if (okA) SkinBodyMatch::StoreTextureSrgb(d3d, false, avgAll);
+						if (skinFilter ? okF : okA) {
+							const float* src = skinFilter ? avgFilt : avgAll;
+							outSrgb[0] = src[0]; outSrgb[1] = src[1]; outSrgb[2] = src[2];
+							if (usedGpu) *usedGpu = true;
+							ok = true;
+						}
+					}
+				}
+			}
+			if (s0) s0->Release();
+			if (s1) s1->Release();
+			return ok;
+		}
 		// UNOFFICIAL 2026-11-07 (protocol 7; protocol 8 rtgap-textures) real textures ([Main.Main.RayTracing] RealTextures, restart): every
 		// texture an atlas slot is made for also goes to the helper whole (its levels from RealTextureMaxSize down) on the GPU route: the fork's
 		// CopyToShared puts each level into a transfer image (BC1 / BC3 / BC5 blocks as the game keeps them with fork 1.8-rt-bc, else decoded
@@ -936,44 +1073,10 @@ namespace {
 		atlasThisFrame++;
 		if (reused) EvictSlot(at);
 		const UInt32 S = NVR_RT_ALPHA_SLOT_SIZE;
-		static ID3D9NvrExtPipeline* pipelines[2] = {};	// [0] alpha only (RtAlphaToAtlas), [1] alpha + colour (RtTextureToAtlas)
-		// UNOFFICIAL 2026-11-13 (fork port, RT audit F12) [Main.Main.RayTracing] AtlasPipelineRetry: a pipeline that failed to make was tried once
-		// a session (no atlas for the rest of it); now again every this many exchanges (0 = once, as before)
-		static UInt64 pipelineRetryAt[2] = {};
-		static bool triedPipelines[2] = {};
 		const int which = albedoAtlasImage >= 0 ? 1 : 0;
-		ID3D9NvrExtPipeline*& pipeline = pipelines[which];
 		// (2026-11-06) the alpha-only pass always too: it fills the alpha atlas at AlphaDetail texels (the colour pass stays at 64)
-		for (int want = 0; want <= which; want += which ? 1 : 2) {
-		ID3D9NvrExtPipeline*& made = pipelines[want];
-		if (!made && (!triedPipelines[want] || (pipelineRetry && frame >= pipelineRetryAt[want]))) {
-			triedPipelines[want] = true;
-			pipelineRetryAt[want] = frame + pipelineRetry;
-			std::vector<char> spirv;
-			ID3D9NvrExt* ext = DxvkCompute::Extension();
-			if (ext && DxvkCompute::LoadSpirv(want ? "RtTextureToAtlas" : "RtAlphaToAtlas", spirv)) {
-				NVR_EXT_BINDING_DESC bindings[2] = {
-					{ 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE, 0, NVR_EXT_VIEW_2D, FALSE, 0 },
-					{ 0, 0, NVR_EXT_BIND_SAMPLER, 0, NVR_EXT_VIEW_2D, FALSE, 4 },
-				};
-				NVR_EXT_GRAPHICS_PIPELINE_DESC desc = {};
-				desc.pFragmentSpirv = spirv.data();
-				desc.FragmentSpirvSize = (UINT)spirv.size();
-				desc.BindingCount = 2;
-				desc.pBindings = bindings;
-				desc.PushConstantSize = 16;
-				desc.UsesSamplerHeap = TRUE;
-				desc.SamplerHeapSet = 0;
-				desc.SamplerHeapBinding = 0;
-				desc.ColorTargetCount = want ? 2 : 1;
-				desc.Blend = NVR_EXT_BLEND_NONE;
-				desc.ColorWriteMask = 0xFu;
-				desc.pDebugName = want ? "RtTextureToAtlas" : "RtAlphaToAtlas";
-				if (FAILED(ext->CreateGraphicsPipeline(&desc, &made))) made = nullptr;
-			}
-			if (!made) Logger::Log("UNOFFICIAL Vegas Shaders DXVK: RT alpha-tested casters: the alpha pass could not be made (Compute\\RtAlphaToAtlas.spv; the DXVK log says why)");
-		}
-		}
+		for (int want = 0; want <= which; want += which ? 1 : 2) EnsureAtlasPipeline(want);
+		ID3D9NvrExtPipeline* pipeline = atlasPipelines[which];
 		int slot = -1;
 		if (!alphaUpload) TheRenderManager->device->CreateTexture(S, S, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R16F, D3DPOOL_DEFAULT, &alphaUpload, nullptr);
 		const UInt32 D = alphaDetail;
@@ -1005,9 +1108,9 @@ namespace {
 			// above keeps the albedo / glow / normal atlases; its alpha target is a scratch). Thin cut-outs (chain-link wires) survive at 256.
 			auto detailAlpha = [&]() {
 				IDirect3DSurface9* dt = nullptr;
-				if (!pipelines[0] || !alphaDetailUpload || FAILED(alphaDetailUpload->GetSurfaceLevel(0, &dt))) return false;
+				if (!atlasPipelines[0] || !alphaDetailUpload || FAILED(alphaDetailUpload->GetSurfaceLevel(0, &dt))) return false;
 				NVR_EXT_DRAW_DESC d2 = draw;
-				d2.pPipeline = pipelines[0]; d2.TargetCount = 1; d2.Targets[0].pResource = dt; d2.Targets[1].pResource = nullptr;
+				d2.pPipeline = atlasPipelines[0]; d2.TargetCount = 1; d2.Targets[0].pResource = dt; d2.Targets[1].pResource = nullptr;
 				const RECT allD = { 0, 0, (LONG)D, (LONG)D };
 				const bool okD = SUCCEEDED(DxvkCompute::Extension()->Draw(&d2)) &&
 					SUCCEEDED(share->CopyToShared(images[atlasImage], (at % NVR_RT_ALPHA_ATLAS_SLOTS) * D, (at / NVR_RT_ALPHA_ATLAS_SLOTS) * D, alphaDetailUpload, &allD));
@@ -1979,6 +2082,10 @@ namespace {
 		if (albedoDetailScratch) { albedoDetailScratch->Release(); albedoDetailScratch = nullptr; }
 		if (glowUpload) { glowUpload->Release(); glowUpload = nullptr; }
 		if (normalUpload) { normalUpload->Release(); normalUpload = nullptr; }	// (2026-11-12 audit: was left out)
+		if (skinSampleRt) { skinSampleRt->Release(); skinSampleRt = nullptr; }
+		if (skinSampleScratch) { skinSampleScratch->Release(); skinSampleScratch = nullptr; }
+		if (skinSampleSys) { skinSampleSys->Release(); skinSampleSys = nullptr; }
+		skinSampleTried.clear();
 		RtHairTint::Wanted = false;
 	}
 
@@ -2188,6 +2295,41 @@ namespace {
 		// Any shader: the bodies' skin shader is not a lighting property (rtsun-16: only the hidden dismemberment caps were in)
 		BSShaderProperty* shaderProperty = (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade);
 		if (!shaderProperty) { skip[kNotLighting]++; return; }
+		// UNOFFICIAL 2026-12-27: Skip non-actor bone-skinned waving flags/banners/cloth (e.g. NV_NCRFlag01BASE19:0 & BASE20:0,
+		// two 0.1 mm-apart back-to-back skinned sheets) from the RT BLAS. With ActorUpdateInterval / ActorStillSkip / OverlapExchange,
+		// a waving two-sided flag constantly self-shadows against its own lagged BLAS in RtSunShadow.
+		if (walkingActorRefId == 0u) {
+			bool isSkinnedFlagOrCloth = false;
+			if (const char* gname = geo->m_pcName) {
+				auto containsCI = [](const char* s, const char* pat) {
+					const size_t n = strlen(pat);
+					for (; *s; ++s) if (!_strnicmp(s, pat, n)) return true;
+					return false;
+				};
+				if (containsCI(gname, "flag") || containsCI(gname, "banner")) isSkinnedFlagOrCloth = true;
+			}
+			if (!isSkinnedFlagOrCloth && shaderProperty->IsLightingProperty()) {
+				NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
+				const NiSourceTexture* source = textures ? *textures : nullptr;
+				if (source && source->ddsPath1) {
+					auto it = ClothWind::ByTexture.find(source);
+					if (it != ClothWind::ByTexture.end() && it->second.first == source->ddsPath1)
+						isSkinnedFlagOrCloth = it->second.second;
+					else
+						isSkinnedFlagOrCloth = ClothWind::IsClothTexture(source->ddsPath1);
+				}
+			}
+			if (isSkinnedFlagOrCloth) {
+				static int toldSkinnedCloth = 0;
+				if (toldSkinnedCloth < 8) {
+					toldSkinnedCloth++;
+					Logger::Log("RT CORE animated cloth: skipping non-actor skinned flag/cloth '%s' from RT BLAS",
+						geo->m_pcName ? geo->m_pcName : "");
+				}
+				skip[kSkinned]++;
+				return;
+			}
+		}
 		// Dismemberment: a skin that does not render (the gore caps until a limb comes off) or a disabled partition stays out
 		BSDismemberSkinInstance* dismember = *(void**)skin == Pointers::VirtualTables::BSDismemberSkinInstance ? (BSDismemberSkinInstance*)skin : nullptr;
 		if (dismember && !dismember->IsRenderable) { skip[kSkinned]++; return; }
@@ -2226,27 +2368,57 @@ namespace {
 		// the player's TESNPC colour (HairTintOf, RtHairTint.h). The vanilla hair, beards and brows are rigid (AddGeometry); a mod's skinned
 		// hair comes through here.
 		const bool tinted = HairTintOf(geo, shaderProperty, true, alphaPart, hairTint) != RtHairTint::None;
-		// (2026-11-07 perf-mirrorfix2) a FaceGen face: the game's face colour is 2((2(fg0 - 0.5) + base) 2 fg1), not the base texture (the
-		// face dark in mirrors): its gain from the three textures' averages (RtScenePick::FaceGenGain; 2^2.2 where the maps cannot be read)
-		float faceGain = 0.0f;
-		if (ppLighting && skinKind && hitTextures && (shaderProperty->ulFlags[0] & BSShaderProperty::FaceGen)) {
+		// (2026-11-07 perf-mirrorfix2 + UNOFFICIAL 2026-12-27 RGB FaceGen & MatchBodyToHead fix):
+		// Previously, any FaceGen-flagged skin mesh whose fg0/fg1 maps were missing (hands!) or non-MANAGED/R8G8B8 fell back to a
+		// scalar 4.59x linear multiplier (2^2.2), clamping faces and hands to chalk white in RT reflections.
+		// Now: only apply FaceGen when BOTH fg0 and fg1 textures are actually present, read them via CPU LockRect (all D3D9 formats
+		// & lockable pools) with a one-time cached 16x16 GPU readback fallback for D3DPOOL_DEFAULT maps, and pass the true per-channel
+		// linear RGB multiplier via record.albedo.rgb + kSkinGainRgbSentinel (255). Non-head skin parts without FaceGen maps never get
+		// a 4.59x fallback; instead they inherit the actor's MatchBodyToHead RGB tint so reflected hands/arms match the reflected head.
+		float skinTintLin[3] = { 1.0f, 1.0f, 1.0f };
+		bool hasSkinTintRgb = false;
+		if (ppLighting && skinKind && hitTextures) {
 			BSShaderPPLightingProperty* pp = (BSShaderPPLightingProperty*)shaderProperty;
-			auto averageOf = [&](int set, int index) -> const Albedo* {
-				NiSourceTexture** t = pp->ppTextures[set];
-				NiTexture* texture = t ? t[index] : nullptr;
-				if (!texture || !texture->rendererData || !texture->rendererData->dTexture) return nullptr;
-				const Albedo& a = AlbedoOfTexture(texture->rendererData->dTexture);
-				return a.known ? &a : nullptr;
-			};
-			const Albedo* base = averageOf(0, 0);
-			const Albedo* fg0 = pp->ppTextures[0] && pp->ppTextures[0][0] ? averageOf(0, 1) : nullptr;
-			const Albedo* fg1 = pp->ppTextures[1] && pp->ppTextures[1][0] ? averageOf(1, 1) : nullptr;
-			faceGain = RtScenePick::FaceGenGain(base ? base->rgb : nullptr, fg0 ? fg0->rgb : nullptr, fg1 ? fg1->rgb : nullptr);
-			faceGains[base && fg0 && fg1 ? 0 : 1]++;
-			if (faceGainLogs < 8) {
-				faceGainLogs++;
-				Logger::Log("RT CORE face colour (perf-mirrorfix2): FaceGen head '%s': gain %.2f (linear; %s)", geo->m_pcName ? geo->m_pcName : "",
-					faceGain, base && fg0 && fg1 ? "from its base texture and FaceGen maps" : "a FaceGen map could not be read: x 2 in the stored curve");
+			const bool isFgFlag = (shaderProperty->ulFlags[0] & BSShaderProperty::FaceGen) != 0u;
+			IDirect3DBaseTexture9* baseD3d = SkinBodyMatch::PropTexD3D(pp, 0, 0);
+			IDirect3DBaseTexture9* fg0D3d = isFgFlag ? SkinBodyMatch::PropTexD3D(pp, 0, 1) : nullptr;
+			IDirect3DBaseTexture9* fg1D3d = isFgFlag ? SkinBodyMatch::PropTexD3D(pp, 1, 1) : nullptr;
+			if (baseD3d && fg0D3d && fg1D3d) {
+				float baseSrgb[3] = {}, fg0Srgb[3] = {}, fg1Srgb[3] = {};
+				bool g0 = false, g1 = false, g2 = false;
+				const bool okBase = ReadSkinTexSrgb(baseD3d, true, baseSrgb, &g0);
+				const bool okFg0  = ReadSkinTexSrgb(fg0D3d, false, fg0Srgb, &g1);
+				const bool okFg1  = ReadSkinTexSrgb(fg1D3d, false, fg1Srgb, &g2);
+				if (okBase && okFg0 && okFg1) {
+					for (int c = 0; c < 3; c++) {
+						const float outS = std::clamp(2.0f * ((2.0f * (fg0Srgb[c] - 0.5f) + baseSrgb[c]) * (2.0f * fg1Srgb[c])), 0.04f, 1.0f);
+						const float outL = RtScenePick::SrgbDecode(outS);
+						const float baseL = (std::max)(RtScenePick::SrgbDecode(baseSrgb[c]), 0.015f);
+						skinTintLin[c] = std::clamp(outL / baseL, 0.08f, 3.0f);
+					}
+					hasSkinTintRgb = true;
+					faceGains[0]++;
+					if (walkingActorRefId != 0u) SkinBodyMatch::ObserveHead(walkingActorRefId, pp);
+					if (faceGainLogs < 8) {
+						faceGainLogs++;
+						Logger::Log("RT CORE face colour (RGB FaceGen): '%s': base(%.2f %.2f %.2f) fg0(%.2f %.2f %.2f) fg1(%.2f %.2f %.2f) -> linear tint(%.2f %.2f %.2f) [%s]",
+							geo->m_pcName ? geo->m_pcName : "",
+							baseSrgb[0], baseSrgb[1], baseSrgb[2], fg0Srgb[0], fg0Srgb[1], fg0Srgb[2], fg1Srgb[0], fg1Srgb[1], fg1Srgb[2],
+							skinTintLin[0], skinTintLin[1], skinTintLin[2], (g0 || g1 || g2) ? "GPU-cached" : "CPU-cached");
+					}
+				} else {
+					faceGains[1]++;
+				}
+			} else if (baseD3d && walkingActorRefId != 0u && matchBodyToHead > 0.001f && !SkinBodyMatch::IsHeadGeometry(geo, pp)) {
+				float bodySrgb[3] = {};
+				if (ReadSkinTexSrgb(baseD3d, true, bodySrgb)) {
+					float bodyTintSrgb[3] = { 1.0f, 1.0f, 1.0f };
+					SkinBodyMatch::ComputeBodyTint(walkingActorRefId, pp, matchBodyToHead, bodyTintSrgb);
+					if (fabsf(bodyTintSrgb[0] - 1.0f) > 0.01f || fabsf(bodyTintSrgb[1] - 1.0f) > 0.01f || fabsf(bodyTintSrgb[2] - 1.0f) > 0.01f) {
+						for (int c = 0; c < 3; c++) skinTintLin[c] = std::clamp(powf(bodyTintSrgb[c], 2.2f), 0.15f, 3.0f);
+						hasSkinTintRgb = true;
+					}
+				}
 			}
 		}
 		const float cx = TheRenderManager->CameraPosition.x, cy = TheRenderManager->CameraPosition.y, cz = TheRenderManager->CameraPosition.z;
@@ -2441,10 +2613,20 @@ namespace {
 				for (int k = 0; k < 3; k++) extra.albedo[k] = RtScenePick::TintLinear(hairTint[k]);
 			}
 			else { extra.albedo[0] = albedo.rgb[0]; extra.albedo[1] = albedo.rgb[1]; extra.albedo[2] = albedo.rgb[2]; }
-			// (perf-mirrorfix2) a FaceGen face: its gain on the texture (RtHit.glsl), and on the average (the colour without the texture)
-			actorPart.skinGain = actorPart.textured && !actorPart.alphaTested ? RtScenePick::SkinGainCode(faceGain) : 0u;
-			if (faceGain > 0.0f && !actorPart.tinted)
-				for (int k = 0; k < 3; k++) extra.albedo[k] = (std::min)(1.0f, extra.albedo[k] * faceGain);
+			// (perf-mirrorfix2 + UNOFFICIAL 2026-12-27 RGB skin tint): for textured opaque skin, store per-channel linear RGB tint
+			// in extra.albedo[0..2] with kSkinGainRgbSentinel (255) in bits 8-15 (RtHit.glsl reads it directly). For untextured fallback,
+			// multiply directly into the record's average albedo.
+			if (hasSkinTintRgb && !actorPart.tinted) {
+				if (actorPart.textured && !actorPart.alphaTested) {
+					actorPart.skinGain = RtScenePick::kSkinGainRgbSentinel;
+					for (int k = 0; k < 3; k++) extra.albedo[k] = skinTintLin[k];
+				} else {
+					actorPart.skinGain = 0u;
+					for (int k = 0; k < 3; k++) extra.albedo[k] = (std::min)(1.0f, extra.albedo[k] * skinTintLin[k]);
+				}
+			} else {
+				actorPart.skinGain = 0u;
+			}
 			extra.albedo[3] = 1.0f;
 			extra.flags = RtScenePick::ActorRecordFlags(actorPart);
 			if (skinKind) skinParts++;
@@ -3142,6 +3324,34 @@ namespace {
 		pick.hasShaderAndData = geo->shader && geo->geomData && geo->geomData->m_pkBuffData;
 		pick.skinned = geo->skinInstance != nullptr;
 		BSShaderProperty* shaderProperty = pick.hasShaderAndData && !pick.skinned ? (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+		// UNOFFICIAL 2026-12-27: Skip CPU-morphed VOLATILE geometry (e.g. NiGeomMorpherController waving NCR flags/tents)
+		// and active ClothWind static cloth from the frozen frame-0 static RT BLAS so waving flags don't self-shadow
+		// against a stale rest-pose ghost BLAS in RtSunShadow.
+		if (!land && pick.hasShaderAndData && !pick.skinned) {
+			const bool volatileVerts = (geo->geomData->m_usDirtyFlags & 0x7000u) == 0x2000u;
+			bool windOrMorphedCloth = false;
+			if (!volatileVerts && shaderProperty && shaderProperty->IsLightingProperty() &&
+				((ClothWind::S.On && ClothWind::Exterior) || geo->m_controller != nullptr)) {
+				NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
+				const NiSourceTexture* diffuse = textures ? *textures : nullptr;
+				if (diffuse && diffuse->ddsPath1) {
+					auto it = ClothWind::ByTexture.find(diffuse);
+					if (it != ClothWind::ByTexture.end() && it->second.first == diffuse->ddsPath1)
+						windOrMorphedCloth = it->second.second;
+					else
+						windOrMorphedCloth = ClothWind::IsClothTexture(diffuse->ddsPath1);
+				}
+			}
+			if (volatileVerts || windOrMorphedCloth) {
+				static int toldCloth = 0;
+				if (toldCloth < 8) {
+					toldCloth++;
+					Logger::Log("RT CORE animated cloth: skipping '%s' (%s) from static RT BLAS",
+						geo->m_pcName ? geo->m_pcName : "", volatileVerts ? "VOLATILE morph" : "ClothWind/controller cloth");
+				}
+				return;
+			}
+		}
 		const int shaderType = shaderProperty ? (int)static_cast<NiShadeProperty*>((NiProperty*)shaderProperty)->m_eShaderType : -1;
 		pick.hasShaderProperty = shaderProperty != nullptr;
 		pick.speedTreeLeaf = shaderType == NiShadeProperty::kProp_SpeedTreeLeaf;
@@ -3238,7 +3448,7 @@ namespace {
 			NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
 			NiTexture* texture = textures ? *textures : nullptr;
 			if (!texture || !texture->rendererData || !texture->rendererData->dTexture) { skip[kAlpha]++; alphaFate[4]++; LogLeftOut(geo, "alpha-tested, no diffuse texture", -1); return; }
-			alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(shaderProperty), NormalTextureOf(shaderProperty));
+			alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(geo, shaderProperty), NormalTextureOf(shaderProperty));
 			if (alphaSlot == -2) { waiting++; alphaFate[6]++; return; }	// this frame's uploads are used up: next frame
 			if (alphaSlot < 0) { skip[kAlpha]++; alphaFate[5]++; LogLeftOut(geo, "alpha-tested, alpha unreadable or atlas full", -1); return; }
 			desc.Flags = NVR_EXT_RT_TEXCOORD_FLAGS((int)lastElement.uvOffset - (int)lastElement.offset, lastElement.uvHalf);
@@ -3250,7 +3460,7 @@ namespace {
 			NiSourceTexture** textures = ((BSShaderPPLightingProperty*)shaderProperty)->ppTextures[0];
 			NiTexture* texture = textures ? *textures : nullptr;
 			if (texture && texture->rendererData && texture->rendererData->dTexture) {
-				alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(shaderProperty), NormalTextureOf(shaderProperty));
+				alphaSlot = AlphaSlotOf(texture->rendererData->dTexture, GlowTextureOf(geo, shaderProperty), NormalTextureOf(shaderProperty));
 				if (alphaSlot == -2) { waiting++; return; }
 				if (alphaSlot >= 0) {
 					textured = true;
@@ -3332,7 +3542,10 @@ namespace {
 		extra.albedo[0] = albedo.rgb[0]; extra.albedo[1] = albedo.rgb[1]; extra.albedo[2] = albedo.rgb[2]; extra.albedo[3] = 1.0f;
 		// (2026-11-06) packed by RtScenePick::RecordFlags / InstanceMask / OpFlags (RtScenePick.h; tested bit for bit by tools/nvr-rt-host)
 		RtScenePick::Record pr;
-		pr.land = land && !pick.decal; pr.albedoKnown = albedo.known; pr.glowMap = HasGlowMap(shaderProperty);
+		float emitRgb[3] = { 1.0f, 1.0f, 1.0f };
+		const bool hasLiveGlow = HasGlowMap(geo, shaderProperty);
+		if (hasLiveGlow) MaterialHasEmittance(geo, emitRgb);
+		pr.land = land && !pick.decal; pr.albedoKnown = albedo.known; pr.glowMap = hasLiveGlow;
 		pr.alphaTested = alphaTested; pr.alphaRef = alphaTested && alpha ? (hairBlendedOnly ? 128u : (UInt32)alpha->alphaTestRef) : 0u;	// (hairBlendedOnly: 2026-11-10 BlendedHair)
 		// (2026-11-07) a decal: alpha-tested whatever its alpha property (blended ones at 128, opaque ones at 0: RtScenePick::DecalAlphaRef)
 		pr.decal = pick.decal; pr.hidden = walkingPlayer && playerHidden;
@@ -3398,8 +3611,9 @@ namespace {
 		RtCore::GlowLight addedGlowLight = {};
 		if ((extra.flags & NVR_RT_RECORD_GLOW) && geo->m_kWorldBound && glows.size() < 4096) {	// (2026-10-30) GlowLights()
 			const NiBound* b = geo->m_kWorldBound;
+			const float eClampR = (std::min)(emitRgb[0], 4.0f), eClampG = (std::min)(emitRgb[1], 4.0f), eClampB = (std::min)(emitRgb[2], 4.0f);
 			addedGlowLight = { { b->Center.x - TheRenderManager->CameraPosition.x, b->Center.y - TheRenderManager->CameraPosition.y,
-				b->Center.z - TheRenderManager->CameraPosition.z }, b->Radius, { albedo.rgb[0], albedo.rgb[1], albedo.rgb[2] },
+				b->Center.z - TheRenderManager->CameraPosition.z }, b->Radius, { albedo.rgb[0] * eClampR, albedo.rgb[1] * eClampG, albedo.rgb[2] * eClampB },
 				record->instanceCount, entry.id, entry.triangles };	// (2026-11-07 ptaaa-emissive) its record, geometry, triangles
 			glows.push_back(addedGlowLight);
 			addedGlow = true;
@@ -3772,6 +3986,7 @@ namespace {
 			}
 			if ((TESObjectREFR*)Player == ref) continue;	// walked once, by Gather
 			walkTree = leafPlanes && type == TESForm::FormType::kFormType_Tree;
+			walkingActorRefId = actor ? ref->refID : 0u;
 			if (captureMode) {
 				if (isCacheableStatic) {
 					const size_t startItem = staticCache.items.size();
@@ -3790,6 +4005,7 @@ namespace {
 			} else {
 				Walk(ref->GetNode(), false);
 			}
+			walkingActorRefId = 0u;
 			walkTree = false;
 		}
 		staticCache.capturing = captureMode;
@@ -3920,15 +4136,19 @@ namespace {
 		arenaUsed = 0;
 		waiting = 0;
 		atlasThisFrame = 0;
+		skinSampleThisFrame = 0;
+		matchBodyToHead = TheSettingManager ? TheSettingManager->GetSettingF("Shaders.Skin.Main", "MatchBodyToHead") : 0.0f;
 		// UNOFFICIAL 2026-11-20: walk the player's own body FIRST (before exterior cells and LODs) so streaming static geometry
 		// on cell crossings can never fill arenaCapacity / NVR_RT_MAX_OPS first and leave the player's previous-frame posed BLAS
 		// frozen behind them (which cast a black self-shadow onto the player's back/weapon while running away from the sun).
 		if (actorsOn && rtSkin && Player && Player->GetNode()) {
 			walkingPlayer = true;
+			walkingActorRefId = Player->refID;
 			playerHidden = Player->IsDrawnFirstPerson();	// (2026-11-07) first person: the body is traced (FirstPersonBody) but not drawn
 			const UInt32 before = record->instanceCount;
 			Walk(Player->GetNode(), false);
 			playerInstances += record->instanceCount - before;	// (2026-10-30) the scene log: is the body traced in first person?
+			walkingActorRefId = 0u;
 			walkingPlayer = false;
 		}
 		if (Player && Player->GetWorldSpace() && Tes && Tes->gridCellArray) {
