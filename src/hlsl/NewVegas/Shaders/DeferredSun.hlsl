@@ -455,7 +455,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
             const float gnl = dot(Nw, L);
             const float ww = isPlant ? 0.32f : isGrass ? 0.28f : 0.22f;
             const float bp = pow(saturate(dot(-V, normalize(L + Nw * (abs(model - 3.0f) < 0.5f ? 0.45f : 0.35f)))), isPlant ? 3.2f : 3.0f);
-            const float tt = (0.34f * max(0.0f, saturate((gnl + ww) / (1.0f + ww)) - saturate(gnl)) + bp * saturate(0.65f - 0.35f * gnl)) * (isPlant ? 0.85f : isGrass ? 0.70f : 0.28f);
+            const float tt = (0.34f * max(0.0f, saturate((gnl + ww) / (1.0f + ww)) - saturate(gnl)) + bp * saturate(0.65f - 0.35f * gnl)) * (isPlant ? 0.85f : isGrass ? 0.58f : 0.28f);
             const float3 st = isPlant ? float3(1.15f, 1.32f, 0.45f) : isGrass ? float3(1.22f, 1.16f, 0.52f) : float3(1.05f, 0.98f, 0.88f);
             light += albedo.rgb * st * sunLin * tt;
         } else if (model > 10.5f && model < 14.5f) {
@@ -528,7 +528,7 @@ float4 main(PS_IN IN, out float depth : DEPTH DS_SKIN_SPEC_OUT) : COLOR0 {
     else
 #endif
 #if FD_FOLIAGE
-    { light *= shadow * (foliage ? 1.0f : sunVis); light += albedo.rgb * float3(0.36f, 0.25f, 0.14f) * sssAmbScalar; }	// (2026-11-16 fd-sunvis)
+    { light *= shadow * (foliage ? 1.0f : sunVis); light += albedo.rgb * float3(0.36f, 0.25f, 0.14f) * (sssAmbScalar * (foliage ? lerp(0.08f, 1.0f, shadow) : 1.0f)); }	// (2026-11-16 fd-sunvis)
 #else
     { light *= shadow * sunVis; light += albedo.rgb * float3(0.36f, 0.25f, 0.14f) * sssAmbScalar; }	// (2026-11-16 fd-sunvis)
 #endif

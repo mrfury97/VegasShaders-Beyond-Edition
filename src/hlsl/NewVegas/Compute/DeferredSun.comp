@@ -1425,7 +1425,7 @@ void main() {
                     const float gnl = dot(Nw, L);
                     const float ww = isPlant ? 0.32 : isGrass ? 0.28 : 0.22;
                     const float bp = pow(clamp(dot(-V, normalize(L + Nw * (abs(model - 3.0) < 0.5 ? 0.45 : 0.35))), 0.0, 1.0), isPlant ? 3.2 : 3.0);
-                    const float tt = (0.34 * max(0.0, clamp((gnl + ww) / (1.0 + ww), 0.0, 1.0) - clamp(gnl, 0.0, 1.0)) + bp * clamp(0.65 - 0.35 * gnl, 0.0, 1.0)) * (isPlant ? 0.85 : isGrass ? 0.38 : 0.28);
+                    const float tt = (0.34 * max(0.0, clamp((gnl + ww) / (1.0 + ww), 0.0, 1.0) - clamp(gnl, 0.0, 1.0)) + bp * clamp(0.65 - 0.35 * gnl, 0.0, 1.0)) * (isPlant ? 0.85 : isGrass ? 0.58 : 0.28);
                     const vec3 st = isPlant ? vec3(1.15, 1.32, 0.45) : isGrass ? vec3(1.22, 1.16, 0.52) : vec3(1.05, 0.98, 0.88);
                     light += albedo.rgb * st * sunLin * tt;
                 }
@@ -1540,7 +1540,7 @@ void main() {
                     const float gnl = dot(Nw, L);
                     const float ww = isPlant ? 0.32 : isGrass ? 0.28 : 0.22;
                     const float bp = pow(clamp(dot(-V, normalize(L + Nw * (abs(model - 3.0) < 0.5 ? 0.45 : 0.35))), 0.0, 1.0), isPlant ? 3.2 : 3.0);
-                    const float tt = (0.34 * max(0.0, clamp((gnl + ww) / (1.0 + ww), 0.0, 1.0) - clamp(gnl, 0.0, 1.0)) + bp * clamp(0.65 - 0.35 * gnl, 0.0, 1.0)) * (isPlant ? 0.85 : isGrass ? 0.38 : 0.28);
+                    const float tt = (0.34 * max(0.0, clamp((gnl + ww) / (1.0 + ww), 0.0, 1.0) - clamp(gnl, 0.0, 1.0)) + bp * clamp(0.65 - 0.35 * gnl, 0.0, 1.0)) * (isPlant ? 0.85 : isGrass ? 0.58 : 0.28);
                     const vec3 st = isPlant ? vec3(1.15, 1.32, 0.45) : isGrass ? vec3(1.22, 1.16, 0.52) : vec3(1.05, 0.98, 0.88);
                     light += albedo.rgb * st * sunLin * tt;
                 } else if (isSolidSss) {
@@ -1601,7 +1601,9 @@ void main() {
         }
     } else {
         light *= shadow * (foliage ? 1.0 : sunVis);
-        light += albedo.rgb * vec3(0.36, 0.25, 0.14) * sssAmbScalar;
+        // Gate foliage ambient SSS bounce by shadow so 100%-shadowed grass under trees never glows warm yellow
+        const float sssAmbGate = foliage ? mix(0.08, 1.0, shadow) : 1.0;
+        light += albedo.rgb * vec3(0.36, 0.25, 0.14) * (sssAmbScalar * sssAmbGate);
     }
 
     if (land && cb.terrainParallaxIso.z > 0.0 && FDFarLand(m.r) < 0.5) {

@@ -1089,7 +1089,8 @@ float4 Apply(VSOUT IN, uniform bool sky) : COLOR0 {
 		return giApply && DebugView > 12.5f ? delinearize(float4(giLight, 1.0f)) : float4(saturate(m.xyz * NVR_GridStep.y), 1.0f);	// (13 with NVR_ALGI.z: the RT bounce light, above)
 	}
 	[branch] if (DebugView > 10.5f) return float4(busy.xxx, 1.0f);	// 11 (diagnostic): where the busy-depth rule lifts the occlusion
-	ao = viewModel ? 1.0f : lerp(ao, lerp(1.0f, ao, 0.25f), busy);
+	float busyKeep = lerp(0.62f, 0.25f, smoothstep(180.0f, 650.0f, depth));
+	ao = viewModel ? 1.0f : lerp(ao, lerp(1.0f, ao, busyKeep), busy);
 	float3 albedo = SurfaceAlbedo(IN.UVCoord, lin);                      // UNOFFICIAL 2026-10-18 (ambfix): was lin / max channel * 0.6; 2026-10-31 AlbedoBuffer: the buffer where written
 	// UNOFFICIAL 2026-10-14: the light grid's bounce (GridBounce), darkened by the occlusion as light from round about is.
 	float3 gridBounce = 0.0f;

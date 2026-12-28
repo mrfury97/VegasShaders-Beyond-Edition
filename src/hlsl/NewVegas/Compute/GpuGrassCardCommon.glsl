@@ -31,13 +31,13 @@ struct GpuGrassFrame {
     vec4  hizFwd;             // xyz = prevView.fwd, w = prevView.n
     vec4  hizDim;             // x = prevW0, y = prevH0, z = activeW, w = activeH
     uvec4 curHizLvl[6];       // x = off, y = w, z = h, w = 0 (current-frame opaque reversed-Z MidHiz)
-    uvec4 limits;             // x = maxVisibleTotal, y = batchCount, z = reversedDepth, w = 0
+    uvec4 limits;             // x = maxVisibleTotal, y = batchCount, z = reversedDepth, w = (vpOriginY<<16)|vpOriginX
     vec4  alphaHash;          // AlphaHash::Constant (x=mode, y=offset, z=width+16*style, w=farCoverage)
     vec4  linSunBase;         // xyz = LinColor(sunColor * pbrMisc.y), w = dot(xyz, luma)
     vec4  fdHue;              // xyz = linSunBase / lum (or 0), w = 1/dot(fdHue, fdHue) (or 0)
     vec4  linAmbBase;         // xyz = LinColor(ambientColor * pbrMisc.z), w = exp2(mipBias)
     vec4  thinLodParams;      // x = thinStart, y = thinStrength, z = lod1Dist, w = lod2Dist
-    vec4  thinRingParams;     // x = nearEnd, y = thinEnd, z = 0, w = 0
+    vec4  thinRingParams;     // x = nearEnd, y = thinEnd, z = wetness (0..1), w = terrainSnapValid (0/1)
 }; // 70 * 16 = 1120 bytes
 
 struct GpuGrassBatch {
@@ -153,6 +153,15 @@ void ComputeGrassLocalOffset(
         const vec2 bDiff = relPos.xy - f.bendData.xy;
         if (dot(bDiff, bDiff) * (f.bendData.w * f.bendData.w) < 2.25) {
             posW += GrassBend(relPos, posW, f.bendData, f.translucency.w, outBendReach) * (1.0 - isStatic);
+        }
+    }
+    // World-space wind normal tilt: gently tip blade shading normals along wind/bend sway so sunlit gusts sweep across fields
+    if (isStatic < 0.5) {
+        const vec2 swayXY = posW.xy - basePos.xy;
+        if (dot(swayXY, swayXY) > 1.0e-4) {
+            const vec3 tiltedN = outLightNormal + vec3(swayXY * 0.045, 0.0);
+            const float tLen2 = dot(tiltedN, tiltedN);
+            if (tLen2 > 1.0e-8) outLightNormal = tiltedN * inversesqrt(tLen2);
         }
     }
     outPosOffset = posW;

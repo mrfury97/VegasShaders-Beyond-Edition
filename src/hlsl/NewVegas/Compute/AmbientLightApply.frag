@@ -473,7 +473,9 @@ vec4 Apply(vec2 uv, bool sky) {
         return vec4(saturate(m.xyz * cb.gridStep.y), 1.0);
     }
     if (AL_DEBUG_VIEW > 10.5) return vec4(vec3(busy), 1.0);
-    ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, 0.25), busy);
+    // Preserve GTAO contact shadows at close-up grass clump bases (<=180u) while damping mid/far swaying blade shimmer
+    const float busyKeep = mix(0.62, 0.25, smoothstep(180.0, 650.0, depth));
+    ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, busyKeep), busy);
     // Fetch t_albedo once and reuse across SurfaceAlbedo and NVR_GI_APPLY (saves 1 full-res RGBA16F fetch/px).
     const bool needAlbedo = viewModel || (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
 #ifdef NVR_GI_APPLY

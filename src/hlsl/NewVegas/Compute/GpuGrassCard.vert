@@ -20,6 +20,7 @@ layout(location = 6) out float v_fogAmt;
 layout(location = 7) out vec3 v_ambSky;
 layout(location = 8) flat out uint v_batchIdx;
 layout(location = 9) out vec4 v_canopy;         // xyz = canopyAO * tuftVarTint, w = rootAo
+layout(location = 10) out float v_hFrac;        // normalized root-to-tip height (0=root, 1=tip)
 
 vec3 LinColorVS(vec3 c, float gamma) {
     return (gamma > 1.0) ? pow(max(c, vec3(0.0)), vec3(gamma)) : c;
@@ -55,6 +56,7 @@ void main() {
         v_uv = vec2(0.0); v_color = vec4(1.0); v_amount = vec4(0.0);
         v_fogAndFade = vec4(0.0); v_fogAmt = 0.0; v_ambSky = vec3(0.0); v_batchIdx = 0u;
         v_canopy = vec4(1.0);
+        v_hFrac = 1.0;
         return;
     }
 
@@ -96,13 +98,13 @@ void main() {
         gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);
     }
 
-    // Phase 4: View-invariant root-to-tip canopy AO + world-locked per-tuft micro-variation
+    // Phase 4 + Phase B: Richer root-to-tip canopy AO anchored on mid/far hillsides + per-tuft micro-variation
     const vec2 hz = unpackHalf2x16(floatBitsToUint(batch.lodBatch.z));
     const float hFrac = clamp((vert.pz - hz.x) / max(hz.y, 1.0), 0.0, 1.0);
     const float instDist = length(relPos);
-    const float distRelax = smoothstep(3000.0, 6500.0, instDist);
-    const float baseAo = mix(0.45, 1.0, smoothstep(0.0, 0.72, hFrac));
-    const float rootAo = mix(baseAo, 1.0, distRelax * 0.65);
+    const float distRelax = smoothstep(3500.0, 8500.0, instDist);
+    const float baseAo = mix(0.32, 1.0, pow(smoothstep(0.0, 0.78, hFrac), 0.75));
+    const float rootAo = mix(baseAo, 1.0, distRelax * 0.18);
 
     const ivec3 tuftCell = ivec3(floor(inst.xyz * 0.25));
     const float hVar1 = HashUnit3(tuftCell);
@@ -133,7 +135,7 @@ void main() {
     const float sunNightScaleVS = mix(1.0, f.brightness.y, clamp(1.0 - sunLumVS * 2.5, 0.0, 1.0));
 
     const vec3 baseN = normalize(lightN + vec3(0.0, 0.0, 1.0e-7));
-    const vec3 skyN = normalize(mix(baseN, vec3(0.0, 0.0, 1.0), 0.35));
+    const vec3 skyN = normalize(mix(baseN, vec3(0.0, 0.0, 1.0), 0.15));
     const float skyScale = (f.sunColor.w > 0.5) ? lightScale : 1.0;
     const float bendDbg = bendReach * f.materialParams.w;
     const vec3 linAmb = (bendDbg <= 0.0)
@@ -151,4 +153,5 @@ void main() {
     v_ambSky      = (linAmb * lightScale + SkyAmbientVS(skyN, skyScale, gamma)) * f.brightness.y;
     v_batchIdx    = (vinfo.data.x & 0x1FFFFFFFu) | ((ring & 3u) << 29u) | (isFarLod ? 0x80000000u : 0u);
     v_canopy      = vec4(varTint * rootAo, rootAo);
+    v_hFrac       = hFrac;
 }

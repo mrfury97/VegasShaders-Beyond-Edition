@@ -593,6 +593,7 @@ namespace {
 	ID3D9NvrExtPipeline*         sCull1Pipe        = nullptr;
 	ID3D9NvrExtPipeline*         sCull2Pipe        = nullptr;
 	ID3D9NvrExtPipeline*         sGrassCullPipe    = nullptr;
+	ID3D9NvrExtPipeline*         sGrassTerrainPipe = nullptr;
 	ID3D9NvrExtBindlessPipeline* sGrassDrawPipe    = nullptr;
 	ID3D9NvrExtBindlessPipeline* sGrassShadowPipe  = nullptr;
 	ID3D9NvrExtBindlessPipeline* sLeafDrawPipe     = nullptr;
@@ -666,7 +667,11 @@ namespace {
 	ID3D9NvrExtBuffer*           sGrassVisBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sGrassIndBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sGrassCountBuf    = nullptr;
+	ID3D9NvrExtBuffer*           sGrassTerrainBuf  = nullptr;
 	ID3D9NvrExtBuffer*           sGrassCountRb     = nullptr;
+	constexpr UInt32             kGrassTerrainW    = 240u;
+	constexpr UInt32             kGrassTerrainH    = 135u;
+	constexpr UInt32             kGrassTerrainBytes = kGrassTerrainW * kGrassTerrainH * 16u;
 	ID3D9NvrExtBuffer*           sLeafFrameBuf     = nullptr;
 	ID3D9NvrExtBuffer*           sLeafInstBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sLeafVertBuf      = nullptr;
@@ -2673,6 +2678,9 @@ namespace {
 			allocGrassBuf(sGrassVisBuf,   kGrassRingCount * 2u * kMaxGrassVisPerBucket * (UINT)sizeof(GpuGrassVisibleTuft), NVR_EXT_BUFFER_STORAGE,                                                     "GpuGrass Vis");
 			allocGrassBuf(sGrassIndBuf,   kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd),        NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Indirect");
 			allocGrassBuf(sGrassCountBuf, kGrassStatsBytes,                                           NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_SRC | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Counts");
+			allocGrassBuf(sGrassTerrainBuf, kGrassTerrainBytes,                                       NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass TerrainSnap");
+			if (grassOk && sGrassTerrainBuf)
+				ext->ClearBuffer(sGrassTerrainBuf, 0, kGrassTerrainBytes, 0);
 			if (grassOk && sGrassIndBuf)
 				ext->ClearBuffer(sGrassIndBuf, 0, kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd), 0);
 			if (grassOk && sReadback) {
@@ -2694,6 +2702,17 @@ namespace {
 				grassOk = CreateSpirvComputePipeline("GpuGrassCardCull", grassCullB, _countof(grassCullB), sizeof(GrassCullPushData), &sGrassCullPipe) && sGrassCullPipe;
 			}
 			if (grassOk) {
+				const NVR_EXT_BINDING_DESC grassTerrainB[] = {
+					{ 0, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass Albedo
+					{ 0, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass SmoothNormal+Dist
+					{ 0, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass Material
+					{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, TRUE,  0 }, // TerrainSnapBuf
+				};
+				if (!CreateSpirvComputePipeline("GpuGrassTerrainSnap", grassTerrainB, _countof(grassTerrainB), 32u, &sGrassTerrainPipe)) {
+					sGrassTerrainPipe = nullptr;
+				}
+			}
+			if (grassOk) {
 				std::vector<char> vsWords, fsWords;
 				grassOk = DxvkCompute::LoadSpirv("GpuGrassCard.vert", vsWords) && DxvkCompute::LoadSpirv("GpuGrassCard.frag", fsWords);
 				if (grassOk) {
@@ -2702,7 +2721,7 @@ namespace {
 					pdesc.VertexSpirvSize    = (UINT)vsWords.size();
 					pdesc.pFragmentSpirv     = fsWords.data();
 					pdesc.FragmentSpirvSize  = (UINT)fsWords.size();
-					pdesc.StorageBufferCount = 5u;
+					pdesc.StorageBufferCount = 6u;
 					pdesc.PushConstantSize   = 0u;
 					pdesc.ColorTargetCount   = 4u;
 					pdesc.Blend              = NVR_EXT_BLEND_NONE;
@@ -2731,8 +2750,10 @@ namespace {
 			if (!grassOk) {
 				DxvkCompute::Drop(sGrassShadowPipe);
 				DxvkCompute::Drop(sGrassDrawPipe);
+				DxvkCompute::Drop(sGrassTerrainPipe);
 				DxvkCompute::Drop(sGrassCullPipe);
 				DxvkCompute::Drop(sGrassCountRb);
+				DxvkCompute::Drop(sGrassTerrainBuf);
 				DxvkCompute::Drop(sGrassCountBuf);
 				DxvkCompute::Drop(sGrassIndBuf);
 				DxvkCompute::Drop(sGrassVisBuf);
@@ -5329,7 +5350,7 @@ namespace {
 		}
 	}
 
-	bool UploadGrassFrameAndBatches(bool forceFrameUpload = false, UINT vpW = 0u, UINT vpH = 0u, const Occlusion::MipLayout* curHizLvl = nullptr, bool hizValid = false) {
+	bool UploadGrassFrameAndBatches(bool forceFrameUpload = false, UINT vpW = 0u, UINT vpH = 0u, const Occlusion::MipLayout* curHizLvl = nullptr, bool hizValid = false, UINT vpX = 0u, UINT vpY = 0u, bool terrainSnapValid = false) {
 		if (!sGrassActive || sGrassBatches.empty() || !sGrassReady) return false;
 		if (!forceFrameUpload && sGrassUploadedThisFrame) return true;
 		if (!TheRenderManager || !TheShaderManager || !TheShaderManager->Shaders.Grass || !WorldSceneGraph || !WorldSceneGraph->camera)
@@ -5467,11 +5488,15 @@ namespace {
 		frame.alphaHash[3] = AlphaHash::Constant.w;
 
 		if (sky) {
+			// Use Terrain sky irradiance SH so grass matches hillside ambient instead of brighter object SH
+			const D3DXVECTOR4& t0 = sky->Constants.IrradianceTerrain[0];
+			const bool hasTerrainSh = (fabsf(t0.x) + fabsf(t0.y) + fabsf(t0.z)) > 1.0e-6f;
+			const D3DXVECTOR4* shSrc = hasTerrainSh ? sky->Constants.IrradianceTerrain : sky->Constants.IrradianceObjects;
 			for (int i = 0; i < 9; i++) {
-				frame.skySH[i][0] = sky->Constants.IrradianceObjects[i].x;
-				frame.skySH[i][1] = sky->Constants.IrradianceObjects[i].y;
-				frame.skySH[i][2] = sky->Constants.IrradianceObjects[i].z;
-				frame.skySH[i][3] = sky->Constants.IrradianceObjects[i].w;
+				frame.skySH[i][0] = shSrc[i].x;
+				frame.skySH[i][1] = shSrc[i].y;
+				frame.skySH[i][2] = shSrc[i].z;
+				frame.skySH[i][3] = shSrc[i].w;
 			}
 		}
 
@@ -5577,15 +5602,18 @@ namespace {
 		frame.thinLodParams[1]  = tp.thinStrength;
 		frame.thinLodParams[2]  = tp.lod1Dist;
 		frame.thinLodParams[3]  = tp.lod2Dist;
+		const WetnessEffectsShaders* wetFx = TheShaderManager->Shaders.Wetness;
+		const bool wetActive = wetFx && wetFx->Enabled && TheShaderManager->GameState.isExterior;
+		const float grassWet = wetActive ? (std::clamp)((std::max)(wetFx->Wetness, wetFx->PuddleWetness * 0.65f), 0.0f, 1.0f) : 0.0f;
 		frame.thinRingParams[0] = tp.nearEnd;
 		frame.thinRingParams[1] = tp.thinEnd;
-		frame.thinRingParams[2] = 0.0f;
-		frame.thinRingParams[3] = 0.0f;
+		frame.thinRingParams[2] = grassWet;
+		frame.thinRingParams[3] = terrainSnapValid ? 1.0f : 0.0f;
 
 		frame.limits[0] = kGrassRingCount * 2u * kMaxGrassVisPerBucket;
 		frame.limits[1] = batchCount;
 		frame.limits[2] = reversed ? 1u : 0u;
-		frame.limits[3] = 0u;
+		frame.limits[3] = (vpX & 0xFFFFu) | ((vpY & 0xFFFFu) << 16u);
 
 		if (!UploadBufferChunked(ext, sGrassFrameBuf, 0, &frame, (UINT)sizeof(frame))) {
 			return false;
@@ -9765,7 +9793,7 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	patch.scaleMask[2]    = scaleMask[2];
 	patch.tuftBoundRadius = tuftRadius;
 	const float rawHeightSpan = tm->bmax[2] - tm->bmin[2];
-	if (rawHeightSpan >= 4.0f) {
+	if (rawHeightSpan >= 1.5f) {
 		patch.bminZ      = tm->bmin[2];
 		patch.heightSpan = rawHeightSpan;
 	} else {
@@ -10072,7 +10100,38 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 		}
 	}
 
-	if (!UploadGrassFrameAndBatches(true, activeW, activeH, grassHizLvl, grassHizValid)) { unclaimGrass("upload-frame"); return; }
+	// Phase B: Snapshot pre-grass terrain albedo + smooth normal + distance into compact 240x135 SSBO
+	// so grass roots blend seamlessly into the dirt/mud beneath with depth-aware bilateral rejection.
+	bool grassTerrainValid = false;
+	if (sGrassTerrainPipe && sGrassTerrainBuf &&
+		CapturedNormals::AlbedoTexture && CapturedNormals::Texture && CapturedNormals::MaterialTexture) {
+		struct TerrainSnapPush { UInt32 size[4]; UInt32 origin[4]; };
+		static_assert(sizeof(TerrainSnapPush) == 32, "GpuGrassTerrainSnap.comp Push");
+		const TerrainSnapPush snapPush = {
+			{ activeW, activeH, kGrassTerrainW, kGrassTerrainH },
+			{ (UInt32)sceneVp.X, (UInt32)sceneVp.Y, 0u, 0u }
+		};
+		const NVR_EXT_RESOURCE_BINDING snapB[] = {
+			{ 0, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::AlbedoTexture,   0, 0, 0, FALSE },
+			{ 1, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::Texture,         0, 0, 0, FALSE },
+			{ 2, NVR_EXT_BIND_SAMPLED_IMAGE,  CapturedNormals::MaterialTexture, 0, 0, 0, FALSE },
+			{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sGrassTerrainBuf,                 0, 0, 0, FALSE },
+		};
+		NVR_EXT_DISPATCH_DESC dSnap = {};
+		dSnap.pPipeline    = sGrassTerrainPipe;
+		dSnap.BindingCount = _countof(snapB);
+		dSnap.pBindings    = snapB;
+		dSnap.pPushData    = &snapPush;
+		dSnap.PushDataSize = sizeof(snapPush);
+		dSnap.GroupsX      = (kGrassTerrainW + 7u) / 8u;
+		dSnap.GroupsY      = (kGrassTerrainH + 7u) / 8u;
+		dSnap.GroupsZ      = 1u;
+		if (SUCCEEDED(ext->Dispatch(&dSnap))) {
+			grassTerrainValid = true;
+		}
+	}
+
+	if (!UploadGrassFrameAndBatches(true, activeW, activeH, grassHizLvl, grassHizValid, (UINT)sceneVp.X, (UINT)sceneVp.Y, grassTerrainValid)) { unclaimGrass("upload-frame"); return; }
 
 	const UINT batchCount = (UINT)sGrassBatches.size();
 	const UINT groupsY = (sGrassMaxBatchTufts + 63u) / 64u;
@@ -10136,12 +10195,13 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	drawDesc.ViewportWidth      = activeW;
 	drawDesc.ViewportHeight     = activeH;
 	drawDesc.Multisample        = (d0.MultiSampleType != D3DMULTISAMPLE_NONE) ? TRUE : FALSE;
-	drawDesc.StorageBufferCount = 5u;
+	drawDesc.StorageBufferCount = 6u;
 	drawDesc.pStorageBuffers[0] = sGrassFrameBuf;
 	drawDesc.pStorageBuffers[1] = sGrassBatchBuf;
 	drawDesc.pStorageBuffers[2] = sGrassTuftBuf;
 	drawDesc.pStorageBuffers[3] = sGrassVisBuf;
 	drawDesc.pStorageBuffers[4] = sVertexBuf;
+	drawDesc.pStorageBuffers[5] = sGrassTerrainBuf;
 	drawDesc.pIndexBuffer       = sIndexBuf;
 	drawDesc.pIndirectArgs      = sGrassIndBuf;
 	drawDesc.IndirectStride     = sizeof(DrawIndexedIndirectCmd);
@@ -10470,6 +10530,7 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sGrassVisBuf);
 	DxvkCompute::Drop(sGrassIndBuf);
 	DxvkCompute::Drop(sGrassCountBuf);
+	DxvkCompute::Drop(sGrassTerrainBuf);
 	DxvkCompute::Drop(sLeafDrawPipe);
 	DxvkCompute::Drop(sBlendMulPipe);
 	DxvkCompute::Drop(sBlendAddPipe);
@@ -10522,6 +10583,7 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sCull1Pipe);
 	DxvkCompute::Drop(sCull2Pipe);
 	DxvkCompute::Drop(sGrassCullPipe);
+	DxvkCompute::Drop(sGrassTerrainPipe);
 	DxvkCompute::Drop(sReadback);
 	OuterRingLod::Shutdown();
 	if (sBindless) sBindless->ResetTextures();

@@ -9,8 +9,9 @@
 layout(set = 0, binding = 0) uniform sampler u_samplers[4];
 layout(set = 0, binding = 1) uniform texture2D u_textures[];
 
-layout(set = 1, binding = 0, std430) readonly buffer FrameBuf { GpuGrassFrame f; };
-layout(set = 1, binding = 1, std430) readonly buffer BatchBuf { GpuGrassBatch batches[]; };
+layout(set = 1, binding = 0, std430) readonly buffer FrameBuf       { GpuGrassFrame f; };
+layout(set = 1, binding = 1, std430) readonly buffer BatchBuf       { GpuGrassBatch batches[]; };
+layout(set = 1, binding = 5, std430) readonly buffer TerrainSnapBuf { uvec4 terrainTiles[]; };
 
 layout(location = 0) in vec3 v_worldPos;
 layout(location = 1) in vec3 v_lightNormal;
@@ -22,6 +23,7 @@ layout(location = 6) in float v_fogAmt;
 layout(location = 7) in vec3 v_ambSky;
 layout(location = 8) flat in uint v_batchIdx;
 layout(location = 9) in vec4 v_canopy;
+layout(location = 10) in float v_hFrac;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out vec4 o_albedo;
@@ -42,6 +44,13 @@ vec2 OctEncode(vec3 n) {
     vec2 e = n.xy;
     if (n.z < 0.0) e = (1.0 - abs(e.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
     return e;
+}
+vec3 OctDecode(vec2 e) {
+    vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return normalize(n);
 }
 
 vec4 SampleGrassTex(uint texSlot, uint smpIdx, vec2 uv, float bias) {
@@ -145,13 +154,27 @@ void main() {
         ? fdSunBaseCol
         : (v_color.rgb * fdSunBaseCol);
     const float sunNightScale = v_color.a;
+    const float wet = clamp(f.thinRingParams.z, 0.0, 1.0);
+    const float hFrac = clamp(v_hFrac, 0.0, 1.0);
 
-    // Specular highlight (smooth radial fade + root canopy weighting; no hard 250-unit pop)
+    // Distance-clamped grazing cuticle specular (extends smoothly to 1600u with roughness lift + wet waxy sheen)
     vec3 fdSpec = vec3(0.0);
-    if (f.materialParams.y > 0.0 && detailFade > 0.001) {
+    const float specFade = 1.0 - smoothstep(450.0, 1600.0, grassDist);
+    if ((f.materialParams.y > 0.0 || wet > 0.02) && specFade > 0.001) {
+        const vec3 fdV = -v_worldPos * inversesqrt(max(grassDistSq, 1.0e-12));
         const vec3 fdL = f.sunDir.xyz;
-        const vec3 fdH = normalize(fdL - v_worldPos * inversesqrt(max(grassDistSq, 1.0e-12)));
-        fdSpec = sunCol * (v_amount.z * pow(clamp(dot(normal.xyz, fdH), 0.0, 1.0), f.materialParams.z) * clamp(dot(normal.xyz, fdL), 0.0, 1.0) * f.materialParams.y * normal.w * detailFade * rootAo);
+        const vec3 fdH = normalize(fdL + fdV);
+        const float ndotlS = clamp(dot(normal.xyz, fdL), 0.0, 1.0);
+        const float ndothS = clamp(dot(normal.xyz, fdH), 0.0, 1.0);
+        const float ndotvS = clamp(dot(normal.xyz, fdV), 0.0, 1.0);
+        // Lift roughness / lower gloss exponent with distance so far blades get soft sheen without pixel-shimmer
+        const float baseGloss = max(f.materialParams.z, 8.0);
+        const float effGloss = mix(baseGloss, max(baseGloss * 0.25, 4.0), smoothstep(250.0, 1400.0, grassDist)) * mix(1.0, 1.45, wet);
+        const float grazingF = 0.08 + 0.92 * pow(1.0 - ndotvS, 4.0);
+        const float baseSpecStr = max(f.materialParams.y, wet * 0.35);
+        const float wetSpecBoost = 1.0 + wet * 1.45;
+        const float cuticleLobe = pow(ndothS, effGloss) * (0.45 + 0.55 * grazingF);
+        fdSpec = sunCol * (v_amount.z * cuticleLobe * ndotlS * baseSpecStr * wetSpecBoost * normal.w * specFade * rootAo);
     }
 
     // View-invariant SkyAmbient & ambient base hoisted per-vertex across ALL rings
@@ -177,14 +200,73 @@ void main() {
     vec3 grassN = baseN;
     grassN.z = max(grassN.z, 0.15);
     grassN = normalize(grassN);
-    const vec2 gOct = OctEncode(grassN);
 
     const vec3 fdSun = sunCol * (sunBase * sunNightScale);
     const vec3 fdBase = LinColor(baseRgb.rgb, gamma);
-    const vec3 fdBaseCanopy = fdBase * canopyMul;
+    vec3 fdBaseCanopy = fdBase * canopyMul;
+
+    // Live wetness / rain darkening: wet blades beside puddles darken naturally instead of glowing bone-dry
+    if (wet > 0.001) {
+        fdBaseCanopy *= mix(1.0, mix(0.60, 0.74, hFrac), wet);
+    }
+
+    // Pre-grass terrain albedo & slope-normal root blend (depth-aware bilateral 2x2 over 240x135 terrain snapshot)
+    float rootBlendMask = 0.0;
+    vec3 terrainAlbSample = vec3(0.0);
+    if (f.thinRingParams.w > 0.5 && hFrac < 0.45 && f.hizDim.z > 0.5 && f.hizDim.w > 0.5) {
+        const vec2 vpOrig = vec2(float(f.limits.w & 0xFFFFu), float((f.limits.w >> 16u) & 0xFFFFu));
+        const vec2 uvScr = clamp((gl_FragCoord.xy - vpOrig) / f.hizDim.zw, vec2(0.0), vec2(0.9999));
+        const vec2 gridPos = uvScr * vec2(240.0, 135.0) - vec2(0.5);
+        const ivec2 g0 = ivec2(floor(gridPos));
+        const vec2 gf = clamp(gridPos - vec2(g0), vec2(0.0), vec2(1.0));
+        vec3 accAlb = vec3(0.0);
+        vec3 accNrm = vec3(0.0);
+        float accW = 0.0;
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                const ivec2 tc = clamp(g0 + ivec2(dx, dy), ivec2(0), ivec2(239, 134));
+                const uvec4 tTile = terrainTiles[uint(tc.y) * 240u + uint(tc.x)];
+                const vec2 rg = unpackHalf2x16(tTile.x);
+                const vec2 bv = unpackHalf2x16(tTile.y);
+                if (bv.y > 0.5) {
+                    const float tDist = uintBitsToFloat(tTile.w);
+                    const float dOk = 1.0 - smoothstep(25.0, 90.0, abs(grassDist - tDist));
+                    if (dOk > 0.001) {
+                        const float bw = ((dx == 0) ? (1.0 - gf.x) : gf.x) * ((dy == 0) ? (1.0 - gf.y) : gf.y) * dOk;
+                        accAlb += vec3(rg, bv.x) * bw;
+                        accNrm += OctDecode(unpackHalf2x16(tTile.z)) * bw;
+                        accW += bw;
+                    }
+                }
+            }
+        }
+        if (accW > 0.05) {
+            rootBlendMask = (1.0 - smoothstep(0.0, 0.42, hFrac)) * clamp(accW, 0.0, 1.0);
+            terrainAlbSample = accAlb / accW;
+            const float nLen2 = dot(accNrm, accNrm);
+            const vec3 terrainN = (nLen2 > 1.0e-8) ? (accNrm * inversesqrt(nLen2)) : grassN;
+            grassN = normalize(mix(grassN, terrainN, rootBlendMask * 0.55));
+        }
+    }
+
+    const vec2 gOct = OctEncode(grassN);
     const float keepQ = floor(clamp(1.0 - v_fogAmt, 0.0, 1.0) * 127.0 + 0.5) / 127.0;
 
-    const vec3 litRest = fdRest * fdBaseCanopy * f.brightness.x;
+    // Hoist vertex tint & shade; blend terrain root albedo AFTER tint/brightness so roots match ground 1:1
+    const vec3 fdHue = f.fdHue.xyz;
+    const vec3 fdTint = ((batch.geom.w & 8u) == 0u)
+        ? vec3(1.0)
+        : ((max(fdSunBaseCol.r, max(fdSunBaseCol.g, fdSunBaseCol.b)) > 1.0e-5)
+            ? clamp(sunCol / max(fdSunBaseCol, vec3(1.0e-6)), 0.0, 1.0)
+            : vec3(1.0));
+    const float grassShade = mix(v_amount.x, 1.0, clamp(f.brightness.z, 0.0, 1.0));
+    // Tame extreme Brightness multipliers on ambient/shadowed grass (sunlit grass retains full response up to 2.2x).
+    // Do NOT multiply litRest by grassShade (v_ambSky already carries lightScale = v_amount.x).
+    const float ambBri = clamp(1.0 + (f.brightness.x - 1.0) * 0.30, 0.25, 1.55);
+    const float sunBri = clamp(f.brightness.x, 0.25, 2.20);
+
+    const vec3 ambBaseCol = mix(fdBaseCanopy * mix(vec3(1.0), fdTint, 0.35) * ambBri, terrainAlbSample * rootAo, rootBlendMask * 0.42);
+    const vec3 litRest = fdRest * ambBaseCol;
     const int dbgMode = int(f.lightData.w + 0.5);
     vec3 outColor;
     if (dbgMode == 1 || dbgMode == 2 || dbgMode == 3) {
@@ -206,23 +288,17 @@ void main() {
     }
 
     // Albedo & FoliageDeferred codes (matches FoliageDeferred.hlsl + DeferredPixel.hlsl)
-    const vec3 fdHue = f.fdHue.xyz;
-    const vec3 fdTint = ((batch.geom.w & 8u) == 0u)
-        ? vec3(1.0)
-        : ((max(fdSunBaseCol.r, max(fdSunBaseCol.g, fdSunBaseCol.b)) > 1.0e-5)
-            ? clamp(sunCol / max(fdSunBaseCol, vec3(1.0e-6)), 0.0, 1.0)
-            : vec3(1.0));
-    const float grassShade = mix(v_amount.x, 1.0, clamp(f.brightness.z, 0.0, 1.0));
-    const vec3 fdAlbedo = clamp(fdBaseCanopy * f.brightness.x * fdTint * grassShade, 0.0, 1.0);
+    const vec3 fdAlbedo = clamp(mix(fdBaseCanopy * sunBri * fdTint * grassShade, terrainAlbSample * rootAo, rootBlendMask * 0.42), 0.0, 1.0);
 
     const vec3 sunBasis = fdAlbedo * fdHue;
     const float bbSun = dot(sunBasis, sunBasis);
-    const float sunW = (bbSun > 1.0e-12) ? max(dot(fdSun * fdBaseCanopy * f.brightness.x, sunBasis), 0.0) / bbSun : 0.0;
+    const vec3 sunLitCol = mix(fdBaseCanopy * sunBri, terrainAlbSample * rootAo, rootBlendMask * 0.42);
+    const float sunW = (bbSun > 1.0e-12) ? max(dot(fdSun * sunLitCol, sunBasis), 0.0) / bbSun : 0.0;
     const float sunCode = 2.0 + ((gamma > 1.0 && sunW > 0.0) ? pow(sunW, invGamma) : max(sunW, 0.0));
 
     float hiEnc = 0.0;
-    if (f.materialParams.y > 0.0 && detailFade > 0.001) {
-        const float hiW = max(dot(fdSpec * (sunNightScale * f.brightness.x), fdHue), 0.0) * f.fdHue.w;
+    if ((f.materialParams.y > 0.0 || wet > 0.02) && specFade > 0.001) {
+        const float hiW = max(dot(fdSpec * (sunNightScale * sunBri), fdHue), 0.0) * f.fdHue.w;
         if (hiW > 0.0) hiEnc = (gamma > 1.0) ? pow(min(hiW, 1.0), invGamma) : min(hiW, 1.0);
     }
 
