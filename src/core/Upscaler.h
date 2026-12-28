@@ -174,4 +174,5 @@ namespace Upscaler {
 	bool		CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
 	bool		EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const FrameGenInputs& In,
 					IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent = false);
+	void		WaitFrameGenBackpressure(UInt32 MaxQueuedBundles);
 }

@@ -31,6 +31,8 @@ namespace NvrFgPresenter {
 		uint32_t          frameCount   = 0; // total frames in bundle (interpCount + 1, or 1 on reset)
 		int64_t           arrivalQpc   = 0;
 		uint64_t          seq          = 0;
+		ID3D11Query*      d3dDoneQuery = nullptr; // D3D11_QUERY_EVENT tracking GPU read completion on DXGI overlay path
+		volatile LONG     d3dInFlight  = 0;       // 1 while D3D11/DXGI flip queue may still be reading this bundle's textures
 	};
 
 	struct State {
@@ -416,7 +418,14 @@ namespace NvrFgPresenter {
 				}
 				if (descPtr && descPtr->handle == 0) allExported = false;
 			}
+			if (!s.bundles[b].d3dDoneQuery) {
+				D3D11_QUERY_DESC qd = {};
+				qd.Query = D3D11_QUERY_EVENT;
+				s.d3dDev->CreateQuery(&qd, &s.bundles[b].d3dDoneQuery);
+			}
+			InterlockedExchange(&s.bundles[b].d3dInFlight, 0);
 		}
+		if (s.shared) s.shared->fgConsumedSeqLo = 0;
 
 		// Protocol 8: mark 5x4 shared bundle images ready for 32-bit FalloutNV.exe's in-process Vulkan G-SYNC presenter
 		// (synchronizes directly on the existing cross-process outputReady timeline semaphore — zero extra semaphore import!).
@@ -465,13 +474,26 @@ namespace NvrFgPresenter {
 		LONG excludeVk = s.shared ? (LONG)s.shared->fgVkActiveSlot : -1;
 		for (int attempt = 0; attempt < 2; ++attempt) {
 			uint64_t bestSeq = UINT64_MAX;
+			bool found = false;
 			slot = 0;
 			for (uint32_t i = 0; i < kBundleSlots; ++i) {
 				if ((LONG)i == active || (LONG)i == excludeVk) continue;
+				if (InterlockedCompareExchange(&s.bundles[i].d3dInFlight, 0, 0) != 0) continue;
 				const uint64_t sq = s.bundles[i].seq;
 				if (sq < bestSeq) {
 					bestSeq = sq;
 					slot = i;
+					found = true;
+				}
+			}
+			if (!found) {
+				for (uint32_t i = 0; i < kBundleSlots; ++i) {
+					if ((LONG)i == active || (LONG)i == excludeVk) continue;
+					const uint64_t sq = s.bundles[i].seq;
+					if (sq < bestSeq) {
+						bestSeq = sq;
+						slot = i;
+					}
 				}
 			}
 			s.bundles[slot].seq = 0;
@@ -719,7 +741,8 @@ namespace NvrFgPresenter {
 		sd.SampleDesc.Count = 1;
 		sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		sd.BufferCount = wantDcomp ? 4 : 3;
-		sd.Scaling = wantDcomp ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
+		// CreateSwapChainForComposition requires DXGI_SCALING_STRETCH (DXGI_SCALING_NONE fails with DXGI_ERROR_INVALID_CALL 0x887A0001).
+		sd.Scaling = DXGI_SCALING_STRETCH;
 		sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		sd.AlphaMode = wantDcomp ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_UNSPECIFIED;
 		// Verified via gsync_probe Mode 1 (BLUE): pm=2 uses ONLY DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING (no waitable object flag),
@@ -811,7 +834,7 @@ namespace NvrFgPresenter {
 		return QpcToMs(s, NowQpc() - t0);
 	}
 
-	inline bool PresentImage(State& s, DxgiCtx& dc, const SharedBundleImage& srcImg, double& outCopyMs, double& outPresMs) {
+	inline bool PresentImage(State& s, DxgiCtx& dc, const SharedBundleImage& srcImg, ID3D11Query* doneQuery, double& outCopyMs, double& outPresMs) {
 		if (!dc.swapchain || !dc.backBuffer || !srcImg.d3dTex) return false;
 		const int64_t t0 = NowQpc();
 		if (dc.use3dBlit && dc.backBufferRtv && srcImg.d3dSrv && s.blitVs && s.blitPs) {
@@ -838,6 +861,8 @@ namespace NvrFgPresenter {
 			D3D11_BOX box = { 0, 0, 0, std::min(srcImg.width, dc.width), std::min(srcImg.height, dc.height), 1 };
 			s.d3dCtx->CopySubresourceRegion(dc.backBuffer, 0, 0, 0, 0, srcImg.d3dTex, 0, &box);
 		}
+		// Mark GPU completion of the D3D11 draw/copy reading srcImg.d3dTex BEFORE Present flushes the command buffer.
+		if (doneQuery) s.d3dCtx->End(doneQuery);
 		const int64_t t1 = NowQpc();
 
 		UINT syncInt = (dc.reqMode == 1u) ? 1u : 0u;
@@ -898,6 +923,18 @@ namespace NvrFgPresenter {
 			}
 		};
 
+		auto pollD3dCompletions = [&]() {
+			if (!s.d3dCtx) return;
+			for (uint32_t i = 0; i < kBundleSlots; ++i) {
+				if (InterlockedCompareExchange(&s.bundles[i].d3dInFlight, 0, 0) != 0 && s.bundles[i].d3dDoneQuery) {
+					BOOL done = FALSE;
+					if (s.d3dCtx->GetData(s.bundles[i].d3dDoneQuery, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && done) {
+						InterlockedExchange(&s.bundles[i].d3dInFlight, 0);
+					}
+				}
+			}
+		};
+
 		auto hideOverlay = [&]() {
 			if (cursorClipped) {
 				ClipCursor(nullptr);
@@ -912,6 +949,24 @@ namespace NvrFgPresenter {
 				visible = false;
 				if (s.shared) s.shared->fgOverlayReady = 0;
 			}
+			bool anyInFlight = false;
+			for (uint32_t i = 0; i < kBundleSlots; ++i) {
+				if (InterlockedCompareExchange(&s.bundles[i].d3dInFlight, 0, 0) != 0) { anyInFlight = true; break; }
+			}
+			if (anyInFlight && s.d3dCtx) {
+				s.d3dCtx->Flush();
+				const int64_t flushStart = NowQpc();
+				while (QpcToMs(s, NowQpc() - flushStart) < 50.0) {
+					pollD3dCompletions();
+					bool any = false;
+					for (uint32_t i = 0; i < kBundleSlots; ++i) {
+						if (InterlockedCompareExchange(&s.bundles[i].d3dInFlight, 0, 0) != 0) { any = true; break; }
+					}
+					if (!any) break;
+					Sleep(1);
+				}
+			}
+			for (uint32_t i = 0; i < kBundleSlots; ++i) InterlockedExchange(&s.bundles[i].d3dInFlight, 0);
 			InterlockedExchange(&s.activeSlot, -1);
 			nextFlipQpc = 0;
 			lastPresentQpc = 0;
@@ -921,6 +976,7 @@ namespace NvrFgPresenter {
 
 		while (!InterlockedCompareExchange(&s.stopFlag, 0, 0)) {
 			pumpMsgs();
+			pollD3dCompletions();
 			if (!s.shared || s.shared->quit) break;
 
 			const bool wantShow = (s.shared->fgOverlayActive != 0) && (s.shared->fgOverlayMode != 0);
@@ -1093,6 +1149,7 @@ namespace NvrFgPresenter {
 				curSlot = pickSlot;
 				curCount = pickFrames;
 				curFrameIdx = 0;
+				InterlockedExchange(reinterpret_cast<volatile LONG*>(&s.shared->fgConsumedSeqLo), (LONG)(uint32_t)curSeq);
 				bundleCnt++;
 				if (s.shared->fgLastDisabled != 0) disabledBundles++;
 				pickedNewBundle = true;
@@ -1161,17 +1218,21 @@ namespace NvrFgPresenter {
 					const int64_t cur = NowQpc();
 					if (cur >= targetQpc) break;
 					const double remMs = QpcToMs(s, targetQpc - cur);
-					if (remMs > 1.3) Sleep(1);
+					if (remMs > 1.3) { Sleep(1); pollD3dCompletions(); }
 					else YieldProcessor();
 					if (InterlockedCompareExchange(&s.stopFlag, 0, 0) || s.shared->fgOverlayActive == 0) break;
 				}
 			}
 
 			double copyMs = 0.0, presMs = 0.0;
-			if (!PresentImage(s, dc, s.bundles[curSlot].frames[curFrameIdx], copyMs, presMs)) {
+			if (!PresentImage(s, dc, s.bundles[curSlot].frames[curFrameIdx], s.bundles[curSlot].d3dDoneQuery, copyMs, presMs)) {
 				DestroyDxgiSwapchain(dc, false);
 				continue;
 			}
+			if (s.bundles[curSlot].d3dDoneQuery) {
+				InterlockedExchange(&s.bundles[curSlot].d3dInFlight, 1);
+			}
+			pollD3dCompletions();
 			sumCopyMs += copyMs;
 			sumPresMs += presMs;
 			presCnt++;
@@ -1245,6 +1306,10 @@ namespace NvrFgPresenter {
 		CloseHandle(s.thread);
 		s.thread = nullptr;
 		if (wr == WAIT_OBJECT_0) {
+			for (uint32_t i = 0; i < kBundleSlots; ++i) {
+				if (s.bundles[i].d3dDoneQuery) { s.bundles[i].d3dDoneQuery->Release(); s.bundles[i].d3dDoneQuery = nullptr; }
+				InterlockedExchange(&s.bundles[i].d3dInFlight, 0);
+			}
 			if (s.wakeEvent) { CloseHandle(s.wakeEvent); s.wakeEvent = nullptr; }
 			DeleteCriticalSection(&s.handoffLock);
 		} else if (s.logFn) {

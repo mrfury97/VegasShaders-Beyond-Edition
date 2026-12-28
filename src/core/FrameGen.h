@@ -524,6 +524,7 @@ namespace FrameGen {
 							if (detail::sNeedsHistoryPrime) detail::sNeedsHistoryPrime = false;
 							if (disabledByDlssg) detail::sDlssgDisabledFrames++;
 							detail::SyncOverlayState(true, true, detail::PackedPresentMode());
+							Upscaler::WaitFrameGenBackpressure(detail::sPacing >= 2 ? 2u : 1u);
 
 							detail::sRealFrames++;
 							detail::sLogWindowReal++;
@@ -561,6 +562,7 @@ namespace FrameGen {
 							if (Upscaler::EvaluateFrameGen(dev, bb, detail::sFrameIn, dummySurfs, interpCount, disabledByDlssg, true)) {
 								if (detail::sNeedsHistoryPrime) detail::sNeedsHistoryPrime = false;
 								detail::SyncOverlayState(true, true, detail::PackedPresentMode());
+								Upscaler::WaitFrameGenBackpressure(detail::sPacing >= 2 ? 2u : 1u);
 							} else {
 								detail::SyncOverlayState(false, true, detail::PackedPresentMode());
 							}
@@ -576,6 +578,7 @@ namespace FrameGen {
 			ReShadeIntegration::DisablePostReShadeCapture();
 
 			IDirect3DSurface9* bb = nullptr;
+			bool fgSubmitted = false;
 			if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
 				detail::sFrameIn.BackbufferFrameId = detail::sBackbufferFrameId;
 				detail::sFrameIn.Reset = detail::sFrameIn.Reset || detail::sNeedsHistoryPrime;
@@ -587,6 +590,7 @@ namespace FrameGen {
 				bb->Release();
 
 				if (ok) {
+					fgSubmitted = true;
 					if (detail::sNeedsHistoryPrime) detail::sNeedsHistoryPrime = false;
 					if (disabledByDlssg) detail::sDlssgDisabledFrames++;
 					detail::SyncOverlayState(true, true, detail::PackedPresentMode());
@@ -615,8 +619,13 @@ namespace FrameGen {
 					detail::SyncOverlayState(false, true, detail::PackedPresentMode());
 				}
 			}
-			// Normal single D3D9 present underneath (zero stall, zero readback).
-			return origPresent(dev, src, dst, hwnd, dirty);
+			// Normal single D3D9 present underneath (zero stall, zero readback), then apply ring backpressure
+			// right before Main::Update so fast GPUs never overflow the 5-slot presenter ring when real FPS > Hz/mult.
+			const HRESULT hr = origPresent(dev, src, dst, hwnd, dirty);
+			if (fgSubmitted) {
+				Upscaler::WaitFrameGenBackpressure(detail::sPacing >= 2 ? 2u : 1u);
+			}
+			return hr;
 		}
 		detail::SyncOverlayState(false, false, detail::PackedPresentMode());
 

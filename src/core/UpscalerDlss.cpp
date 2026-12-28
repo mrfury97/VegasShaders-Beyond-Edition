@@ -342,6 +342,7 @@ namespace {
 		bool				CaptureFrameGenHudless(IDirect3DDevice9* Device, IDirect3DSurface9* HudlessSurface);
 		bool				EvaluateFrameGen(IDirect3DDevice9* Device, IDirect3DSurface9* Backbuffer, const Upscaler::FrameGenInputs& In,
 								IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent);
+		void				WaitFrameGenBackpressure(UInt32 MaxQueuedBundles);
 		void				ReleaseResources() override {
 			if (state != Idle || process || output.Texture || maskTex.Texture || maskPipeline ||
 				lwColorTex.Texture || lwOutTex.Texture || lwMaskTex.Texture || lwMaskPipeline) {
@@ -534,6 +535,7 @@ namespace {
 		int			fgReported = 0;
 		UInt64		fgSent = 0;
 		UInt64		fgPrevAsyncFrame = 0;
+		UInt64		fgLastExpectedPub = 0;
 		UInt64		fgHudlessFrame = 0;
 		UInt64		fgMvecFrame = 0;
 		UINT		fgMvecW = 0;
@@ -1059,6 +1061,7 @@ namespace {
 		fgReported = 0;
 		fgSent = 0;
 		fgPrevAsyncFrame = 0;
+		fgLastExpectedPub = 0;
 		fgHudlessFrame = 0;
 		fgMvecFrame = 0;
 		fgMvecW = fgMvecH = 0;
@@ -2039,8 +2042,10 @@ namespace {
 		fp.cameraFov = In.CameraFov;
 		memcpy(fp.cameraFwd, In.CameraFwd, sizeof(fp.cameraFwd));
 		fp.cameraAspect = In.CameraAspect;
-		fp.mvecScaleX = 1.0f;
-		fp.mvecScaleY = 1.0f;
+		// FSRPrep writes normalized UV motion vectors (prevUV - curUV). Per NVIDIA DLSS-FG Programming Guide (pp. 20, 22),
+		// DLSS-G expects pixel units at the MV resource's resolution (same as DLSS SR's mvScale = RenderWidth/RenderHeight).
+		fp.mvecScaleX = (float)fgMvecW;
+		fp.mvecScaleY = (float)fgMvecH;
 		fp.jitterX = fgLastJitterX;
 		fp.jitterY = fgLastJitterY;
 		memcpy(fp.cameraViewToClip, In.CameraViewToClip, sizeof(fp.cameraViewToClip));
@@ -2063,6 +2068,14 @@ namespace {
 			if (shared->fgVkReady != 0 && NvrVkSwapProxy::IsActive()) {
 				NvrVkSwapProxy::AttachHelper(shared, outputReady);
 			}
+			UInt64 maxSlotSeq = 0;
+			for (UInt32 i = 0; i < NVR_DLSS_FG_BUNDLE_SLOTS; ++i) {
+				const UInt64 sq = (UInt64)InterlockedCompareExchange64(
+					const_cast<volatile LONG64*>(reinterpret_cast<const volatile LONG64*>(&shared->fgVkSlots[i].seq)), 0, 0);
+				if (sq > maxSlotSeq) maxSlotSeq = sq;
+			}
+			fgLastExpectedPub = (std::max)(maxSlotSeq + 1, fgLastExpectedPub + 1);
+			if (fgLastExpectedPub > maxSlotSeq + 3) fgLastExpectedPub = maxSlotSeq + 1;
 			fgPrevAsyncFrame = n;
 			OutCount = count;
 			OutDisabledByDlssg = shared->fgLastDisabled != 0;
@@ -2088,6 +2101,33 @@ namespace {
 		OutDisabledByDlssg = shared->fgLastDisabled != 0;
 		fgSent++;
 		return true;
+	}
+
+	void DlssUpscaler::WaitFrameGenBackpressure(UInt32 MaxQueuedBundles) {
+		if (state != Running || !shared || fgFailed || InterlockedCompareExchange(&tripped, 0, 0)) return;
+		if (shared->fgOverlayActive == 0 || shared->fgOverlayReady == 0 || shared->quit != 0) return;
+		const UInt32 con0 = shared->fgConsumedSeqLo;
+		if (con0 == 0 || fgLastExpectedPub == 0) return;
+		const UInt32 pubLo = (UInt32)fgLastExpectedPub;
+		UInt32 diff = (UInt32)(pubLo - con0);
+		if (diff <= MaxQueuedBundles || diff > 16u) return;
+
+		LARGE_INTEGER freq = {}, t0 = {}, cur = {};
+		QueryPerformanceFrequency(&freq);
+		QueryPerformanceCounter(&t0);
+		const LONGLONG maxTicks = (freq.QuadPart * 60ll) / 1000ll;
+		const bool timerSet = (timeBeginPeriod(1) == TIMERR_NOERROR);
+		while (true) {
+			if (!shared || shared->quit != 0 || shared->fgOverlayActive == 0 || shared->fgOverlayReady == 0) break;
+			const UInt32 con = shared->fgConsumedSeqLo;
+			if (con == 0) break;
+			diff = (UInt32)(pubLo - con);
+			if (diff <= MaxQueuedBundles || diff > 16u) break;
+			QueryPerformanceCounter(&cur);
+			if (cur.QuadPart - t0.QuadPart >= maxTicks) break;
+			Sleep(1);
+		}
+		if (timerSet) timeEndPeriod(1);
 	}
 }
 
@@ -2133,6 +2173,7 @@ namespace Upscaler {
 		IDirect3DSurface9* OutInterpSurfaces[3], UInt32& OutCount, bool& OutDisabledByDlssg, bool OverlayPresent) {
 		return TheDlss.EvaluateFrameGen(Device, Backbuffer, In, OutInterpSurfaces, OutCount, OutDisabledByDlssg, OverlayPresent);
 	}
+	void WaitFrameGenBackpressure(UInt32 MaxQueuedBundles) { TheDlss.WaitFrameGenBackpressure(MaxQueuedBundles); }
 
 	IUpscaler* Choose(int setting) {
 		static IUpscaler* last = nullptr;

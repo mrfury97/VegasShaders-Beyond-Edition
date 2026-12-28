@@ -673,6 +673,7 @@ namespace NvrVkSwapProxy {
 					curSlot = pickSlot;
 					curCount = (std::min)(pickFrames, (uint32_t)NVR_DLSS_FG_MAX_BUNDLE_FRAMES);
 					curFrameIdx = 0;
+					InterlockedExchange(reinterpret_cast<volatile LONG*>(&sh->fgConsumedSeqLo), (LONG)(uint32_t)curSeq);
 					bundleCnt++;
 					if (pickDis != 0) disabledBundles++;
 					pickedNewBundle = true;

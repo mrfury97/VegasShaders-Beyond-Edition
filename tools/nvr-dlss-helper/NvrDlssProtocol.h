@@ -161,7 +161,7 @@ struct NvrDlssFgParams {
 	float		cameraFov;           // vertical FOV in radians
 	float		cameraFwd[3];
 	float		cameraAspect;
-	float		mvecScaleX;          // UV-space motion scale (1.0 when MOTION stores prevUV - curUV)
+	float		mvecScaleX;          // pixel-unit scale factors (mvecWidth, mvecHeight when MOTION stores normalized prevUV - curUV)
 	float		mvecScaleY;
 	float		jitterX;             // clip-space jitter offset (or 0 when MVs unjittered)
 	float		jitterY;
@@ -249,7 +249,7 @@ struct NvrDlssShared {
 	volatile uint32_t	fgGpuUsLast;         // DLSS-G GPU pass time, microseconds
 	volatile uint32_t	fgGpuUsAvg;          // average of the last 64 DLSS-G passes
 	volatile uint32_t	fgLastDisabled;      // 1: DLSS-G's OutputDisableInterpolation flagged menu/cut on the last completed FG frame
-	volatile uint32_t	fgPad;
+	volatile uint32_t	fgConsumedSeqLo;     // presenter -> NVR: low 32 bits of last bundle seq claimed for scanout (ring backpressure; 0 = none)
 	// ---- protocol 7 (2026-12-26): 64-bit independent DXGI 1.5 flip-metering presenter
 	volatile uint64_t	fgTargetHwnd;        // NVR -> helper: FalloutNV game window HWND (zero-extended)
 	volatile uint64_t	fgHostHwnd;          // NVR -> helper: FalloutNV-owned foreground-PID overlay HWND for pm=2 G-SYNC (0 = helper creates its own)
