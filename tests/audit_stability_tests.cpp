@@ -796,8 +796,8 @@ static void TestGrassCardLodAndThinning() {
 			"Vanilla 30-tri LOD1 invalid (tris=%u)", lods.lod1.triCount);
 		CHECK(lods.lod2.valid && lods.lod2.triCount > 0u && lods.lod2.triCount * 2u < 30u && lods.lod2.triCount < lods.lod1.triCount,
 			"Vanilla 30-tri LOD2 invalid (tris=%u vs lod1=%u)", lods.lod2.triCount, lods.lod1.triCount);
-		CHECK(lods.lod1.horizWiden >= 1.18f && lods.lod1.horizWiden <= 1.55f, "LOD1 widen out of range: %.3f", lods.lod1.horizWiden);
-		CHECK(lods.lod2.horizWiden >= 1.35f && lods.lod2.horizWiden <= 1.90f, "LOD2 widen out of range: %.3f", lods.lod2.horizWiden);
+		CHECK(lods.lod1.horizWiden >= 1.05f && lods.lod1.horizWiden <= 1.24f, "LOD1 widen out of range: %.3f", lods.lod1.horizWiden);
+		CHECK(lods.lod2.horizWiden >= 1.12f && lods.lod2.horizWiden <= 1.38f, "LOD2 widen out of range: %.3f", lods.lod2.horizWiden);
 
 		float maxZ1 = 0.0f, maxZ2 = 0.0f;
 		for (const auto& tv : lods.lod1.verts) if (tv.pz > maxZ1) maxZ1 = tv.pz;
@@ -812,9 +812,9 @@ static void TestGrassCardLodAndThinning() {
 	{
 		auto [v, i] = makeCarpet(120u, 65.0f, 40.0f);
 		const auto lods = GrassCardLod::BuildLod1AndLod2(v.data(), (uint32_t)v.size(), i.data(), (uint32_t)i.size());
-		CHECK(lods.lod1.valid && lods.lod1.triCount <= 48u && lods.lod1.triCount >= 24u,
+		CHECK(lods.lod1.valid && lods.lod1.triCount <= 160u && lods.lod1.triCount >= 48u,
 			"Dense 240-tri LOD1 tri count unexpected (%u)", lods.lod1.triCount);
-		CHECK(lods.lod2.valid && lods.lod2.triCount <= 18u && lods.lod2.triCount >= 8u && lods.lod2.triCount < lods.lod1.triCount,
+		CHECK(lods.lod2.valid && lods.lod2.triCount <= 64u && lods.lod2.triCount >= 16u && lods.lod2.triCount < lods.lod1.triCount,
 			"Dense 240-tri LOD2 tri count unexpected (%u)", lods.lod2.triCount);
 	}
 
@@ -846,9 +846,9 @@ static void TestGrassCardLodAndThinning() {
 			}
 		}
 		const auto lods = GrassCardLod::BuildLod1AndLod2(v.data(), (uint32_t)v.size(), idx.data(), (uint32_t)idx.size());
-		CHECK(lods.lod1.valid && lods.lod1.triCount <= 48u && lods.lod1.triCount >= 24u,
+		CHECK(lods.lod1.valid && lods.lod1.triCount <= 160u && lods.lod1.triCount >= 48u,
 			"Welded 240-tri LOD1 invalid (tris=%u)", lods.lod1.triCount);
-		CHECK(lods.lod2.valid && lods.lod2.triCount <= 18u && lods.lod2.triCount >= 8u && lods.lod2.triCount < lods.lod1.triCount,
+		CHECK(lods.lod2.valid && lods.lod2.triCount <= 64u && lods.lod2.triCount >= 16u && lods.lod2.triCount < lods.lod1.triCount,
 			"Welded 240-tri LOD2 invalid (tris=%u vs lod1=%u)", lods.lod2.triCount, lods.lod1.triCount);
 		float maxZ1 = 0.0f, maxZ2 = 0.0f;
 		for (const auto& tv : lods.lod1.verts) if (tv.pz > maxZ1) maxZ1 = tv.pz;
@@ -878,6 +878,14 @@ static void TestGrassCardLodAndThinning() {
 		const auto tpMojave = GrassCardLod::ComputeThinLodParams(3000.0f, 1000.0f, 40000u, 24.0f);
 		CHECK(fabsf(tpMojave.thinStrength - 0.25f) < 1.0e-5f && tpMojave.thinStart >= 2600.0f,
 			"Mojave baseline altered (thinStart=%.0f strength=%.3f)", tpMojave.thinStart, tpMojave.thinStrength);
+
+		// High-poly remesh Mojave (low tuft count 8592, high avgLod0Tris 610 -> 5.2M tris total):
+		// must NOT prematurely crush LOD1/LOD2/thinStart onto 23-46m!
+		const auto tpHighPolyMojave = GrassCardLod::ComputeThinLodParams(11200.0f, 6000.0f, 8592u, 610.0f);
+		CHECK(tpHighPolyMojave.lod1Dist >= 3200.0f && tpHighPolyMojave.lod2Dist >= 6000.0f &&
+			  tpHighPolyMojave.thinStart >= 5200.0f && fabsf(tpHighPolyMojave.thinStrength - 0.25f) < 1.0e-5f,
+			"High-poly Mojave remesh prematurely crushed (lod1=%.0f lod2=%.0f thinStart=%.0f str=%.2f)",
+			tpHighPolyMojave.lod1Dist, tpHighPolyMojave.lod2Dist, tpHighPolyMojave.thinStart, tpHighPolyMojave.thinStrength);
 
 		const auto tpDense = GrassCardLod::ComputeThinLodParams(11200.0f, 6000.0f, 243960u, 240.0f);
 		CHECK(tpDense.nearEnd > 0.0f && tpDense.nearEnd < tpDense.lod1Dist && tpDense.lod1Dist < tpDense.lod2Dist && tpDense.thinStart < tpDense.thinEnd,

@@ -44,25 +44,29 @@ namespace GrassCardLod {
 	inline ThinLodParams ComputeThinLodParams(float fadeStart, float fadeRange, uint32_t totalTufts = 0u, float avgLod0Tris = 0.0f) {
 		const float fs = (fadeStart > 100.0f) ? fadeStart : 3000.0f;
 		const float fe = fs + ((fadeRange > 1.0f) ? fadeRange : 1000.0f);
-		const float baseLod1 = (std::max)(1600.0f, (std::min)(3600.0f, fs * 0.65f));
+		const float baseLod1 = (std::max)(1800.0f, (std::min)(3800.0f, fs * 0.65f));
 		const float baseLod2 = (std::max)(baseLod1 * 1.85f, baseLod1 + 2600.0f);
 		const float baseNearEnd = (std::min)(800.0f, baseLod1 * 0.35f);
 		const float baseThinStart = (std::max)(baseLod2 * 0.85f, 5200.0f);
 		const float baseThinEnd = (std::max)(baseThinStart + 2000.0f, (std::min)(fe, baseThinStart + 7000.0f));
 		const float baseThinStrength = 0.25f;
 
-		if (totalTufts <= 55000u && avgLod0Tris <= 48.0f) {
+		// Gate polycount pressure on actual total scene triangle load (totalTufts * avgLod0Tris),
+		// not raw per-tuft avgLod0Tris alone, so low-tuft high-poly remesh Mojave scenes (~8-15k tufts)
+		// keep full LOD0/LOD1 distances instead of crushing 90% of grass onto LOD2 at 23-46m.
+		const double totalTriLoad = static_cast<double>(totalTufts) * static_cast<double>((std::max)(avgLod0Tris, 12.0f));
+		if (totalTufts <= 55000u && totalTriLoad <= 10.0e6) {
 			return { baseNearEnd, baseLod1, baseLod2, baseThinStart, baseThinEnd, baseThinStrength };
 		}
 
-		// 360-degree camera-rotation-invariant pressure from scene tuft count and average LOD0 complexity
+		// 360-degree camera-rotation-invariant pressure from scene tuft count and total triangle load
 		const float tuftPressure = (totalTufts > 55000u)
 			? std::clamp((static_cast<float>(totalTufts) - 55000.0f) / 180000.0f, 0.0f, 1.0f)
 			: 0.0f;
-		const float polyPressure = (avgLod0Tris > 48.0f)
-			? std::clamp((avgLod0Tris - 48.0f) / 160.0f, 0.0f, 1.0f)
+		const float polyLoadPressure = (totalTriLoad > 10.0e6)
+			? std::clamp(static_cast<float>((totalTriLoad - 10.0e6) / 38.0e6), 0.0f, 1.0f)
 			: 0.0f;
-		const float pressure = std::clamp((std::max)(tuftPressure, polyPressure * 0.75f), 0.0f, 1.0f);
+		const float pressure = std::clamp((std::max)(tuftPressure, polyLoadPressure * 0.85f), 0.0f, 1.0f);
 
 		const float lod1 = baseLod1 + ((std::min)(baseLod1, 950.0f) - baseLod1) * pressure;
 		const float lod2 = (std::max)(lod1 + 600.0f, baseLod2 + ((std::min)(baseLod2, 2100.0f) - baseLod2) * pressure);
@@ -72,15 +76,16 @@ namespace GrassCardLod {
 		const float targetThinEnd = (std::max)(thinStart + 2000.0f, (std::min)(fe, thinStart + 4200.0f));
 		const float thinEnd = (std::max)(thinStart + 2000.0f, baseThinEnd + (targetThinEnd - baseThinEnd) * pressure);
 		const float budgetThin = (totalTufts > 55000u) ? (1.0f - 55000.0f / static_cast<float>(totalTufts)) : 0.0f;
-		const float polyThin = polyPressure * 0.45f;
+		const float polyThin = polyLoadPressure * 0.45f;
 		const float thinStrength = std::clamp((std::max)(baseThinStrength, (std::max)(budgetThin, polyThin)), 0.25f, 0.85f);
 		return { nearEnd, lod1, lod2, thinStart, thinEnd, thinStrength };
 	}
 
 	inline float ComputeShadowThinStrength(uint32_t totalTufts, float avgLod0Tris) {
+		const double totalTriLoad = static_cast<double>(totalTufts) * static_cast<double>((std::max)(avgLod0Tris, 12.0f));
 		const float budgetThin = (totalTufts > 40000u) ? (1.0f - 35000.0f / static_cast<float>(totalTufts)) : 0.0f;
-		const float polyThin = (avgLod0Tris > 48.0f)
-			? (0.50f + 0.25f * std::clamp((avgLod0Tris - 48.0f) / 160.0f, 0.0f, 1.0f))
+		const float polyThin = (totalTriLoad > 10.0e6)
+			? (0.50f + 0.28f * std::clamp(static_cast<float>((totalTriLoad - 10.0e6) / 38.0e6), 0.0f, 1.0f))
 			: 0.50f;
 		return std::clamp((std::max)(0.50f, (std::max)(budgetThin, polyThin)), 0.50f, 0.88f);
 	}
@@ -318,17 +323,30 @@ namespace GrassCardLod {
 				return true;
 			};
 
-			// Step 1: Anchor the top-2 tallest components to preserve silhouette height 1:1
+			// Step 1: Anchor top-1 tallest silhouette component + up to 2 largest-area mid-body components
+			// so LOD1/LOD2 keep both silhouette height and dense lower/mid clump volume (not bare white tip spikes).
 			std::vector<size_t> byHeight(compList.size());
 			std::iota(byHeight.begin(), byHeight.end(), 0u);
 			std::sort(byHeight.begin(), byHeight.end(), [&](size_t a, size_t b) {
 				if (compList[a].zMax != compList[b].zMax) return compList[a].zMax > compList[b].zMax;
 				return compList[a].eff > compList[b].eff;
 			});
-			uint32_t anchored = 0u;
+			const float maxZTop = compList.empty() ? 0.0f : compList[byHeight[0]].zMax;
 			for (size_t cid : byHeight) {
-				if (anchored >= 2u) break;
-				if (tryKeep(cid)) anchored++;
+				if (tryKeep(cid)) break;
+			}
+			std::vector<size_t> byBody(compList.size());
+			std::iota(byBody.begin(), byBody.end(), 0u);
+			std::sort(byBody.begin(), byBody.end(), [&](size_t a, size_t b) {
+				const bool aMid = (compList[a].zMax <= maxZTop * 0.88f);
+				const bool bMid = (compList[b].zMax <= maxZTop * 0.88f);
+				if (aMid != bMid) return aMid;
+				return compList[a].area > compList[b].area;
+			});
+			uint32_t bodyAnchored = 0u;
+			for (size_t cid : byBody) {
+				if (bodyAnchored >= 2u) break;
+				if (tryKeep(cid)) bodyAnchored++;
 			}
 
 			// Step 2: UV-tile area-proportional quota with 4x4 (narrow) or 5x5 (wide carpet) spatial stratification
@@ -419,8 +437,8 @@ namespace GrassCardLod {
 		}
 
 		// Welded-mesh / oversized-component fallback: treat each valid triangle as its own component so
-		// single-component high-poly mod grass still hits its LOD1/LOD2 triangle budget instead of falling back to LOD0.
-		if ((comps.size() < 2u || keptTris == 0u) &&
+		// single-component or mostly-welded high-poly mod grass still hits its LOD1/LOD2 triangle budget.
+		if ((comps.size() < 2u || keptTris == 0u || (keptTris * 2u < budget && comps.size() <= 4u)) &&
 			inputTris >= cfg.minInputTris && budget >= 2u && budget * cfg.maxRatioDenom < inputTris) {
 			comps.clear();
 			comps.reserve(validTris.size());
@@ -511,21 +529,21 @@ namespace GrassCardLod {
 
 		TierConfig c1;
 		c1.minInputTris  = 9u;
-		c1.targetTris    = (std::min)(std::clamp((triCount * 45u) / 100u, 14u, 48u), (triCount * 65u) / 100u);
+		c1.targetTris    = (std::min)(std::clamp((triCount * 42u) / 100u, 14u, 160u), (triCount * 65u) / 100u);
 		c1.maxRatioDenom = 1u;
 		c1.maxKeptTris   = (triCount * 70u) / 100u;
-		c1.widenMin      = 1.18f;
-		c1.widenMax      = 1.55f;
+		c1.widenMin      = 1.05f;
+		c1.widenMax      = 1.24f;
 		res.lod1 = BuildTier(verts, vertCount, indices, indexCount, c1);
 
 		if (triCount >= 24u) {
 			TierConfig c2;
 			c2.minInputTris  = 24u;
-			c2.targetTris    = (std::min)(std::clamp((triCount * 20u) / 100u, 8u, 18u), (triCount - 1u) / 2u);
+			c2.targetTris    = (std::min)(std::clamp((triCount * 18u) / 100u, 8u, 64u), (triCount - 1u) / 2u);
 			c2.maxRatioDenom = 2u;
 			c2.maxKeptTris   = res.lod1.valid ? (res.lod1.triCount > 1u ? res.lod1.triCount - 1u : 0u) : 0u;
-			c2.widenMin      = 1.35f;
-			c2.widenMax      = 1.90f;
+			c2.widenMin      = 1.12f;
+			c2.widenMax      = 1.38f;
 			if (!res.lod1.valid || c2.maxKeptTris > 0u) {
 				res.lod2 = BuildTier(verts, vertCount, indices, indexCount, c2);
 			}

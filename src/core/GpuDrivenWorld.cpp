@@ -1715,6 +1715,7 @@ namespace {
 		float                       cachedCovRef = -1.0f;
 		bool                        cachedNormEnabled = false;
 		UInt32                      lastSeenFrame = 0u;
+		UInt64                      firstSeenMs = 0ull;
 	};
 	FlatPtrSet                   sClaimedGrassPasses;
 	std::unordered_map<const NiGeometry*, CachedGrassPatch> sGrassPatchCache;
@@ -1746,8 +1747,10 @@ namespace {
 	std::vector<GpuGrassBatch>   sLastUploadedGrassBatches;
 	std::vector<GrassBatchLodGeom> sGrassBatchLods;
 	std::vector<float>           sGrassBatchDistSq;
-	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;       // kGrassRingCount * batchCount (front-to-back rings)
-	std::vector<DrawIndexedIndirectCmd> sGrassShadowInitCmds; // batchCount (routed to LOD2 when available)
+	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;           // kGrassRingCount * batchCount (front-to-back rings)
+	std::vector<DrawIndexedIndirectCmd> sGrassShadowInitCmds;     // batchCount (mid/far cascades: LOD2 -> LOD1 -> LOD0)
+	std::vector<DrawIndexedIndirectCmd> sGrassShadowNearInitCmds; // batchCount (near cascade 0: LOD1 -> LOD0)
+	UInt64                       sLastGrassEmaMs         = 0ull;
 	UInt32                       sBindlessTexEpoch       = 1u;
 	UInt32                       sGrassMeshEpoch         = 1u;
 	UInt32                       sGrassBufEpoch          = 0u;
@@ -5551,13 +5554,20 @@ namespace {
 		}
 		const float curTufts   = (float)sceneTufts;
 		const float curAvgTris = (sceneTufts > 0u) ? (float)(sceneTriSum / (double)sceneTufts) : 0.0f;
+		const UInt64 emaNowMs = GetTickCount64();
 		if (sSmoothedGrassTufts <= 0.0f) {
 			sSmoothedGrassTufts   = curTufts;
 			sSmoothedGrassAvgTris = curAvgTris;
+			sLastGrassEmaMs       = emaNowMs;
 		} else if (forceFrameUpload) {
-			// Smooth cell-boundary transitions (~1 s EMA); 360-degree sceneTufts is invariant to camera rotation
-			sSmoothedGrassTufts   += (curTufts   - sSmoothedGrassTufts)   * 0.08f;
-			sSmoothedGrassAvgTris += (curAvgTris - sSmoothedGrassAvgTris) * 0.08f;
+			// Frame-rate-independent time-based EMA (~0.4s time constant) across cell-boundary crossings
+			const float dtSec = (sLastGrassEmaMs > 0ull && emaNowMs > sLastGrassEmaMs)
+				? std::clamp((float)(emaNowMs - sLastGrassEmaMs) * 0.001f, 0.001f, 0.10f)
+				: 0.016f;
+			sLastGrassEmaMs = emaNowMs;
+			const float emaAlpha = 1.0f - expf(-dtSec * 2.5f);
+			sSmoothedGrassTufts   += (curTufts   - sSmoothedGrassTufts)   * emaAlpha;
+			sSmoothedGrassAvgTris += (curAvgTris - sSmoothedGrassAvgTris) * emaAlpha;
 		}
 		const GrassCardLod::ThinLodParams tp = GrassCardLod::ComputeThinLodParams(
 			frame.alphaParam[2], frame.alphaParam[3],
@@ -5768,6 +5778,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 		sGrassBatchDistSq.clear();
 		sGrassInitCmds.clear();
 		sGrassShadowInitCmds.clear();
+		sGrassShadowNearInitCmds.clear();
 		sGrassBackBatches = 0;
 		sGrassTwoBatches = 0;
 		sGrassMaxBatchTufts = 0;
@@ -6310,6 +6321,17 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 				lodY = grass->LOD.MinPixels * detail / grass->LOD.FadePixels;
 			}
 
+			UInt32 chunkFadeByte = 255u;
+			if (patch.firstSeenMs != 0ull) {
+				const UInt64 nowMs = GetTickCount64();
+				const UInt64 elapsed = (nowMs > patch.firstSeenMs) ? (nowMs - patch.firstSeenMs) : 0ull;
+				if (elapsed < 300ull) {
+					chunkFadeByte = (std::clamp)((UInt32)((elapsed * 255ull) / 300ull), (UInt32)1u, (UInt32)255u);
+				} else {
+					patch.firstSeenMs = 0ull;
+				}
+			}
+
 			GpuGrassBatch batch = {};
 			batch.scaleMask[0]   = patch.scaleMask[0];
 			batch.scaleMask[1]   = patch.scaleMask[1];
@@ -6322,7 +6344,14 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 			batch.geom[0]        = patch.firstIndex;
 			batch.geom[1]        = patch.indexCount;
 			batch.geom[2]        = patch.vertexOffset;
-			batch.geom[3]        = (UInt32)(patch.variant & 3u) | (patch.twoSided ? 4u : 0u) | (patch.hasVColor ? 8u : 0u) | (patch.isStatic ? 16u : 0u) | (((UInt32)(patch.smpIdx & 3u)) << 5u);
+			batch.geom[3]        = (UInt32)(patch.variant & 3u)
+				| (patch.twoSided ? 4u : 0u)
+				| (patch.hasVColor ? 8u : 0u)
+				| (patch.isStatic ? 16u : 0u)
+				| (((UInt32)(patch.smpIdx & 3u)) << 5u)
+				| ((patch.lod1IndexCount > 0u) ? 128u : 0u)
+				| ((patch.lod2IndexCount > 0u) ? 256u : 0u)
+				| ((chunkFadeByte & 0xFFu) << 16u);
 			batch.texAndTufts[0] = diffSlot;
 			batch.texAndTufts[1] = normSlot;
 			batch.texAndTufts[2] = patch.tuftOffset;
@@ -6404,6 +6433,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 			// 4 front-to-back distance rings (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
 			sGrassInitCmds.resize(kGrassRingCount * nBatches);
 			sGrassShadowInitCmds.resize(nBatches);
+			sGrassShadowNearInitCmds.resize(nBatches);
 			for (size_t i = 0u; i < nBatches; i++) {
 				const GpuGrassBatch& b = sGrassBatches[i];
 				const GrassBatchLodGeom& lod = sGrassBatchLods[i];
@@ -6433,7 +6463,15 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 					cmd.firstInstance = r * totalTufts + sBatchVisBase[i];
 				}
 
-				// Shadow cascades route directly to LOD2 when available (falling back to LOD1, then LOD0)
+				// Near shadow cascade (MapNear) uses LOD1 (falling back to LOD0) for crisp foreground clump shadows;
+				// mid/far cascades route to LOD2 (falling back to LOD1, then LOD0).
+				DrawIndexedIndirectCmd& nscmd = sGrassShadowNearInitCmds[i];
+				nscmd.firstIndex    = hasLod1 ? lod.lod1FirstIndex   : b.geom[0];
+				nscmd.indexCount    = hasLod1 ? lod.lod1IndexCount   : b.geom[1];
+				nscmd.vertexOffset  = (SInt32)(hasLod1 ? lod.lod1VertexOffset : b.geom[2]);
+				nscmd.instanceCount = 0u;
+				nscmd.firstInstance = sBatchVisBase[i];
+
 				DrawIndexedIndirectCmd& scmd = sGrassShadowInitCmds[i];
 				const bool useLod2 = hasLod2;
 				const bool useLod1 = !useLod2 && hasLod1;
@@ -9763,6 +9801,8 @@ void NotifyGrassSetup(IDirect3DDevice9* dev, NiGeometry* g, const NiSourceTextur
 	}
 
 	patch.lastSeenFrame     = sInnerFrameSeq;
+	// Smooth 300ms fade-in for mid-gameplay streamed chunks (skip during initial cell load / reset settle)
+	patch.firstSeenMs       = (!reuseSlot && sFramesSinceReset > 15u) ? GetTickCount64() : 0ull;
 	if (!reuseSlot) sGrassTuftCursor = sGrassTuftAlloc.cursor;
 	sGrassPatchCache[g] = patch;
 
@@ -9837,7 +9877,9 @@ void RenderGrassShadows(IDirect3DDevice9* dev) {
 		}
 
 		const ShadowsExteriorEffect::ShadowMapSettings& map = shadows->ShadowMaps[cascade];
-		if (!UploadBufferChunked(ext, sGrassIndBuf, 0, sGrassShadowInitCmds.data(), batchCount * (UINT)sizeof(DrawIndexedIndirectCmd))) continue;
+		const auto& initCmds = (cascade == ShadowsExteriorEffect::MapNear && sGrassShadowNearInitCmds.size() == batchCount)
+			? sGrassShadowNearInitCmds : sGrassShadowInitCmds;
+		if (!UploadBufferChunked(ext, sGrassIndBuf, 0, initCmds.data(), batchCount * (UINT)sizeof(DrawIndexedIndirectCmd))) continue;
 
 		GrassCullPushData cullPc = {};
 		for (int c = 0; c < 4; c++) {
@@ -10323,6 +10365,8 @@ void ReleaseResources() {
 	sGrassBatchDistSq.clear(); sGrassBatchDistSq.shrink_to_fit();
 	sGrassInitCmds.clear(); sGrassInitCmds.shrink_to_fit();
 	sGrassShadowInitCmds.clear(); sGrassShadowInitCmds.shrink_to_fit();
+	sGrassShadowNearInitCmds.clear(); sGrassShadowNearInitCmds.shrink_to_fit();
+	sLastGrassEmaMs = 0ull;
 	sGrassBackBatches = 0;
 	sGrassTwoBatches = 0;
 	sSmoothedGrassTufts = 0.0f;

@@ -43,7 +43,7 @@ struct GpuGrassFrame {
 struct GpuGrassBatch {
     vec4  scaleMask;          // xyz = ScaleMask c2, w = tuftBoundRadius
     vec4  lodBatch;           // x = lodX, y = lodY, z = packHalf2x16(bminZ, heightSpan), w = alphaRef
-    uvec4 geom;               // x = firstIndex, y = indexCount, z = vertexOffset, w = flags (bits 0..1 variant, bit 2 twoSided, bit 3 hasVColor, bit 4 isStatic, bits 5..6 smpIdx)
+    uvec4 geom;               // x = firstIndex, y = indexCount, z = vertexOffset, w = flags (bits 0..1 variant, bit 2 twoSided, bit 3 hasVColor, bit 4 isStatic, bits 5..6 smpIdx, bit 7 hasLod1, bit 8 hasLod2, bits 16..23 chunkFade 0..255)
     uvec4 texAndTufts;        // x = diffuseTexSlot, y = normalTexSlot, z = tuftOffset, w = tuftCount
 }; // 64 bytes
 
@@ -110,8 +110,8 @@ void ComputeGrassLocalOffset(
 
     const float isStaticFlag = ((batch.geom.w & 16u) != 0u) ? 1.0 : 0.0;
     vec3 scl = (0.01 * inst.w) * batch.scaleMask.xyz + 1.0;
-    // Gently thicken non-static grass cards horizontally (+22%) to close spindly gaps between blades
-    scl.xy *= max(thinWiden, 1.0) * ((isStaticFlag < 0.5) ? 1.22 : 1.0);
+    // Mild horizontal fullness (+8%, down from +22%) so remeshed blades keep natural silhouettes without bloated sticks
+    scl.xy *= max(thinWiden, 1.0) * ((isStaticFlag < 0.5) ? 1.08 : 1.0);
     const vec3 localP = scl * vec3(vert.px, vert.py, vert.pz);
     const vec3 vn = UnpackOctSnorm2x16(vert.normOct);
 

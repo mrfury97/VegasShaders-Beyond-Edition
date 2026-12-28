@@ -101,11 +101,17 @@ void main() {
     if (cutAlpha < 0.5)
         discard;
     if (v_fogAndFade.w < 0.999) {
-        // Static screen-locked IGN (matches D3D9 GRASS23x000TMS.pso and GpuGrassCardShadow.frag; avoids 60 Hz fade shimmer)
+        // Static screen-locked IGN (matches D3D9 GRASS23x000TMS.pso and GpuGrassCardShadow.frag; avoids 60 Hz fade shimmer).
+        // Positive fade keeps top interval (1 - ign < fade); negative fade (incoming LOD crossfade ring) keeps
+        // complementary bottom interval (ign < -fade), partitioning pixels 100% disjointly with zero double-coverage.
         const vec2 fadePos = gl_FragCoord.xy - vec2(0.5);
         const float ign = fract(52.9829189 * fract(dot(fadePos, vec2(0.06711056, 0.00583715))));
-        if ((1.0 - ign) >= v_fogAndFade.w)
+        if (v_fogAndFade.w < 0.0) {
+            if (ign >= -v_fogAndFade.w)
+                discard;
+        } else if ((1.0 - ign) >= v_fogAndFade.w) {
             discard;
+        }
     }
 
     const float gamma = f.ambientColor.w;

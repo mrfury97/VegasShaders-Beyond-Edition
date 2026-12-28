@@ -513,10 +513,13 @@ namespace AlphaCoverageMips {
 					const float origCov = (float)((double)origHits / (double)nSub);
 					if (origCov >= tCov * 0.92f) continue;
 
-					// Region genuinely collapsed: rescue with scale >= 1.0 (never shrink alpha below box average)
+					// Region genuinely collapsed: rescue with scale >= 1.0 (never shrink alpha below box average).
+					// Cap rescue scale on tiny deep mips (< 16px) so sparse grass atlases (e.g. 11% mip0 coverage)
+					// never jump to 100% opaque solid blocks on 4x4..1x1 mips.
+					const bool tinyMip = (cw < 16u || ch < 16u);
 					float bestScale = 1.0f;
 					float lo = 1.0f;
-					float hi = 16.0f;
+					float hi = tinyMip ? 4.0f : 16.0f;
 					float bestErr = FLT_MAX;
 					for (int iter = 0; iter < 14; ++iter) {
 						const float mid = 0.5f * (lo + hi);
@@ -538,8 +541,13 @@ namespace AlphaCoverageMips {
 						if (cov < tCov) lo = mid;
 						else            hi = mid;
 					}
-					// Uniform-region cliff guard: keep coverage alive instead of snapping to 0
-					if (bestErr == FLT_MAX) bestScale = hi;
+					// Uniform-region cliff guard: on tiny mips with low target coverage, cap at a mild boost
+					// instead of slamming to 100% opaque (prevents distant grass cards from turning into chalky blocks).
+					// If the authored mip already had surviving passing texels, preserve origMip rather than zeroing them out.
+					if (bestErr == FLT_MAX) {
+						if (origHits > 0u) continue;
+						bestScale = (tinyMip && tCov < 0.35f) ? (std::min)(hi, 2.25f) : hi;
+					}
 
 					for (uint32_t y = y0; y < y1; ++y) {
 						const float* srcRow = cur.data() + (size_t)y * cw;

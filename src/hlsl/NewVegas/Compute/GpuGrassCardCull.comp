@@ -38,7 +38,9 @@ void main() {
     const float distFade = 1.0 - clamp((instDist - f.alphaParam.z) / f.alphaParam.w, 0.0, 1.0);
     const float sclZ = (0.01 * inst.w) * batch.scaleMask.z + 1.0;
     const float lodFade = GrassLODFade(instDist, sclZ, batch.lodBatch);
-    const float fade = distFade * lodFade;
+    const uint chunkFadeByte = (batch.geom.w >> 16u) & 0xFFu;
+    const float chunkFade = (chunkFadeByte == 0u) ? 1.0 : (float(chunkFadeByte) * (1.0 / 255.0));
+    const float fade = distFade * lodFade * chunkFade;
     if (fade <= 0.002) {
         if (pc.meta.x == 0u && pc.meta.z != 0u) {
             atomicAdd(counts[3], 1u);
@@ -57,16 +59,16 @@ void main() {
             if (pc.meta.x == 0u && pc.meta.z != 0u) atomicAdd(counts[8], 1u);
             return;
         }
-        thinWiden = clamp(inversesqrt(max(keep, 0.12)), 1.0, 2.15);
+        thinWiden = clamp(inversesqrt(max(keep, 0.25)), 1.0, 1.45);
     }
 
     const uint cap = pc.meta.y;
 
     if (pc.meta.x == 0u) {
-        // Frustum sphere cull (conservative with wind + bend + thinWiden + 1.22x blade fullness headroom)
+        // Frustum sphere cull (conservative with wind + bend + thinWiden + 1.08x blade fullness headroom)
         const float maxScale = max(max(abs(batch.scaleMask.x), abs(batch.scaleMask.y)), abs(batch.scaleMask.z));
         const float maxS = 1.0 + 0.01 * abs(inst.w) * maxScale;
-        const float fullness = ((batch.geom.w & 16u) == 0u) ? 1.22 : 1.0;
+        const float fullness = ((batch.geom.w & 16u) == 0u) ? 1.08 : 1.0;
         const float r = max(batch.scaleMask.w * maxS * thinWiden * fullness + 20.0, 28.0);
         const vec3 center = relPos + vec3(0.0, 0.0, r * 0.35);
 
@@ -79,16 +81,44 @@ void main() {
         }
 
         // Phase 1 + 2: Front-to-back distance ring & LOD bucket (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
-        // Compute ring before Hi-Z so the occlusion AABB accounts for LOD1/LOD2 horizontal widening (up to 1.55x/1.90x).
+        // with smooth complementary IGN crossfade bands across LOD0<->LOD1 and LOD1<->LOD2 boundaries.
+        const bool hasLod1 = (batch.geom.w & 128u) != 0u;
+        const bool hasLod2 = (batch.geom.w & 256u) != 0u;
+        const float lod1D = f.thinLodParams.z;
+        const float lod2D = f.thinLodParams.w;
+        const float halfBand1 = hasLod1 ? min(350.0, max((lod1D - f.thinRingParams.x) * 0.30, 80.0)) : 0.0;
+        const float halfBand2 = (hasLod1 || hasLod2) ? min(500.0, max((lod2D - lod1D) * 0.28, 120.0)) : 0.0;
+
         uint ring = 0u;
-        if (instDist >= f.thinLodParams.w)      ring = 3u;
-        else if (instDist >= f.thinLodParams.z) ring = 2u;
-        else if (instDist >= f.thinRingParams.x) ring = 1u;
+        uint xfadeRing = 4u; // 4 = no secondary crossfade emission
+        float primaryFade = fade;
+        float secondaryFade = 0.0; // emitted with negative sign so frag shader uses complementary IGN interval
+
+        if (instDist >= lod2D + halfBand2) {
+            ring = 3u;
+        } else if (halfBand2 > 0.0 && hasLod2 && instDist > lod2D - halfBand2) {
+            const float t = clamp((instDist - (lod2D - halfBand2)) / (2.0 * halfBand2), 0.0, 1.0);
+            ring = 2u;
+            xfadeRing = 3u;
+            primaryFade = fade * (1.0 - t);
+            secondaryFade = -(fade * t);
+        } else if (instDist >= lod1D + halfBand1) {
+            ring = 2u;
+        } else if (halfBand1 > 0.0 && instDist > lod1D - halfBand1) {
+            const float t = clamp((instDist - (lod1D - halfBand1)) / (2.0 * halfBand1), 0.0, 1.0);
+            ring = 1u;
+            xfadeRing = 2u;
+            primaryFade = fade * (1.0 - t);
+            secondaryFade = -(fade * t);
+        } else if (instDist >= f.thinRingParams.x) {
+            ring = 1u;
+        }
 
         // Phase 3: Current-frame opaque-world reversed-Z Hi-Z occlusion test (built after terrain + opaque
         // world and before any grass draws: zero 1-frame lag, zero grass-on-grass self-occlusion).
         if (f.hizOrigin.w > 0.5 && f.limits.z != 0u && instDist >= 300.0 && r < instDist * 0.45) {
-            const float lodWiden = (ring == 3u) ? 1.90 : ((ring == 2u) ? 1.55 : 1.0);
+            const uint maxRing = (xfadeRing < 4u) ? xfadeRing : ring;
+            const float lodWiden = (maxRing == 3u) ? 1.38 : ((maxRing == 2u) ? 1.24 : 1.0);
             const bool isStatic = (batch.geom.w & 16u) != 0u;
             const float windPad = isStatic
                 ? 10.0
@@ -147,18 +177,29 @@ void main() {
             }
         }
 
-        const uint cmdIdx = ring * f.limits.y + batchIdx;
-        const uint localSlot = atomicAdd(cmds[cmdIdx].instanceCount, 1u);
-        const uint outIdx = cmds[cmdIdx].firstInstance + localSlot;
-        if (localSlot < batch.texAndTufts.w && outIdx < cap) {
-            vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(fade), packHalf2x16(vec2(thinWiden, float(ring))));
+        if (primaryFade > 0.002) {
+            const uint cmdIdx = ring * f.limits.y + batchIdx;
+            const uint localSlot = atomicAdd(cmds[cmdIdx].instanceCount, 1u);
+            const uint outIdx = cmds[cmdIdx].firstInstance + localSlot;
+            if (localSlot < batch.texAndTufts.w && outIdx < cap) {
+                vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(primaryFade), packHalf2x16(vec2(thinWiden, float(ring))));
+            }
+        }
+        if (xfadeRing < 4u && secondaryFade < -0.002) {
+            const uint cmdIdx2 = xfadeRing * f.limits.y + batchIdx;
+            const uint localSlot2 = atomicAdd(cmds[cmdIdx2].instanceCount, 1u);
+            const uint outIdx2 = cmds[cmdIdx2].firstInstance + localSlot2;
+            if (localSlot2 < batch.texAndTufts.w && outIdx2 < cap) {
+                vis[outIdx2].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(secondaryFade), packHalf2x16(vec2(thinWiden, float(xfadeRing))));
+            }
         }
         if (pc.meta.z != 0u) {
             const uint bucket = ((batch.geom.w & 4u) != 0u) ? 1u : 0u;
             atomicAdd(counts[bucket], 1u);
             atomicAdd(counts[2], 1u);
-            if (ring <= 1u) atomicAdd(counts[9], 1u);
-            else if (ring == 2u) atomicAdd(counts[10], 1u);
+            const uint statRing = (xfadeRing < 4u && -secondaryFade > primaryFade) ? xfadeRing : ring;
+            if (statRing <= 1u) atomicAdd(counts[9], 1u);
+            else if (statRing == 2u) atomicAdd(counts[10], 1u);
             else atomicAdd(counts[11], 1u);
         }
     } else {
@@ -180,7 +221,7 @@ void main() {
             const float st = clamp((sDist - 400.0) / max(pc.shadowParams.y - 400.0, 800.0), 0.0, 1.0);
             const float sKeep = 1.0 - pc.shadowParams.w * (st * st * (3.0 - 2.0 * st));
             if (HashUnit3(ivec3(floor(inst.xyz * 0.25)) + ivec3(31, 71, 113)) >= sKeep) return;
-            thinWiden = max(thinWiden, clamp(inversesqrt(max(sKeep, 0.12)), 1.0, 2.15));
+            thinWiden = max(thinWiden, clamp(inversesqrt(max(sKeep, 0.25)), 1.0, 1.45));
         }
 
         const vec4 sclip = vec4(
