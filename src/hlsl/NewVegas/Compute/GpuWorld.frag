@@ -374,7 +374,10 @@ void main() {
     const bool isActorGear = (matClassPre > 1.5 && matClassPre < 2.5) || ((flags & GW_FLAG_SKINNED) != 0u);
     if (isTerrainSplat) {
         baseColor = macroVary(baseColor, v_worldPos.xy + f.camWorldPos.xy);
-    } else if (!isSkin && !isActorGear && !isOuterGrass && !isOuterBush && !isOuterWater && f.dustData.x > 0.0) {
+    } else if (isOuterGrass) {
+        // Match inner GpuGrassCard wetness darkening gently when world wetness is active
+        if (f.vanillaBridge.w > 0.5) baseColor *= 0.80;
+    } else if (!isSkin && !isActorGear && !isOuterBush && !isOuterWater && f.dustData.x > 0.0) {
         baseColor = dustCover(baseColor, smoothN, v_worldPos);
     }
 
@@ -652,6 +655,11 @@ void main() {
         }
         if (metal > 0.001) outSpecBit = true;
     }
+    if (isOuterGrass) {
+        metal = 0.0;
+        rough = 0.88;
+        outSpecBit = false;
+    }
 
     // Ambient lighting (flat ambient + SH skylight in exteriors, scaled by _rmaos occlusion and (1 - metal))
     vec3 lighting;
@@ -665,6 +673,17 @@ void main() {
             terAmb += skyT * f.terrainData.z;
         }
         lighting = terAmb * graded;
+    } else if (isOuterGrass) {
+        // Match inner GpuGrassCard: use terrain ambient + terrain SH skylight with 15% zenith blend so
+        // outer-ring grass transitions seamlessly across the 5x5 cell border with zero brightness/hue jump.
+        const vec3 skyGrassN = safeNormalize(mix(smoothN, vec3(0.0, 0.0, 1.0), 0.15), vec3(0.0, 0.0, 1.0));
+        vec3 grassAmb = f.terrainAmbient.rgb * f.terrainData.x;
+        if (isExterior && f.terrainData.z > 0.0) {
+            vec3 skyG = skyTerrainRadiance(skyGrassN);
+            if (gamma > 1.0) skyG = pow(max(skyG, vec3(0.0)), vec3(gamma));
+            grassAmb += skyG * f.terrainData.z;
+        }
+        lighting = grassAmb * baseColor;
     } else {
         const vec3 diffBase = baseColor * (1.0 - metal);
         lighting = f.ambientColor.rgb * f.misc2.x * diffBase * rmaosAmb;
@@ -747,7 +766,7 @@ void main() {
 
     const float gbv2Rough = (noHighlight && metal <= 0.0) ? (-2.0 - rough) : rough;
 
-    const float matClass = matClassPre;
+    const float matClass = isOuterGrass ? 7.0 : matClassPre;
     const float specBit  = outSpecBit ? 16.0 : 0.0;
     const float farLandMark = 0.0;
     const vec2 shadeOct  = encodeNormal(shadeN);

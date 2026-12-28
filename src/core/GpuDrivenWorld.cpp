@@ -5411,8 +5411,24 @@ namespace {
 
 		frame.alphaParam[0] = 0.4f;
 		frame.alphaParam[1] = 0.0f;
-		frame.alphaParam[2] = (sIniGrassStart && sIniGrassStart->fValue > 0.0f) ? sIniGrassStart->fValue : sGrassFadeStart;
-		frame.alphaParam[3] = (std::max)((sIniGrassRange && sIniGrassRange->fValue > 0.0f) ? sIniGrassRange->fValue : sGrassFadeRange, 1.0f);
+		float grassFadeStart = (sIniGrassStart && sIniGrassStart->fValue > 0.0f) ? sIniGrassStart->fValue : sGrassFadeStart;
+		float grassFadeRange = (std::max)((sIniGrassRange && sIniGrassRange->fValue > 0.0f) ? sIniGrassRange->fValue : sGrassFadeRange, 1.0f);
+		// When outer-ring grass cells are loaded & active, bridge inner grass fade smoothly into the outer-grass
+		// fade-in band inside the 5x5 cell border so inner grass fades out as outer grass fades in.
+		if (OuterRingLod::IsGrassActive()) {
+			float outerGrassFade[4] = {};
+			OuterRingLod::GetOuterGrassFade(grassFadeStart, grassFadeRange, outerGrassFade);
+			if (outerGrassFade[3] > 0.0f && outerGrassFade[1] > outerGrassFade[0]) {
+				const float bridgeStart = outerGrassFade[0] + 300.0f;
+				const float bridgeRange = (std::max)(outerGrassFade[1] - bridgeStart + 400.0f, 1200.0f);
+				if (grassFadeStart > bridgeStart) {
+					grassFadeStart = bridgeStart;
+					grassFadeRange = (std::min)(grassFadeRange, bridgeRange);
+				}
+			}
+		}
+		frame.alphaParam[2] = grassFadeStart;
+		frame.alphaParam[3] = grassFadeRange;
 
 		frame.bendData[0] = grass->Constants.Bend.x;
 		frame.bendData[1] = grass->Constants.Bend.y;

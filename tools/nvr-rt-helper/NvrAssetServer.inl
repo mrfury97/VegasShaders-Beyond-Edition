@@ -320,8 +320,12 @@ struct AssetServerCtx {
 	static constexpr uint32_t kTerrainSlotVerts  = 1248u;     // 4 * 289 land + 81 water
 	static constexpr uint32_t kTerrainSlotIdx    = 6528u;     // 4 * 1536 land + 384 water
 	static constexpr uint32_t kGrassSlots        = NVR_OUTER_GRASS_SLOTS;   // covers 21x21 (441) + headroom
-	static constexpr uint32_t kGrassSlotVerts    = 5120u;
-	static constexpr uint32_t kGrassSlotIdx      = 8192u;
+	static constexpr uint32_t kGrassSlotVerts8G  = 5120u;
+	static constexpr uint32_t kGrassSlotIdx8G    = 8192u;
+	static constexpr uint32_t kGrassSlotVertsHi  = 10240u;
+	static constexpr uint32_t kGrassSlotIdxHi    = 15360u;
+	uint32_t       outerGrassSlotVerts   = kGrassSlotVerts8G;
+	uint32_t       outerGrassSlotIdx     = kGrassSlotIdx8G;
 
 	uint32_t       outerMaxAllVerts      = 16777216u;
 	uint32_t       outerMaxAllIndices    = 50331648u;
@@ -1385,10 +1389,12 @@ inline void HandleInitOuterBuffers(AssetServerCtx& ctx, const NvrAssetRequest& r
 	c.op    = req.op;
 
 	const bool is8GbGpu = (ctx.shared->deviceLocalVramMB > 0u && ctx.shared->deviceLocalVramMB <= 8704u);
-	ctx.outerMaxAllVerts   = is8GbGpu ? 8388608u  : 16777216u; // 256 MiB or 512 MiB @ 32B NvrOuterVertex
-	ctx.outerMaxAllIndices = is8GbGpu ? 33554432u : 50331648u; // 128 MiB or 192 MiB @ 4B uint32 index
-	ctx.outerStaticMaxVerts   = ctx.outerMaxAllVerts   - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotVerts;
-	ctx.outerStaticMaxIndices = ctx.outerMaxAllIndices - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx   - AssetServerCtx::kGrassSlots * AssetServerCtx::kGrassSlotIdx;
+	ctx.outerMaxAllVerts      = is8GbGpu ? 8388608u  : 16777216u; // 256 MiB or 512 MiB @ 32B NvrOuterVertex
+	ctx.outerMaxAllIndices    = is8GbGpu ? 33554432u : 50331648u; // 128 MiB or 192 MiB @ 4B uint32 index
+	ctx.outerGrassSlotVerts   = is8GbGpu ? AssetServerCtx::kGrassSlotVerts8G : AssetServerCtx::kGrassSlotVertsHi;
+	ctx.outerGrassSlotIdx     = is8GbGpu ? AssetServerCtx::kGrassSlotIdx8G   : AssetServerCtx::kGrassSlotIdxHi;
+	ctx.outerStaticMaxVerts   = ctx.outerMaxAllVerts   - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts - AssetServerCtx::kGrassSlots * ctx.outerGrassSlotVerts;
+	ctx.outerStaticMaxIndices = ctx.outerMaxAllIndices - AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotIdx   - AssetServerCtx::kGrassSlots * ctx.outerGrassSlotIdx;
 	ctx.outerTerrainVertBase  = ctx.outerStaticMaxVerts;
 	ctx.outerTerrainIdxBase   = ctx.outerStaticMaxIndices;
 	ctx.outerGrassVertBase    = ctx.outerTerrainVertBase + AssetServerCtx::kTerrainSlots * AssetServerCtx::kTerrainSlotVerts;
@@ -2209,14 +2215,15 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 			bool wDefTmp = false;
 			const bool hasCellWater = ctx.outerCatalog.GetCellWater(cx, cy, cellWaterZ, wShallowTmp, wDeepTmp, wDefTmp);
 
-			constexpr int kGrid = 28; // 28x28 = 784 candidate tufts per cell
+			constexpr int kGrid = 36; // 36x36 = 1296 candidate tufts per cell
 			constexpr int kGridTot = kGrid * kGrid;
 			constexpr float kStep = 4096.0f / (float)kGrid;
+			const uint32_t maxCellTufts = (ctx.outerGrassSlotVerts >= AssetServerCtx::kGrassSlotVertsHi) ? 850u : 420u;
 			const uint32_t cellSeed = hashU32((uint32_t)(cx * 73856093) ^ (uint32_t)(cy * 19349663));
 			uint32_t tuftsEmitted = 0;
 			uint32_t slotVertsUsed = 0;
 			uint32_t slotIdxUsed = 0;
-			for (int iter = 0; iter < kGridTot && tuftsEmitted < 400u; iter++) {
+			for (int iter = 0; iter < kGridTot && tuftsEmitted < maxCellTufts; iter++) {
 				const int cellIdx = (int)(((uint32_t)iter * 317u + cellSeed) % (uint32_t)kGridTot);
 				const int gy = cellIdx / kGrid;
 				const int gx = cellIdx % kGrid;
@@ -2321,7 +2328,7 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 							std::vector<uint32_t> cIdx;
 							cVerts.reserve(12u);
 							cIdx.reserve(18u);
-							auto addV = [](float px, float py, float pz, float u, float vC, float nx, float ny) {
+							auto addV = [](float px, float py, float pz, float u, float vC, float nx, float ny, uint32_t vcol) {
 								NvrGpuWorldVertex v = {};
 								v.posU[0] = px; v.posU[1] = py; v.posU[2] = pz; v.posU[3] = u;
 								float vx = nx * 0.25f, vy = ny * 0.25f, vz = 0.97f;
@@ -2329,20 +2336,23 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 								if (len > 1.0e-5f) { vx /= len; vy /= len; vz /= len; }
 								v.normV[0] = vx; v.normV[1] = vy; v.normV[2] = vz; v.normV[3] = vC;
 								v.tanSign[0] = 1.0f; v.tanSign[1] = 0.0f; v.tanSign[2] = 0.0f; v.tanSign[3] = 0.0f;
-								v.extra[0] = 0xFFFFFFFFu;
+								v.extra[0] = vcol;
 								return v;
 							};
+							// Grounded dark root vertex color (~0.40) at base, full brightness at tips (matches inner GpuGrassCard rootAo)
+							constexpr uint32_t kRootCol = 0xFF666666u;
+							constexpr uint32_t kTipCol  = 0xFFFFFFFFu;
 							for (int p = 0; p < 3; p++) {
 								const float ca = cosf(kPlaneAngs[p]), sa = sinf(kPlaneAngs[p]);
 								const float x0 = -ca * halfW, y0 = -sa * halfW;
 								const float x1 =  ca * halfW, y1 =  sa * halfW;
-								const float tx0 = x0 * 1.15f, ty0 = y0 * 1.15f;
-								const float tx1 = x1 * 1.15f, ty1 = y1 * 1.15f;
+								const float tx0 = x0 * 1.10f, ty0 = y0 * 1.10f;
+								const float tx1 = x1 * 1.10f, ty1 = y1 * 1.10f;
 								const uint32_t vb = (uint32_t)cVerts.size();
-								cVerts.push_back(addV(x0,  y0,  zMin, uMin, vBot, -ca, -sa));
-								cVerts.push_back(addV(x1,  y1,  zMin, uMax, vBot,  ca,  sa));
-								cVerts.push_back(addV(tx1, ty1, zMax, uMax, vTop,  ca,  sa));
-								cVerts.push_back(addV(tx0, ty0, zMax, uMin, vTop, -ca, -sa));
+								cVerts.push_back(addV(x0,  y0,  zMin, uMin, vBot, -ca, -sa, kRootCol));
+								cVerts.push_back(addV(x1,  y1,  zMin, uMax, vBot,  ca,  sa, kRootCol));
+								cVerts.push_back(addV(tx1, ty1, zMax, uMax, vTop,  ca,  sa, kTipCol));
+								cVerts.push_back(addV(tx0, ty0, zMax, uMin, vTop, -ca, -sa, kTipCol));
 								cIdx.push_back(vb + 0u); cIdx.push_back(vb + 1u); cIdx.push_back(vb + 2u);
 								cIdx.push_back(vb + 0u); cIdx.push_back(vb + 2u); cIdx.push_back(vb + 3u);
 							}
@@ -2360,15 +2370,16 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 					tuftI += (uint32_t)ps.indices.size();
 				}
 				if (!tuftV || !tuftI) continue;
-				if (slotVertsUsed + tuftV > AssetServerCtx::kGrassSlotVerts ||
-				    slotIdxUsed   + tuftI > AssetServerCtx::kGrassSlotIdx)
+				if (slotVertsUsed + tuftV > ctx.outerGrassSlotVerts ||
+				    slotIdxUsed   + tuftI > ctx.outerGrassSlotIdx)
 					break;
 
 				const float yaw = ((float)((h2 >> 16) & 0xFFu) / 255.0f) * 6.2831853f;
 				const float cyw = cosf(yaw), syw = sinf(yaw);
 				const float rVar = 1.0f + (((float)((h2 >> 24) & 0xFFu) / 255.0f) * 2.0f - 1.0f) * (gd.heightRange * 0.5f);
-				const float scXY = 1.45f * rVar;
-				const float scZ  = 1.30f * rVar;
+				// Match inner remeshed tuft dimensions closely instead of oversized 1.45x billboards
+				const float scXY = 1.08f * rVar;
+				const float scZ  = 1.02f * rVar;
 				const uint32_t vr = land.vclr[r0][c0][0];
 				const uint32_t vg = land.vclr[r0][c0][1];
 				const uint32_t vb = land.vclr[r0][c0][2];
@@ -2378,7 +2389,9 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 					GrassBatch& b = batches[ps.diffuseTex];
 					if (b.diffTex.empty()) { b.diffTex = ps.diffuseTex; b.normTex = ps.normalTex; }
 					const uint32_t baseV = (uint32_t)b.verts.size();
+					const float zSpan = (std::max)(ps.bmax[2] - ps.bmin[2], 1.0f);
 					for (NvrGpuWorldVertex v : ps.vertices) {
+						const float hFrac = std::clamp((v.posU[2] - ps.bmin[2]) / zSpan, 0.0f, 1.0f);
 						const float vx = v.posU[0] * scXY, vy = v.posU[1] * scXY, vz = v.posU[2] * scZ;
 						const float rx = vx * cyw - vy * syw + lx;
 						const float ry = vx * syw + vy * cyw + ly;
@@ -2387,7 +2400,23 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 						const float nx = v.normV[0], ny = v.normV[1];
 						v.normV[0] = nx * cyw - ny * syw;
 						v.normV[1] = nx * syw + ny * cyw;
-						v.extra[0] = (255u << 24) | (vr << 16) | (vg << 8) | vb;
+						// Preserve NIF vertex color & root-to-tip AO instead of overwriting with flat land.vclr.
+						// Guard against NIFs whose raw vertex color channel is unused/all-black (0,0,0).
+						const bool nifHasVCol = (ps.flags & NvrNif::kGwFlagHasVColor) != 0u;
+						uint32_t origR = (v.extra[0] >> 16) & 0xFFu;
+						uint32_t origG = (v.extra[0] >> 8)  & 0xFFu;
+						uint32_t origB =  v.extra[0]        & 0xFFu;
+						const bool replacedCard = (ps.vertices.size() == 12u && ps.indices.size() == 18u && (origR == 0x66u || origR == 0xFFu) && origR == origG && origG == origB);
+						if ((!nifHasVCol && !replacedCard) || (origR == 0u && origG == 0u && origB == 0u)) {
+							origR = origG = origB = 255u;
+						}
+						const float rootAo = (origR == 255u && origG == 255u && origB == 255u)
+							? (0.42f + 0.58f * powf(hFrac, 0.75f))
+							: 1.0f;
+						const uint32_t outR = (uint32_t)std::clamp((int)lrintf(((float)(origR * vr) / 255.0f) * rootAo), 0, 255);
+						const uint32_t outG = (uint32_t)std::clamp((int)lrintf(((float)(origG * vg) / 255.0f) * rootAo), 0, 255);
+						const uint32_t outB = (uint32_t)std::clamp((int)lrintf(((float)(origB * vb) / 255.0f) * rootAo), 0, 255);
+						v.extra[0] = (255u << 24) | (outR << 16) | (outG << 8) | outB;
 						b.bmin[0] = (std::min)(b.bmin[0], rx); b.bmin[1] = (std::min)(b.bmin[1], ry); b.bmin[2] = (std::min)(b.bmin[2], rz);
 						b.bmax[0] = (std::max)(b.bmax[0], rx); b.bmax[1] = (std::max)(b.bmax[1], ry); b.bmax[2] = (std::max)(b.bmax[2], rz);
 						b.verts.push_back(v);
@@ -2400,8 +2429,8 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 			}
 
 			const uint32_t slot = req.flags;
-			batchVertStart = ctx.outerGrassVertBase + slot * AssetServerCtx::kGrassSlotVerts;
-			batchIdxStart  = ctx.outerGrassIdxBase  + slot * AssetServerCtx::kGrassSlotIdx;
+			batchVertStart = ctx.outerGrassVertBase + slot * ctx.outerGrassSlotVerts;
+			batchIdxStart  = ctx.outerGrassIdxBase  + slot * ctx.outerGrassSlotIdx;
 			uint32_t localVertCursor = batchVertStart;
 			uint32_t localIdxCursor  = batchIdxStart;
 
@@ -2410,14 +2439,15 @@ inline void HandleLoadOuterCell(AssetServerCtx& ctx, const NvrAssetRequest& req,
 				const uint32_t nv = (uint32_t)b.verts.size();
 				const uint32_t ni = (uint32_t)b.indices.size();
 				if (!nv || !ni) continue;
-				if ((localVertCursor - batchVertStart) + nv > AssetServerCtx::kGrassSlotVerts ||
-				    (localIdxCursor  - batchIdxStart)  + ni > AssetServerCtx::kGrassSlotIdx) break;
+				if ((localVertCursor - batchVertStart) + nv > ctx.outerGrassSlotVerts ||
+				    (localIdxCursor  - batchIdxStart)  + ni > ctx.outerGrassSlotIdx) break;
 
 				NvrOuterSubmeshInst gi = {};
 				gi.firstIndex   = localIdxCursor;
 				gi.indexCount   = ni;
 				gi.vertexOffset = (int32_t)localVertCursor;
-				gi.flags        = (2u << 8u) | 0x0001u | 0x0002u | 0x0008u | 0x2000u | 0x1000u | 0x00020000u; // matClass=2, TWO_SIDED | ALPHA_TEST | HAS_SUN | IS_EXTERIOR | HAS_VCOLOR | GW_FLAG_OUTER_GRASS
+				// matClass=7 (Grass/Foliage), TWO_SIDED | ALPHA_TEST | HAS_SUN | IS_EXTERIOR | HAS_VCOLOR | GW_FLAG_OUTER_GRASS
+				gi.flags        = (7u << 8u) | 0x0001u | 0x0002u | 0x0008u | 0x2000u | 0x1000u | 0x00020000u;
 				gi.pos[0]       = cellOrgX;
 				gi.pos[1]       = cellOrgY;
 				gi.pos[2]       = 0.0f;

@@ -1018,6 +1018,14 @@ namespace detail {
 			    detail::ReadOuterTreeGridSetting() >= 7 || detail::ReadOuterGrassGridSetting() >= 5);
 	}
 
+	inline bool IsGrassActive() {
+		return HasRenderableData()
+			&& detail::ReadOuterGrassGridSetting() >= 5
+			&& detail::LastROutGrass >= detail::LastRIn
+			&& !detail::ActiveGrassKeys.empty()
+			&& !detail::GrassCells.empty();
+	}
+
 	inline void Tick(IDirect3DDevice9* dev, ID3D9NvrExtAsset* asset, bool* outBindlessFull = nullptr) {
 		(void)dev;
 		if (asset) detail::AssetExt = asset;
@@ -2047,11 +2055,20 @@ namespace detail {
 		}
 		const float nStart = (nearStart > 100.0f) ? nearStart : 7000.0f;
 		const float nRange = (nearRange > 100.0f) ? nearRange : 1500.0f;
-		const float outerEnd     = ((float)detail::LastROutGrass + 0.15f) * 4096.0f;
-		const float outerStart   = (std::max)(outerEnd - 3072.0f, 1024.0f);
-		const float innerStart   = std::clamp(nStart - 512.0f, 1024.0f, (std::max)(1024.0f, outerStart - 512.0f));
-		const float innerEnd     = std::clamp(nStart + nRange * 0.85f, innerStart + 512.0f, (std::max)(innerStart + 512.0f, outerEnd - 512.0f));
-		const float fadeOutStart = std::clamp((std::max)(outerEnd - 3072.0f, innerEnd), 1024.0f, (std::max)(1024.0f, outerEnd - 512.0f));
+		// Loaded inner TallGrassGroup cells end near LastRIn * 4096u (~8192u at uGridsToLoad=5).
+		// Cap outer-grass fade-in so it reaches 100% density before the 5x5 cell border (8192u), preventing
+		// any bald ring or cell-edge density drop even with high INI fGrassStartFadeDistance (e.g. 11200).
+		const float innerCellRadius = (float)(std::max)(detail::LastRIn, 1) * 4096.0f;
+		const float maxBridgeStart  = (std::max)(innerCellRadius - 1400.0f, 3072.0f);
+		const float effStart        = (std::min)(nStart, maxBridgeStart);
+		const float effRange        = std::clamp(nRange, 800.0f, 1800.0f);
+		const float outerEnd        = ((float)detail::LastROutGrass + 0.15f) * 4096.0f;
+		const float innerStart      = std::clamp(effStart - 400.0f, 1024.0f, (std::max)(1024.0f, outerEnd - 2048.0f));
+		const float maxInnerEnd     = (detail::LastROutGrass > detail::LastRIn)
+			? (std::min)(innerCellRadius, outerEnd - 1024.0f)
+			: (outerEnd - 1024.0f);
+		const float innerEnd        = std::clamp(effStart + effRange * 0.75f, innerStart + 800.0f, (std::max)(innerStart + 800.0f, maxInnerEnd));
+		const float fadeOutStart    = std::clamp((std::max)(outerEnd - 3072.0f, innerEnd + 256.0f), innerEnd, (std::max)(innerEnd, outerEnd - 512.0f));
 		outFade[0] = innerStart;
 		outFade[1] = innerEnd;
 		outFade[2] = fadeOutStart;
