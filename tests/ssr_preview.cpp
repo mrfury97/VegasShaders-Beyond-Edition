@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/effects/BounceLight/BounceLightMath.h"
+#include "../src/core/ReprojectionMath.h"
 
 static int W = 1280, H = 720;
 static float sceneScale = 1.0f; // every scene light times this (the 'night' run makes the whole image darker)

@@ -24,7 +24,6 @@ VENDOR_SUBDIRS = {"ffx", "fsr31", "sm6"}
 # Temporal shaders that read or sanitize temporal history via helpers/include or vendor code
 TEMPORAL_SKIP = {
     "ReflectionsTemporal.frag",          # uses Reflections.glsl sanitize helpers & valid mask
-    "AmbientOcclusionTemporalRT.frag",   # checked separately; variance/moment clipping with clamp
     "SkyViewTemporal.frag",              # sky lut analytical temporal blend
     "VolumetricLightTemporal.frag",      # volume analytical blend
 }
@@ -53,7 +52,6 @@ def scan_file(path: str, rel: str, violations: list[str], checked: list[int]) ->
     is_temporal = (
         ("Temporal" in bn and bn.endswith((".frag", ".comp")))
         or ("Accumulate" in bn and bn.endswith(".frag"))
-        or bn == "BounceLightPrepare.frag"
     )
     if is_temporal and bn not in TEMPORAL_SKIP:
         if not FINITE_GUARD.search(src):

@@ -37,11 +37,6 @@ HiddenObjectCulling = false
 VolumetricSmokeHalfRes = false
 VolumetricSmokeLowRes = false
 
-[_Shaders.BounceLight.Main]
-QuarterResolution = false
-HalfSamples = false
-DrawDistance = 12000.0
-
 # More samples. The volumetric light traces every pixel (full size, 48 steps) instead of using the coarse light grid,
 # which shows as blocky shafts; the fog volume needs that grid, so it is off while Max Quality is on.
 [_Shaders.VolumetricLight.Main]
@@ -55,8 +50,10 @@ MaxDistance = 8000.0
 DrawDistance = 16000.0
 
 [_Shaders.AmbientLight.Main]
-GridSteps = 16
-DrawDistance = 12000.0
+Quality = 2
+
+[_Shaders.AmbientLight.AO]
+DrawDistance = 24000.0
 
 [_Shaders.SMAA.Main]
 MaxSearchSteps = 112

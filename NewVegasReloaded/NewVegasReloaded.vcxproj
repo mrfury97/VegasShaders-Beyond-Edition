@@ -151,7 +151,6 @@
     <ClCompile Include="..\src\core\ShadowCharacterAndRefl.cpp" />
     <ClCompile Include="..\src\core\TextureManager.cpp" />
     <ClCompile Include="..\src\core\TextureRecord.cpp" />
-    <ClCompile Include="..\src\effects\AmbientOcclusion\AmbientOcclusion.cpp" />
     <ClCompile Include="..\src\effects\Animator.cpp" />
     <ClCompile Include="..\src\core\Sm6Pass.cpp" />
     <ClCompile Include="..\src\core\DxvkCompute.cpp" />
@@ -171,6 +170,7 @@
     <ClCompile Include="..\src\effects\AvgLuma\AvgLuma.cpp" />
     <ClCompile Include="..\src\effects\SkyView\SkyView.cpp" />
     <ClCompile Include="..\src\effects\AmbientLight\AmbientLight.cpp" />
+    <ClCompile Include="..\src\effects\AmbientLight\AmbientLightSkyRt.cpp" />
     <ClCompile Include="..\src\effects\Bloom\Bloom.cpp" />
     <ClCompile Include="..\src\effects\BloomLegacy\BloomLegacy.cpp" />
     <ClCompile Include="..\src\effects\Cinema\Cinema.cpp" />
@@ -227,7 +227,6 @@
     <ClCompile Include="..\src\effects\Reflections\Reflections.cpp" />
     <ClCompile Include="..\src\effects\Aurora\Aurora.cpp" />
     <ClCompile Include="..\src\effects\VolumetricClouds\VolumetricClouds.cpp" />
-    <ClCompile Include="..\src\effects\BounceLight\BounceLight.cpp" />
     <ClCompile Include="..\src\effects\Skin\Skin.cpp" />
     <ClCompile Include="..\src\effects\SkinScattering\SkinScattering.cpp" />
     <ClCompile Include="..\src\effects\Sky\Sky.cpp" />
@@ -346,6 +345,7 @@
     <ClInclude Include="..\src\core\PresetManager.h" />
     <ClInclude Include="..\src\core\RenderManager.h" />
     <ClInclude Include="..\src\core\RenderPass.h" />
+    <ClInclude Include="..\src\core\ReprojectionMath.h" />
     <ClInclude Include="..\src\core\SettingManager.h" />
     <ClInclude Include="..\src\core\ShaderCollection.h" />
     <ClInclude Include="..\src\core\ShaderManager.h" />
@@ -354,7 +354,6 @@
     <ClInclude Include="..\src\core\ShadowManager.h" />
     <ClInclude Include="..\src\core\TextureManager.h" />
     <ClInclude Include="..\src\core\TextureRecord.h" />
-    <ClInclude Include="..\src\effects\AmbientOcclusion\AmbientOcclusion.h" />
     <ClInclude Include="..\src\effects\Animator.h" />
     <ClInclude Include="..\src\effects\AvgLuma\AvgLuma.h" />
     <ClInclude Include="..\src\effects\SkyView\SkyView.h" />
@@ -414,8 +413,6 @@
     <ClInclude Include="..\src\effects\Reflections\Reflections.h" />
     <ClInclude Include="..\src\effects\Aurora\Aurora.h" />
     <ClInclude Include="..\src\effects\VolumetricClouds\VolumetricClouds.h" />
-    <ClInclude Include="..\src\effects\BounceLight\BounceLight.h" />
-    <ClInclude Include="..\src\effects\BounceLight\BounceLightMath.h" />
     <ClInclude Include="..\src\effects\Skin\Skin.h" />
     <ClInclude Include="..\src\effects\SkinScattering\SkinScattering.h" />
     <ClInclude Include="..\src\effects\Sky\Sky.h" />

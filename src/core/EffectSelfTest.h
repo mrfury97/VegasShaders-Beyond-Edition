@@ -48,13 +48,7 @@ namespace EffectSelfTest {
 	using SelfTestCore::Write;
 	// The defaults toml's own values ([_Shaders.BounceLight.Main] in VegasShaders.defaults.toml, not the user's), each
 	// clamped as BounceLightEffect::UpdateSettings clamps it; NeonSpill 1.0 when the default is 0 (off).
-	inline float DefaultValue(const char* key, float fallback) {
-		try {
-			const tomlValue& v = TheSettingManager->Config.DefaultConfig.at("_Shaders").at("BounceLight").at("Main").at(key);
-			if (v.is_floating()) return (float)v.as_floating();
-			if (v.is_integer()) return (float)v.as_integer();
-		}
-		catch (...) {}
+	inline float DefaultValue(const char*, float fallback) {
 		return fallback;
 	}
 	inline void ReadDefaults(BounceValues& v) {
@@ -184,9 +178,7 @@ namespace EffectSelfTest {
 	}
 
 	// The end of a run (finished or stopped): the members from the settings again, once.
-	inline void Reload() {
-		if (BounceLightEffect* bounce = TheShaderManager->Effects.BounceLight) bounce->UpdateSettings();
-	}
+	inline void Reload() {}
 
 	inline void Stop(const char* why) {
 		Logger::Log("NEON SELF TEST %s: stopped, %s. Nothing measured; tick the box again to retry.", RunName, why);
@@ -249,90 +241,11 @@ namespace EffectSelfTest {
 		// critic-review-15: a lost device (alt-tab out of exclusive fullscreen) must find the run's GPU surfaces released before
 		// the game resets it: stop at once.
 		if (Running && TheRenderManager->device->TestCooperativeLevel() != D3D_OK) { Stop("the device was lost (alt-tab?)"); return; }
-		if (start) RemoteRun = remote;
-		BounceLightEffect* bounce = TheShaderManager->Effects.BounceLight;
-		CaptureFrame = false;
-		Captured[AfterSpill] = Captured[Final] = false;
 		if (start) {
-			SYSTEMTIME t; GetLocalTime(&t);
-			sprintf_s(RunName, "%02u-%02u-%02u", (unsigned)t.wHour, (unsigned)t.wMinute, (unsigned)t.wSecond);
-			if (!bounce || !bounce->Enabled || !bounce->Effect) {
-				Logger::Log("NEON SELF TEST %s: Bounce Light is off. Turn it on (and its NeonSpill) and tick the box again.", RunName);
-				Notify(kLinkStopped, "Bounce Light is off");
-				return;
-			}
-			if (!Player || !Player->parentCell) { Logger::Log("NEON SELF TEST %s: no game loaded.", RunName); Notify(kLinkStopped, "no game loaded"); return; }
-			if (PicturesBusy || ShotsInFlight > 0) { Logger::Log("NEON SELF TEST %s: the last run's pictures are still being written; tick the box again in a moment.", RunName); Notify(kLinkStopped, "the last run's pictures are still being written"); return; }
-			if (TheRenderManager->device->TestCooperativeLevel() != D3D_OK) { Logger::Log("NEON SELF TEST %s: the device is lost; tick the box again in a moment.", RunName); Notify(kLinkStopped, "the device is lost"); return; }
-			Free();
-			Read(bounce, User);
-			ReadDefaults(Defaults);
-			SpillOnStrength = User.neonSpill > 0.0f ? User.neonSpill : 2.0f;
-			Threshold = 0.0f;
-			Plan = SelfTestCore::Schedule();
-			Plan.settle = Settle; Plan.measure = Measure;
-			// The plan: spill off, 1, spill off, ..., 8, spill off; then the bloom-off bracket (bloom-off reference, your settings
-			// with bloom off, bloom-off reference) if NVR's bloom is on (critic-notes 10).
-			for (int c = 1; c < MainConfigs; c++) { Plan.Add(Reference); Plan.Add(c); }
-			Plan.Add(Reference);
-			BloomEffect* bloom = TheShaderManager->Effects.Bloom;
-			BloomBracket = bloom && bloom->Enabled && bloom->Effect && TheShaderManager->Shaders.Tonemapping;
-			if (BloomBracket) { Plan.Add(BloomReference); Plan.Add(YoursBloomOff); Plan.Add(BloomReference); }
-			for (int c = FirstPictureOnly; c < ConfigCount; c++) Plan.Add(c);	// picture only, last (critic-review-14)
-			for (int c = 0; c < ConfigCount; c++) ShotTaken[c] = false;
-			ShotsOn = ShotDiskCheck();
-			ShotFormatLogged = false;
-			for (int b = 0; b < MaxBlocks; b++) { MovedBlock[b] = false; SceneLight[b] = Hour[b] = 0.0f; Weather[b] = 0; }
-			Retrying = false;
-			for (int c = 0; c < ConfigCount; c++) { Retried[c] = NotMeasurable[c] = false; FirstCheck[c] = SecondCheck[c] = SelfTestCore::Intrusion(); }
-			Missed = 0;
-			Cell = Player->parentCell;
-			StartTime = TheFrameRateManager->Time;
-			Running = true;
-			Logger::Log("NEON SELF TEST %s: started. Stand still, hands off the mouse and keys, about 30-35 seconds; the picture changes between settings. "
-				"Make sure nobody is walking near you (console 'tai' stops them; 'tai' again after). "
-				"%d blocks (spill off between each of %d settings) x (%d frames to settle + %d read), read at a quarter of the screen size; "
-				"a setting disturbed by something moving runs once more at the end; the last %d blocks are pictures only.%s",
-				RunName, Plan.Blocks(), (int)ConfigCount - 1, (int)Settle, (int)Measure, (int)(ConfigCount - FirstPictureOnly),
-				BloomBracket ? " Three blocks before them run without bloom." : " Vegas Shaders' bloom is off: no bloom-off bracket.");
-			Logger::Log("NEON SELF TEST %s: your settings: NeonSpill %.2f%s, Reach %.2f, LightLevel %.2f, Near %.2f, Far %.2f, BrightCap %.1f, Memory %.1f s, "
-				"SeparateDepth %.0f, HardEdges %.0f, HoldAfterTurn %.2f s, CapSceneLight %.0f, MaskSpillOnly %.0f, Debug %d (shown as 0 during the test).",
-				RunName, User.neonSpill, User.neonSpill > 0.0f ? "" : " (off: the test uses 2.0 for the spill-on settings)", User.spillReach, User.spillLightLevel,
-				User.spillNear, User.spillFar, User.spillCap, User.spillMemorySeconds, User.spillSeparateDepth, User.spillHardEdges, User.spillHoldAfterTurn,
-				User.spillCapSceneLight, User.spillMaskSpillOnly, User.spillDebug);
-			Notify(kLinkStarted, RunName);
-			Logger::Log("NEON SELF TEST %s: defaults (from the defaults toml): NeonSpill %.2f, Reach %.2f, LightLevel %.2f, Near %.2f, Far %.2f, BrightCap %.1f, Memory %.1f s, "
-				"SeparateDepth %.0f, HardEdges %.0f, HoldAfterTurn %.2f s, CapSceneLight %.0f, MaskSpillOnly %.0f.",
-				RunName, Defaults.neonSpill, Defaults.spillReach, Defaults.spillLightLevel, Defaults.spillNear, Defaults.spillFar, Defaults.spillCap, Defaults.spillMemorySeconds,
-				Defaults.spillSeparateDepth, Defaults.spillHardEdges, Defaults.spillHoldAfterTurn, Defaults.spillCapSceneLight, Defaults.spillMaskSpillOnly);
+			Logger::Log("NEON SELF TEST: retired with standalone BounceLight; ignored.");
+			Notify(kLinkStopped, "BounceLight retired");
 		}
-		// Running: stop if the place, the effect or a setting changed (EndFrame wrote the user's values back last frame; a
-		// settings reload since then has changed them).
-		if (!Player || Player->parentCell != Cell) { Stop("you changed place"); return; }
-		if (InterfaceManager->IsActive(Menu::kMenuType_Loading)) { Stop("a loading screen came up"); return; }
-		if (!bounce || !bounce->Enabled || !bounce->Effect) { Stop("Bounce Light was turned off"); return; }
-		BounceValues now;
-		Read(bounce, now);
-		if (!(now == User)) { Stop("a Bounce Light setting changed during the test"); return; }
-		const int config = Plan.Config();
-		BounceValues v = User;
-		v.neonSpill = SpillOnStrength;
-		v.spillDebug = 0;	// the user's debug view is off during the test; a configuration may set its own (critic-review-14)
-		Configs[config].apply(v);
-		Write(bounce, v);
-		Overridden = true;
-		// The bloom-off blocks: the HDR blend (ISHDRBLENDINSHADERCIN) adds lerp(image, bloom, TESR_HDRBloomData.x); 0 = the image
-		// without bloom, through the same NVR bloom path (TESR_BloomExtraData.x stays 1, so the game's own bloom is not used
-		// either). Read at that shader's bind (ShaderRecord::SetCT, from the registered pointer) later in this same frame.
-		TonemappingShaders* tonemap = TheShaderManager->Shaders.Tonemapping;
-		if (Configs[config].bloomOff && BloomBracket) Override.Set(&tonemap->Constants.BloomData.x, 0.0f);
-		CaptureFrame = Plan.Measuring();
-		if (Plan.FirstMeasure()) { StartPos = Player->pos; StartRot = Player->rot; }
-		else if (CaptureFrame) {
-			const float dx = Player->pos.x - StartPos.x, dy = Player->pos.y - StartPos.y, dz = Player->pos.z - StartPos.z;
-			if (dx * dx + dy * dy + dz * dz > 64.0f || fabsf(Player->rot.x - StartRot.x) > 0.0052f || fabsf(Player->rot.z - StartRot.z) > 0.0052f)
-				MovedBlock[Plan.Block()] = true;
-		}
+		return;
 	}
 
 	// critic-review-14 must-do 1: no shots with less than 1 GB free on the logs' drive (2 GB if it is the system drive, C:).
@@ -410,15 +323,8 @@ namespace EffectSelfTest {
 
 	// The end of a block (the user's values are back in the members). O(pixels) per point.
 	inline void FinishBlock(int block) {
-		BounceLightEffect* bounce = TheShaderManager->Effects.BounceLight;
 		const int config = Plan.ConfigOf(block);
 		const bool reference = IsReference(config);
-		// The scene's own light, as the spill's light test takes it (SpillThreshold = that light x the LightLevel member).
-		if (bounce) {
-			const float threshold = bounce->SpillThreshold();
-			SceneLight[block] = bounce->spillLightLevel > 0.0f ? threshold / bounce->spillLightLevel : 0.0f;
-			if (config == YourSettings && Threshold <= 0.0f) Threshold = SceneLight[block] * Defaults.spillLightLevel;
-		}
 		Hour[block] = TheShaderManager->ShaderConst.GameTime.y;
 		Weather[block] = CurrentWeather();
 		Logger::Log("NEON SELF TEST %s block %d (%s): scene light %.3f, game hour %.2f, weather %08X, frames read %u/%u%s", RunName, block + 1,
@@ -497,7 +403,6 @@ namespace EffectSelfTest {
 	inline void EndFrame(bool output) {
 		if (Overridden) {
 			Overridden = false;
-			if (BounceLightEffect* bounce = TheShaderManager->Effects.BounceLight) Write(bounce, User);
 		}
 		Override.Restore();	// this frame's tone-mapping values back (Tonemapping recomputes them only on a settings or time-of-day change)
 		if (!Running || !output) return;

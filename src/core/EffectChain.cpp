@@ -338,7 +338,7 @@ void ShaderManager::PreStep_RtCore(ChainContext& ctx) {
 	// fork, a GPU with ray tracing and the helper are there).
 	{
 		static bool rtRegistered = false;
-		if (!rtRegistered) { RtSunShadows::Register(); Effects.Reflections->RtRegister(); RtLampShadows::Register(); AmbientOcclusionEffect::RtRegister(); RtPathTrace::Register(); RtFogVisibility::Register(); rtRegistered = true; }	// UNOFFICIAL 2026-10-28 RT sun + RT reflections + RT lamp shadows + RT AO/sky (+ 2026-11-07 ptaaa-fog: RT fog visibility, last: it rides along)
+		if (!rtRegistered) { RtSunShadows::Register(); Effects.Reflections->RtRegister(); RtLampShadows::Register(); AmbientLightEffect::RtRegister(); RtPathTrace::Register(); RtFogVisibility::Register(); rtRegistered = true; }
 		// UNOFFICIAL 2026-11-10 (PT early kick, env NVR_RT_EARLY_PT; a no-op without it) the path tracer's early frame collected. Before
 		// Frame, not between Frame and Replace: Frame's exchange collects anything still open first (RtCore's safety net), which would
 		// leave this call nothing to do.
@@ -641,16 +641,7 @@ void ShaderManager::PreStep_VolumetricClouds(ChainContext& ctx) {
 }
 
 void ShaderManager::PreStep_AmbientLightTakeover(ChainContext& ctx) {
-	// UNOFFICIAL AmbientLight (AmbientLight.h): AO and bounce light in one pass. While it renders it replaces AmbientOcclusion and
-	// BounceLight: both are switched off for the rest of this call (and back as they were when it returns), so every path below
-	// (the merged shadow + AO apply, the bounce folded into the specular) sees them off.
-	const bool ambientLight = wouldRender(Effects.AmbientLight);
-	ctx.aoGuard.effect = ambientLight ? Effects.AmbientOcclusion : nullptr;	// (was the local EnabledGuard aoGuard: ChainContext restores it when the call returns)
-	ctx.aoGuard.was = Effects.AmbientOcclusion->Enabled;
-	ctx.bounceGuard.effect = ambientLight ? Effects.BounceLight : nullptr;	// (was the local EnabledGuard bounceGuard)
-	ctx.bounceGuard.was = Effects.BounceLight->Enabled;
-	if (ambientLight) Effects.AmbientOcclusion->Enabled = Effects.BounceLight->Enabled = false;
-	ctx.ambientLight = ambientLight;
+	ctx.ambientLight = wouldRender(Effects.AmbientLight);
 }
 
 void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
@@ -659,32 +650,16 @@ void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
 	const bool forwardInterior = ctx.forwardInterior;
 	const bool keepDarkening = ctx.keepDarkening;
 	const bool ambientLight = ctx.ambientLight;
-	// Composite apply: the exterior sun-shadow composite and the AO combine are per-pixel
-	// operations on the scene, applied just before fog. When no effect that normally runs between
-	// them would render this frame, the fog reconstruct applies them in the same pass (same maths,
-	// same order), saving two full-resolution read/write passes of the HDR frame.
-	AmbientOcclusionEffect* AO = Effects.AmbientOcclusion;
 	VolumetricFogEffect* Fog = Effects.VolumetricFog;
 	const bool shadowApplies = GameState.isExterior && wouldRender(Effects.ShadowsExteriors);
-	const bool aoApplies = wouldRender(AO);
 	const bool effectsBetween = wouldRender(Effects.SnowAccumulation) ||
 		wouldRender(Effects.Specular) || wouldRender(Effects.Underwater) ||
-		wouldRender(Effects.BounceLight) || wouldRender(Effects.Reflections) || ambientLight; // must see the scene with its shadows and AO applied
-	// UNOFFICIAL 2026-10-18 InteriorShadowFold ([Main.Main.Performance]; evidence\intshadow-LOG.md): indoors with the forward lamp
-	// shadows, the darkening of what no tracked lamp reaches (KeepDarkening) was its own full-resolution pass below, unblurred
-	// (no DarkeningBlur): ShadowsInteriors' dedicated last pass, a per-pixel function of the scene, the lamp mask and the depth.
-	// The fog composite now does it first, with the same function (Includes/InteriorShadowApply.hlsl) and its result rounded to
-	// 16-bit float as that pass's target stored it (VolumetricFog.fx CompositeFogInterior), when nothing between them reads the
-	// picture: the effects above, and the Reflections surroundings cube, whose capture (RenderCubeOnly, below) reads the scene
-	// even when no floor reflects. Only where that pass would take its dedicated path (the generic one blurs).
-	// OFF by default (2026-10-18): the same-frame check (InteriorShadowFoldCheck) still finds a few pixels a frame next to the void
-	// (ceiling gaps, the far plane: the fog's sky test) differing by a few 16-bit steps; everywhere else it matched bit for bit.
+		wouldRender(Effects.Reflections) || ambientLight;
 	const bool interiorFoldable = !GameState.isExterior && keepDarkening && forwardInterior &&
 		!Effects.ShadowsExteriors->Settings.Interiors.Forward.DarkeningBlur && TheSettingManager->SettingsMain.Main.InteriorShadowFold &&
 		!Effects.Reflections->CubeStandaloneRunnable() &&
 		Effects.ShadowsInteriors->DedicatedUsable(RenderTarget, TheTextureManager->RenderedSurface) && Fog->CanCompositeInterior() &&
-		(TheSettingManager->SettingsMain.Main.InteriorShadowFoldRound != 0 || Fog->HalfStoreMode(Device) >= 0);	// (measured once)
-	// DIAGNOSTIC InteriorShadowFoldCheck (test builds): on a check frame the old path runs and the fold is compared with it.
+		(TheSettingManager->SettingsMain.Main.InteriorShadowFoldRound != 0 || Fog->HalfStoreMode(Device) >= 0);
 	bool foldCheckFrame = false;
 #if NVR_TEST_TOOLS
 	{
@@ -693,15 +668,14 @@ void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
 		if ((frame % 60) == 0) every = TheSettingManager->GetSettingI("Main.Main.Performance", "InteriorShadowFoldCheck");
 		frame++;
 		foldCheckFrame = every > 0 && interiorFoldable && (frame % (unsigned)every) == 0 && !effectsBetween &&
-			Fog->CanComposite(aoApplies ? AO->NextResultSurface() : nullptr) && FoldCheckSurfaces(Device, TheTextureManager->RenderedSurface);
+			Fog->CanComposite(nullptr) && FoldCheckSurfaces(Device, TheTextureManager->RenderedSurface);
 	}
 #endif
 	const bool interiorApplies = interiorFoldable && !foldCheckFrame;
-	bool composite = (shadowApplies || aoApplies || interiorApplies) && !effectsBetween &&
-		Fog->CanComposite(aoApplies ? AO->NextResultSurface() : nullptr);
+	bool composite = (shadowApplies || interiorApplies) && !effectsBetween && Fog->CanComposite(nullptr);
 	if (!GameState.isExterior) {
 		static int loggedFold = -1;
-		const int fold = (composite && interiorApplies) || foldCheckFrame ? 1 : 0;	// (a check frame draws the old way on purpose)
+		const int fold = (composite && interiorApplies) || foldCheckFrame ? 1 : 0;
 		if (fold != loggedFold) {
 			loggedFold = fold;
 			Logger::Log("INTERIOR SHADOW FOLD: %s", fold ? "on, the lamp darkening is applied inside the fog composite (no separate pass)" :
@@ -713,37 +687,26 @@ void ShaderManager::PreStep_CompositePlan(ChainContext& ctx) {
 				"off (the dedicated pass or the fog composite is unavailable, or this GPU's 16-bit rounding is unknown)");
 		}
 	}
-	// UNOFFICIAL: when effects between keep the composite out of the fog pass, the shadow and AO applies still run
-	// together, in one pass right after the AO (nothing reads the scene between them unless snow accumulates).
-	const bool pairApply = !composite && shadowApplies && aoApplies && !wouldRender(Effects.SnowAccumulation) &&
-		Fog->CanApplyShadowAO();
-	AO->deferredReady = false;
-	AO->skyReady = false;	// UNOFFICIAL Skylighting v2: set again by this frame's AO render
-	// UNOFFICIAL 2026-10-14: with AmbientLight on, the sun-shadow apply goes into its passes (nothing reads the scene between them
-	// unless snow accumulates); if it does not render after all, the shadow pass runs after it (below).
-	const bool shadowIntoAmbientLight = ambientLight && shadowApplies && !composite && !pairApply && !wouldRender(Effects.SnowAccumulation) &&
+	Effects.AmbientLight->skyReady = false;
+	const bool shadowIntoAmbientLight = ambientLight && shadowApplies && !composite && !wouldRender(Effects.SnowAccumulation) &&
 		!TheSettingManager->SettingsMain.Main.DisableCompositeApply;
-	if (GameState.isExterior) {	// UNOFFICIAL 2026-10-23 FlickerWatch (test only): which pass applies the sun shadow this frame
+	if (GameState.isExterior) {
 		if (composite && shadowApplies) FlickerWatch::Flags |= FlickerWatch::kComposite;
-		if (pairApply) FlickerWatch::Flags |= FlickerWatch::kPair;
 		if (shadowIntoAmbientLight) FlickerWatch::Flags |= FlickerWatch::kIntoAL;
-		if (!(composite && shadowApplies) && !pairApply && !shadowIntoAmbientLight) FlickerWatch::Flags |= FlickerWatch::kShadowPass;
+		if (!(composite && shadowApplies) && !shadowIntoAmbientLight) FlickerWatch::Flags |= FlickerWatch::kShadowPass;
 		if (Effects.ShadowsExteriors->Constants.ShadowBlur.y > 0.5f) FlickerWatch::Flags |= FlickerWatch::kLodUpdated;
 		if (GameState.isCellChanged) FlickerWatch::Flags |= FlickerWatch::kCellChanged;
 		ShadowsExteriorEffect* sx = Effects.ShadowsExteriors;
-		if ((sx->SunGlideValid && GetTickCount64() - sx->SunGlideStart < (ULONGLONG)(1000.0f * sx->Settings.SunSmoothing.GlideSeconds)) || sx->DeferredFading)	// (2026-11-15 + the deferred steps' fades)
+		if ((sx->SunGlideValid && GetTickCount64() - sx->SunGlideStart < (ULONGLONG)(1000.0f * sx->Settings.SunSmoothing.GlideSeconds)) || sx->DeferredFading)
 			FlickerWatch::Flags |= FlickerWatch::kSunGlide;
 		FlickerWatch::Hour = ShaderConst.GameTime.y;
 		FlickerWatch::SunZ = sx->Constants.SmoothedSunDir.z;
 	}
-	ctx.AO = AO;
 	ctx.Fog = Fog;
 	ctx.shadowApplies = shadowApplies;
-	ctx.aoApplies = aoApplies;
 	ctx.foldCheckFrame = foldCheckFrame;
 	ctx.interiorApplies = interiorApplies;
 	ctx.composite = composite;
-	ctx.pairApply = pairApply;
 	ctx.shadowIntoAmbientLight = shadowIntoAmbientLight;
 }
 
@@ -756,20 +719,18 @@ void ShaderManager::PreStep_ShadowApply(ChainContext& ctx) {
 	const bool shadowApplies = ctx.shadowApplies;
 	const bool foldCheckFrame = ctx.foldCheckFrame;
 	const bool interiorApplies = ctx.interiorApplies;
-	bool& composite = ctx.composite;	// (written by the AO step: the composite falls back)
-	const bool pairApply = ctx.pairApply;
+	const bool composite = ctx.composite;
 	const bool shadowIntoAmbientLight = ctx.shadowIntoAmbientLight;
-	auto interiorApply = [&]() { InteriorApplyPass(ctx); };	// (was a local lambda: InteriorApplyPass above)
+	auto interiorApply = [&]() { InteriorApplyPass(ctx); };
 	{
 		GpuProfileScope gpu(shadowApplyTimer, Device);
 		if (GameState.isExterior) {
-			if (!(composite && shadowApplies) && !pairApply && !shadowIntoAmbientLight)
+			if (!(composite && shadowApplies) && !shadowIntoAmbientLight)
 				{ Effects.ShadowsExteriors->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ShadowsExteriors); }
 		}
 		else if (keepDarkening && !(composite && interiorApplies)) {
-			// With forward shadows on, the darkening alone: unblurred unless DarkeningBlur.
 #if NVR_TEST_TOOLS
-			if (foldCheckFrame) Device->StretchRect(TheTextureManager->RenderedSurface, NULL, FoldCheckSceneSurface, NULL, D3DTEXF_NONE);	// the scene before it
+			if (foldCheckFrame) Device->StretchRect(TheTextureManager->RenderedSurface, NULL, FoldCheckSceneSurface, NULL, D3DTEXF_NONE);
 #endif
 			interiorApply();
 		}
@@ -815,93 +776,25 @@ void ShaderManager::PreStep_SnowAccumulation(ChainContext& ctx) {
 	}
 }
 
-void ShaderManager::PreStep_AmbientOcclusion(ChainContext& ctx) {
-	static GpuTimer aoTimer("Ambient occlusion");
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
-	AmbientOcclusionEffect* AO = ctx.AO;
-	VolumetricFogEffect* Fog = ctx.Fog;
-	const bool shadowApplies = ctx.shadowApplies;
-	const bool aoApplies = ctx.aoApplies;
-	const bool interiorApplies = ctx.interiorApplies;
-	bool& composite = ctx.composite;	// (written by the AO step: the composite falls back)
-	const bool pairApply = ctx.pairApply;
-	auto interiorApply = [&]() { InteriorApplyPass(ctx); };	// (was a local lambda: InteriorApplyPass above)
-	{
-		GpuProfileScope gpu(aoTimer, Device);
-		AO->deferCombine = (composite || pairApply) && aoApplies;
-		{ AO->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(AO); }
-		AO->deferCombine = false;
-		if (pairApply) {
-			static GpuTimer mergedApplyTimer("  Shadow + AO apply (merged)");
-			bool merged = false;
-			if (AO->deferredReady) {
-				GpuProfileScope gpuMerged(mergedApplyTimer, Device);
-				Fog->compositeSkyTexture = AO->SkyTexture();	// UNOFFICIAL Skylighting v2 (null unless on)
-				merged = Fog->RenderShadowAO(Device, RenderTarget, TheTextureManager->RenderedSurface, true, AO->ResultTexture());
-				Fog->compositeSkyTexture = nullptr;
-			}
-			if (!merged) {
-				// The two passes as before, in their order: shadows, then the AO (its combine alone if it was deferred).
-				{ Effects.ShadowsExteriors->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ShadowsExteriors); }
-				if (AO->deferredReady) {
-					AO->combineOnly = true;
-					{ AO->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(AO); }
-					AO->combineOnly = false;
-				}
-				else { AO->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(AO); }
-			}
-			AO->deferredReady = false;
-		}
-		if (composite && aoApplies && !AO->deferredReady) {
-			// Dedicated AO was unavailable or failed. Restore the original order before
-			// its legacy path reads the scene for luminance-dependent AO strength.
-			composite = false;
-			if (shadowApplies)
-				{ Effects.ShadowsExteriors->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ShadowsExteriors); }
-			if (interiorApplies) interiorApply();	// UNOFFICIAL InteriorShadowFold: left to the fog, so run in its place
-			{ AO->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(AO); }
-		}
-	}
-}
-
-void ShaderManager::PreStep_SpecularBouncePlan(ChainContext& ctx) {
-	// UNOFFICIAL: the bounce light's full-resolution combine goes into the specular's, one pass for both, when nothing renders
-	// between them (the wet world and the flashlight read and change the image there).
-	const bool specularRenders = wouldRender(Effects.Specular) && Effects.Specular->Textures.LightSurface;
-	// (Not with the bounce light's NeonSpill on: its own combine has the spill's debug views and street smoothing.)
-	const bool bounceIntoSpecular = specularRenders && wouldRender(Effects.BounceLight) &&
-		Effects.Specular->CanTakeBounce() && !Effects.BounceLight->SpillOn() &&
-		!Effects.BounceLight->HardEdgesOn();
-	ctx.specularRenders = specularRenders;
-	ctx.bounceIntoSpecular = bounceIntoSpecular;
-}
-
 void ShaderManager::PreStep_AmbientLight(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
 	const bool ambientLight = ctx.ambientLight;
-	AmbientOcclusionEffect* AO = ctx.AO;
 	const bool shadowIntoAmbientLight = ctx.shadowIntoAmbientLight;
+	ctx.specularRenders = wouldRender(Effects.Specular) && Effects.Specular->Textures.LightSurface;
 	if (ambientLight) {
-		// UNOFFICIAL: AO and bounce light in one pass, on the shadowed scene, where the bounce light ran.
-		static GpuTimer ambientLightTimer("Ambient light (AO + bounce)");
+		static GpuTimer ambientLightTimer("Ambient light (AO + Sky + GI)");
 		GpuProfileScope gpu(ambientLightTimer, Device);
-		// UNOFFICIAL 2026-10-20 (skyamb) Skylighting (AmbientOcclusion.h): the AO's sky pass first, at AmbientLight's half resolution;
-		// AmbientLight's Apply takes its factor.
-		// UNOFFICIAL 2026-10-21 (alrocks): AmbientLight's Prepare and its normal smoothing first, so the sky test reads the smoothed normal.
 		Effects.AmbientLight->RenderPrepare(Device);
-		if (AmbientOcclusionEffect::SkyV2Active() && AO->Effect) {
-			AO->lastLowRes = false;
-			AO->RenderSkyVisibility(Device, Effects.AmbientLight->SmoothedNormals());
+		if (AmbientLightEffect::SkyV2Active()) {
+			Effects.AmbientLight->RenderSkyVisibility(Device, Effects.AmbientLight->SmoothedNormals());
 			Device->SetRenderTarget(0, RenderTarget);
 		}
 		Effects.AmbientLight->foldShadow = shadowIntoAmbientLight;
 		Effects.AmbientLight->shadowApplied = false;
 		{ Effects.AmbientLight->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.AmbientLight); }
-		if (PixelInspector::Active && AO) AO->RtInspect();	// UNOFFICIAL 2026-11-09 (diagnostic): the RT AO / GI buffers this frame's AmbientLight read
+		if (PixelInspector::Active) Effects.AmbientLight->RtInspect();
 		Effects.AmbientLight->foldShadow = false;
 		if (Effects.AmbientLight->shadowApplied) FlickerWatch::Flags |= FlickerWatch::kALApplied;
 		if (shadowIntoAmbientLight && !Effects.AmbientLight->shadowApplied) {
@@ -914,29 +807,13 @@ void ShaderManager::PreStep_AmbientLight(ChainContext& ctx) {
 void ShaderManager::PreStep_LitProbes(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	if (Effects.SunFar->Settings.FlickerWatch && GameState.isExterior) {	// (2026-10-25) test only: after the sun-shadow / AO / AmbientLight step
+	if (Effects.SunFar->Settings.FlickerWatch && GameState.isExterior) {
 		FlickerWatch::OnProbe(FlickerWatch::Lit, Device, TheTextureManager->RenderedSurface);
 		Device->SetRenderTarget(0, RenderTarget);
 	}
 #if NVR_TEST_TOOLS
-	SettingShots::CaptureStage(Device, TheTextureManager->RenderedSurface);	// UNOFFICIAL, test only: 'stage' shots (ambfix 2026-10-18)
+	SettingShots::CaptureStage(Device, TheTextureManager->RenderedSurface);
 #endif
-}
-
-void ShaderManager::PreStep_BounceLight(ChainContext& ctx) {
-	IDirect3DDevice9* Device = ctx.Device;
-	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
-	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
-	const bool bounceIntoSpecular = ctx.bounceIntoSpecular;
-	Effects.BounceLight->deferredReady = false;
-	if (Effects.BounceLight->Enabled) {
-		// UNOFFICIAL, optional: one bounce of screen-space indirect light, on the shadowed and AO'd scene.
-		static GpuTimer bounceLightTimer("Bounce light");
-		GpuProfileScope gpu(bounceLightTimer, Device);
-		Effects.BounceLight->deferCombine = bounceIntoSpecular;
-		{ Effects.BounceLight->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.BounceLight); }
-		Effects.BounceLight->deferCombine = false;
-	}
 }
 
 void ShaderManager::PreStep_WetFlashlightSpecularUnderwater(ChainContext& ctx) {
@@ -947,9 +824,7 @@ void ShaderManager::PreStep_WetFlashlightSpecularUnderwater(ChainContext& ctx) {
 	const bool specularRenders = ctx.specularRenders;
 	{
 		GpuProfileScope gpu(materialEffectsTimer, Device);
-		// UNOFFICIAL 2026-11-04 Wetness Effects' reflections (after the shadows, AO and bounce light, so what wet surfaces reflect is
-		// shaded as it is seen), and the wetness the HUD raindrops read next frame (as Physically-Based-Reloaded).
-		{	// (2026-11-18 DeferredBumpedNormals: its normal-mapped normal on stage 4, cleared after)
+		{
 			Effects.WetnessReflections->BindShadingNormals(Device);
 			Effects.WetnessReflections->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface);
 			Effects.WetnessReflections->ClearPassTextures();
@@ -957,33 +832,14 @@ void ShaderManager::PreStep_WetFlashlightSpecularUnderwater(ChainContext& ctx) {
 		}
 		Effects.HudRaindrops->UpdateWetness(Device);
 		Device->SetRenderTarget(0, RenderTarget);
-		// (2026-11-04: the flashlight and its beam shaft were drawn here; the flashlight is the deferred light now, core/FlashlightDeferred.h)
-		// Specular's two quarter-resolution steps (the blocks' normals, then the light they reflect) into its own buffers,
-		// then its main technique adds that to the image in the chain.
 		if (specularRenders) {
 			RenderEffectToRT(Effects.Specular->Textures.NormalsSurface, Effects.Specular, false, 1);
-			Effects.Specular->BindExtras(Device, true);	// UNOFFICIAL 2026-10-19: sky visibility + SunFar for the light step
+			Effects.Specular->BindExtras(Device, true);
 			RenderEffectToRT(Effects.Specular->Textures.LightSurface, Effects.Specular, false, 2);
 			Effects.Specular->BindExtras(Device, false);
 			Device->SetRenderTarget(0, RenderTarget);
 		}
-		bool specularDone = false;
-		if (Effects.BounceLight->deferredReady) {
-			static GpuTimer mergedCombineTimer("  Bounce + specular combine (merged)");
-			{
-				GpuProfileScope gpuMerged(mergedCombineTimer, Device);
-				specularDone = Effects.Specular->RenderWithBounce(Device, RenderTarget, TheTextureManager->RenderedSurface,
-					Effects.BounceLight->deferredTexture, Effects.BounceLight->Constants.Data, Effects.BounceLight->deferredLayout);
-			}
-			if (!specularDone) {
-				// The two as before, in their order: the bounce light's combine (alone, from its result), then the specular.
-				Effects.BounceLight->combineOnly = true;
-				{ Effects.BounceLight->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.BounceLight); }
-				Effects.BounceLight->combineOnly = false;
-			}
-			Effects.BounceLight->deferredReady = false;
-		}
-		if (!specularDone) { Effects.Specular->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Specular); }
+		{ Effects.Specular->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Specular); }
 		{ Effects.Underwater->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.Underwater); }
 	}
 }
@@ -1041,49 +897,34 @@ void ShaderManager::PreStep_VolumetricFog(ChainContext& ctx) {
 	IDirect3DDevice9* Device = ctx.Device;
 	IDirect3DSurface9* RenderTarget = ctx.RenderTarget;
 	IDirect3DSurface9* SourceSurface = ctx.SourceSurface;
-	AmbientOcclusionEffect* AO = ctx.AO;
 	VolumetricFogEffect* Fog = ctx.Fog;
 	const bool shadowApplies = ctx.shadowApplies;
-	const bool aoApplies = ctx.aoApplies;
 	const bool foldCheckFrame = ctx.foldCheckFrame;
 	const bool interiorApplies = ctx.interiorApplies;
-	bool& composite = ctx.composite;	// (written by the AO step: the composite falls back)
-	auto interiorApply = [&]() { InteriorApplyPass(ctx); };	// (was a local lambda: InteriorApplyPass above)
+	const bool composite = ctx.composite;
+	auto interiorApply = [&]() { InteriorApplyPass(ctx); };
 	{
 		GpuProfileScope gpu(fogTimer, Device);
 		Fog->compositeShadow = composite && shadowApplies;
-		Fog->compositeInteriorShadow = composite && interiorApplies;	// UNOFFICIAL InteriorShadowFold
-		const int foldRound = TheSettingManager->SettingsMain.Main.InteriorShadowFoldRound;	// 0: as this GPU stores (HalfStoreMode)
+		Fog->compositeInteriorShadow = composite && interiorApplies;
+		const int foldRound = TheSettingManager->SettingsMain.Main.InteriorShadowFoldRound;
 		Fog->compositeRound = foldRound == 1 ? 1.0f : foldRound == 2 ? 2.0f : foldRound == 3 ? 0.0f : Fog->halfStoreMode == 2 ? 2.0f : 0.0f;
-		Fog->compositeAO = composite && AO->deferredReady;
-		Fog->compositeAOTexture = AO->ResultTexture();
-		Fog->compositeSkyTexture = Fog->compositeAO ? AO->SkyTexture() : nullptr;	// UNOFFICIAL Skylighting v2 (null unless on)
+		Fog->compositeAO = false;
+		Fog->compositeAOTexture = nullptr;
+		Fog->compositeSkyTexture = nullptr;
 		Fog->compositeApplied = false;
 		{ Fog->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Fog); }
-		Fog->compositeSkyTexture = nullptr;
 		const bool applied = Fog->compositeApplied;
-#if NVR_TEST_TOOLS
-		const bool checkAO = Fog->compositeAO && applied;
-		IDirect3DTexture9* checkAOTexture = Fog->compositeAOTexture;
-		IDirect3DTexture9* checkSky = checkAO ? AO->SkyTexture() : nullptr;
-#endif
 		Fog->compositeShadow = Fog->compositeAO = Fog->compositeApplied = Fog->compositeInteriorShadow = false;
 		if (composite && !applied) {
-			// Failed composite fog leaves the scene untouched. Restore shadows -> AO -> fog.
 			if (shadowApplies)
 				{ Effects.ShadowsExteriors->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Effects.ShadowsExteriors); }
 			if (interiorApplies) interiorApply();
-			if (AO->deferredReady) {
-				AO->combineOnly = true;
-				{ AO->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(AO); }
-				AO->combineOnly = false;
-			}
 			{ Fog->Render(Device, RenderTarget, TheTextureManager->RenderedSurface, 0, false, SourceSurface); PixelInspector::AfterFrame(Fog); }
 		}
 #if NVR_TEST_TOOLS
-		if (foldCheckFrame && (composite ? applied : !aoApplies)) InteriorFoldSelfCheck(Device, RenderTarget, SourceSurface, checkAO, checkAOTexture, checkSky);
+		if (foldCheckFrame && (composite ? applied : true)) InteriorFoldSelfCheck(Device, RenderTarget, SourceSurface, false, nullptr, nullptr);
 #endif
-		AO->deferredReady = false;
 	}
 }
 
@@ -1718,11 +1559,8 @@ static const EffectChain::Step PreTonemapSteps[] = {
 	{ "ShadowApply", EffectChain::PreTonemap, &ShaderManager::PreStep_ShadowApply },
 	{ "CoverMapUpdate", EffectChain::PreTonemap, &ShaderManager::PreStep_CoverMapUpdate },
 	{ "SnowAccumulation", EffectChain::PreTonemap, &ShaderManager::PreStep_SnowAccumulation },
-	{ "AmbientOcclusion", EffectChain::PreTonemap, &ShaderManager::PreStep_AmbientOcclusion },
-	{ "SpecularBouncePlan", EffectChain::PreTonemap, &ShaderManager::PreStep_SpecularBouncePlan },
 	{ "AmbientLight", EffectChain::PreTonemap, &ShaderManager::PreStep_AmbientLight },
 	{ "LitProbes", EffectChain::PreTonemap, &ShaderManager::PreStep_LitProbes },
-	{ "BounceLight", EffectChain::PreTonemap, &ShaderManager::PreStep_BounceLight },
 	{ "WetFlashlightSpecularUnderwater", EffectChain::PreTonemap, &ShaderManager::PreStep_WetFlashlightSpecularUnderwater },
 	{ "SpillSelfTest", EffectChain::PreTonemap, &ShaderManager::PreStep_SpillSelfTest },
 	{ "Reflections", EffectChain::PreTonemap, &ShaderManager::PreStep_Reflections },

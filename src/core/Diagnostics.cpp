@@ -11,7 +11,7 @@
 #include "RtPathTrace.h"	// UNOFFICIAL 2026-11-02 the reference path tracer's state line
 #include "VaMemoryMap.h"	// UNOFFICIAL 2026-11-23: 32-bit VA space breakdown for bug reports
 #include "../effects/Reflections/Reflections.h"
-#include "../effects/AmbientOcclusion/AmbientOcclusion.h"
+#include "../effects/AmbientLight/AmbientLight.h"
 #include "RenderScaleGuardRule.h"	// UNOFFICIAL 2026-11-23 RenderScaleGuard
 #include "ScopeOverlay.h"
 #include "../effects/TAA/TAA.h"

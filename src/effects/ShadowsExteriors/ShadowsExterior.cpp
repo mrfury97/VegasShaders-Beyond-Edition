@@ -522,11 +522,11 @@ void ShadowsExteriorEffect::UpdateSettings() {
 	ortho.Distance = LargerOf(ShadowSettingF(orthoSection, "Distance"), 100.0f);
 	ortho.LimitFrequency = ShadowSettingI(orthoSection, "LimitFrequency");
 	ortho.ProbeDump = ShadowSettingI(orthoSection, "ProbeDump");	// UNOFFICIAL test tools (OrthoProbe.h)
-	// UNOFFICIAL 2026-10-17 Skylighting v2
-	ortho.SkyCleanMap = ShadowSettingI("Shaders.AmbientOcclusion.Skylighting", "CleanMap") != 0;
-	ortho.SkyMapRefresh = std::clamp(ShadowSettingI("Shaders.AmbientOcclusion.Skylighting", "MapRefresh"), 1, 100000);
-	ortho.SkyMoveRefresh = std::clamp(ShadowSettingF("Shaders.AmbientOcclusion.Skylighting", "MoveRefresh"), 1.0f, 100000.0f);
-	ortho.SkyOwnProjection = ShadowSettingI("Shaders.AmbientOcclusion.Skylighting", "OwnProjection") != 0;
+	// Skylighting heightmap refresh invariants (unified inside AmbientLight)
+	ortho.SkyCleanMap = true;
+	ortho.SkyMapRefresh = 4;
+	ortho.SkyMoveRefresh = 500.0f;
+	ortho.SkyOwnProjection = true;
 	++ortho.SkySettingsGeneration;
 
 	if (previousOrthoResolution != 0 && previousOrthoResolution != ortho.Resolution)

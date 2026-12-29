@@ -172,11 +172,8 @@ public:
 	void					PreStep_ShadowApply(ChainContext& ctx);
 	void					PreStep_CoverMapUpdate(ChainContext& ctx);
 	void					PreStep_SnowAccumulation(ChainContext& ctx);
-	void					PreStep_AmbientOcclusion(ChainContext& ctx);
-	void					PreStep_SpecularBouncePlan(ChainContext& ctx);
 	void					PreStep_AmbientLight(ChainContext& ctx);
 	void					PreStep_LitProbes(ChainContext& ctx);
-	void					PreStep_BounceLight(ChainContext& ctx);
 	void					PreStep_WetFlashlightSpecularUnderwater(ChainContext& ctx);
 	void					PreStep_SpillSelfTest(ChainContext& ctx);
 	void					PreStep_Reflections(ChainContext& ctx);
@@ -221,11 +218,10 @@ public:
 	void					PostStep_FlickerWatch(ChainContext& ctx);
 		
 	struct	EffectsStruct {
-		AmbientOcclusionEffect*	AmbientOcclusion;
 		SkinScatteringEffect*	SkinScattering;	// UNOFFICIAL the screen-space skin blur ([Shaders.Skin.Scattering] ScreenSpace; CREDIT Conor (mrfury97))
 		AvgLumaEffect*			AvgLuma;
 		SkyViewEffect*			SkyView;	// UNOFFICIAL: the physical sky's table ([Shaders.Sky.Physical])
-		AmbientLightEffect*		AmbientLight;	// UNOFFICIAL: AO and bounce light in one pass (replaces both while on)
+		AmbientLightEffect*		AmbientLight;	// Unified pure-Vulkan indirect lighting (AO + Skylighting + GI)
 		BloomEffect*			Bloom;
 		BloomLegacyEffect*		BloomLegacy;
 		ColoringEffect*			Coloring;
@@ -245,7 +241,6 @@ public:
 		NormalsEffect*			Normals;
 		RainEffect*				Rain;
 		SharpeningEffect*		Sharpening;
-		BounceLightEffect*		BounceLight; // UNOFFICIAL, optional, off by default
 		SpecularEffect*			Specular;
 		SnowEffect*				Snow;
 		SnowAccumulationEffect*	SnowAccumulation;

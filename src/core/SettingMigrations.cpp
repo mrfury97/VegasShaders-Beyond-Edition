@@ -879,6 +879,90 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		};
 		moveBool("Shaders.TAA.FrameWarp", "Enabled", true, false);
 	}
+	if (version < 120) {
+		// Unified pure-Vulkan AmbientLight 23-key schema: migrate saved AO / Skylighting / GI / RT preferences cleanly.
+		auto getNum = [&](const char* sec, const char* key, double def) -> double {
+			const tomlValue* s = UserSection(sec);
+			if (!s || !s->is_table() || !s->contains(key)) return def;
+			const tomlValue& v = s->at(key);
+			if (v.is_floating()) return v.as_floating();
+			if (v.is_integer()) return (double)v.as_integer();
+			return def;
+		};
+		auto getBool = [&](const char* sec, const char* key, bool def) -> bool {
+			const tomlValue* s = UserSection(sec);
+			if (!s || !s->is_table() || !s->contains(key)) return def;
+			const tomlValue& v = s->at(key);
+			return v.is_boolean() ? v.as_boolean() : def;
+		};
+		auto ensureSec = [&](const char* sec) -> tomlValue& {
+			StringList steps;
+			StorageKeys(sec, &steps);
+			tomlValue* t = &TomlConfig;
+			for (const std::string& step : steps) {
+				if (!t->contains(step) || !t->at(step).is_table()) (*t)[step] = toml::table();
+				t = &t->at(step);
+			}
+			return *t;
+		};
+		const tomlValue* oldAl = UserSection("Shaders.AmbientLight.Main");
+		const tomlValue* oldRt = UserSection("Shaders.AmbientOcclusion.RT");
+		const tomlValue* oldSky = UserSection("Shaders.AmbientOcclusion.Skylighting");
+		if (oldAl || oldRt || oldSky) {
+			const bool rtAo = getBool("Shaders.AmbientOcclusion.RT", "Enabled", false);
+			const bool rtSky = getBool("Shaders.AmbientOcclusion.RT", "Sky", false);
+			const bool rtGi = getBool("Shaders.AmbientOcclusion.RT", "GI", false)
+				|| getBool("Shaders.AmbientLight.Main", "SunGI", false)
+				|| getBool("Shaders.AmbientLight.Main", "RoomGI", false);
+			const bool skyOn = getBool("Shaders.AmbientOcclusion.Skylighting", "Enabled", true);
+			const bool ssgi = getBool("Shaders.AmbientLight.Main", "ComputeGI", true);
+			const double grid = getNum("Shaders.AmbientLight.Main", "GridBounce", 0.0);
+			const int aoMode = rtAo ? 2 : 1;
+			const int skyMode = !skyOn ? 0 : (rtSky ? 2 : 1);
+			const int giMode = rtGi ? 4 : (ssgi && grid > 0.0 ? 3 : ssgi ? 1 : grid > 0.0 ? 2 : 0);
+
+			tomlValue& mainSec = ensureSec("Shaders.AmbientLight.Main");
+			mainSec["AOMode"] = aoMode;
+			mainSec["SkyMode"] = skyMode;
+			mainSec["GIMode"] = giMode;
+			mainSec["Quality"] = (int)std::clamp(getNum("Shaders.AmbientLight.Main", "ComputeGIQuality", 1.0), 0.0, 2.0);
+			mainSec["RTMultiBounce"] = getBool("Shaders.AmbientOcclusion.RT", "RadianceCache", true);
+
+			tomlValue& aoSec = ensureSec("Shaders.AmbientLight.AO");
+			aoSec["Strength"] = std::clamp(getNum("Shaders.AmbientLight.Main", "OcclusionStrength", 1.6), 0.0, 4.0);
+			aoSec["Radius"] = std::clamp(getNum("Shaders.AmbientLight.Main", "Radius", 200.0), 10.0, 1000.0);
+			aoSec["Darkest"] = std::clamp(getNum("Shaders.AmbientLight.Main", "DarkestOcclusion", 0.20), 0.0, 1.0);
+			aoSec["DrawDistance"] = std::clamp(getNum("Shaders.AmbientLight.Main", "DrawDistance", 12000.0), 500.0, 50000.0);
+			aoSec["NormalSmoothing"] = (int)std::clamp(getNum("Shaders.AmbientLight.Main", "NormalSmoothing", 32.0), 0.0, 64.0);
+			aoSec["MultiBounce"] = true;
+
+			tomlValue& skySec = ensureSec("Shaders.AmbientLight.Sky");
+			skySec["Strength"] = std::clamp(getNum("Shaders.AmbientOcclusion.Skylighting", "Strength", 0.65), 0.0, 2.0);
+			skySec["Distance"] = std::clamp(getNum("Shaders.AmbientOcclusion.Skylighting", "Distance", 4000.0), 500.0, 20000.0);
+			skySec["DarkenReflections"] = getBool("Shaders.AmbientOcclusion.Skylighting", "Reflections", true);
+
+			tomlValue& giSec = ensureSec("Shaders.AmbientLight.GI");
+			const double extStr = rtGi ? getNum("Shaders.AmbientOcclusion.RT", "GIStrength", 1.2)
+				: (ssgi ? getNum("Shaders.AmbientLight.Main", "ComputeGIStrength", 1.2) : (grid > 0.0 ? grid / 5.0 : 1.2));
+			giSec["StrengthExterior"] = std::clamp(extStr, 0.0, 20.0);
+			giSec["StrengthNight"] = std::clamp(getNum("Shaders.AmbientOcclusion.RT", "GIStrengthNight", extStr * 0.5) >= 0.0
+				? getNum("Shaders.AmbientOcclusion.RT", "GIStrengthNight", extStr * 0.5) : extStr * 0.5, 0.0, 20.0);
+			giSec["StrengthInterior"] = std::clamp(rtGi && getNum("Shaders.AmbientOcclusion.RT", "GIStrengthInterior", -1.0) >= 0.0
+				? getNum("Shaders.AmbientOcclusion.RT", "GIStrengthInterior", 1.5) : extStr, 0.0, 20.0);
+			giSec["Distance"] = std::clamp(getNum("Shaders.AmbientOcclusion.RT", "GIDistance", 2000.0), 100.0, 10000.0);
+			giSec["AmbientReplaceExterior"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientReplace", 0.0), 0.0, 1.0);
+			giSec["AmbientReplaceInterior"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientReplaceInterior", 0.0), 0.0, 1.0);
+			giSec["AmbientFloor"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientFloor", 0.20), 0.0, 1.0);
+			giSec["GlowStrength"] = std::clamp(getNum("Shaders.AmbientOcclusion.RT", "GlowGI", 1.0), 0.0, 10.0);
+
+			changed += std::string(changed.empty() ? "" : ", ") + "AmbientLight migrated to unified 23-key schema (AmbientOcclusion & BounceLight retired)";
+		}
+		tomlValue* shaders = UserSection("Shaders");
+		if (shaders && shaders->is_table()) {
+			shaders->as_table().erase("AmbientOcclusion");
+			shaders->as_table().erase("BounceLight");
+		}
+	}
 	if (!changed.empty())
 		Logger::Log("UNOFFICIAL settings: old defaults saved by an earlier build moved to the new defaults: %s. "
 			"Change them in the menu and press Save if you want the old values back.", changed.c_str());

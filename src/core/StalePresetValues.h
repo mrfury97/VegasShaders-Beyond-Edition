@@ -67,8 +67,6 @@ namespace StalePresetValues {
 		{ "Main.Main.RayTracing", "Actors", 0.0f, 78 }, { "Main.Main.RayTracing", "AlphaTested", 0.0f, 78 },
 		{ "Main.Main.RayTracing", "HitTextures", 0.0f, 78 }, { "Main.Main.RayTracing", "GlowTextures", 0.0f, 78 },
 		{ "Main.Main.RayTracing", "ActorUpdateInterval", 2.0f, 78 }, { "Main.Main.RayTracing", "ActorRebuildInterval", 0.0f, 78 },
-		{ "Shaders.AmbientOcclusion.RT", "GIOffscreen", 0.1f, 78 },
-		{ "Shaders.AmbientLight.Main", "AlbedoBuffer", 0.0f, 78 },
 		// 80, second part: anti-aliasing (the player's PC, not a look) and the less-repeating ground (a fix for visible tiling)
 		{ "Shaders.TAA.Status", "Enabled", 0.0f, 80, true }, { "Shaders.TAA.FSR", "Enabled", 0.0f, 80, true },
 		{ "Shaders.TAA.FSR", "Sharpness", 0.0f, 80, true }, { "Shaders.TAA.FSR", "RenderScale", 1.0f, 80, true },
@@ -95,7 +93,6 @@ namespace StalePresetValues {
 		{ "Shaders.PBR.Metal", "Reflections", 0.6f, 99 },
 		{ "Shaders.Reflections.RT", "Weapon", 0.0f, 99 },
 		{ "Shaders.Reflections.RT", "WeaponRoughness", 0.3f, 99 },
-		{ "Main.Main.Performance", "NvrDxvkAmbientLight", 0.0f, 103 },
 		{ "Main.Main.Performance", "AvgLumaCompute", 0.0f, 103 },
 		{ "Main.Main.Performance", "NvrDxvkClouds", 0.0f, 103 },
 		{ "Main.Main.Performance", "GpuDrivenWorld", 0.0f, 107 },

@@ -789,7 +789,7 @@ bool VolumetricFogEffect::RenderShadowAO(IDirect3DDevice9* Device, IDirect3DSurf
 	Effect->SetVector(flagsHandle, &flags);
 	IDirect3DTexture9* sunFar = SunFarFor(shadow);	// UNOFFICIAL 2026-10-19
 	if (aoTexture) {
-		D3DXVECTOR4 aoTexel(1.0f / ao.Width, 1.0f / ao.Height, AmbientOcclusionEffect::SkyTakeComposite().x, AmbientOcclusionEffect::SkyTakeComposite().y);	// UNOFFICIAL 2026-10-20 (skyamb) zw: LightCap
+		D3DXVECTOR4 aoTexel(1.0f / ao.Width, 1.0f / ao.Height, AmbientLightEffect::SkyTakeComposite().x, AmbientLightEffect::SkyTakeComposite().y);	// UNOFFICIAL 2026-10-20 (skyamb) zw: LightCap
 		Effect->SetVector(aoTexelHandle, &aoTexel);
 	}
 	UINT passes = 0;
@@ -922,7 +922,7 @@ bool VolumetricFogEffect::RenderDedicated(IDirect3DDevice9* Device, IDirect3DSur
 		D3DXHANDLE aoTexelHandle = ParameterHandle(paramCompositeAOTexel, "NVR_CompositeAOTexel");
 		D3DSURFACE_DESC ao = {};
 		if (aoTexelHandle && compositeAO && compositeAOTexture && SUCCEEDED(compositeAOTexture->GetLevelDesc(0, &ao))) {
-			D3DXVECTOR4 aoTexel(1.0f / ao.Width, 1.0f / ao.Height, AmbientOcclusionEffect::SkyTakeComposite().x, AmbientOcclusionEffect::SkyTakeComposite().y);	// UNOFFICIAL 2026-10-20 (skyamb) zw: LightCap
+			D3DXVECTOR4 aoTexel(1.0f / ao.Width, 1.0f / ao.Height, AmbientLightEffect::SkyTakeComposite().x, AmbientLightEffect::SkyTakeComposite().y);	// UNOFFICIAL 2026-10-20 (skyamb) zw: LightCap
 			Effect->SetVector(aoTexelHandle, &aoTexel);
 		}
 	}
@@ -1370,7 +1370,7 @@ bool VolumetricFogEffect::ExtDedicated(IDirect3DDevice9* Device, IDirect3DSurfac
 		if (sunFar) inputs[12] = sunFar;
 		D3DSURFACE_DESC aoDesc = {};
 		if (ao && SUCCEEDED(compositeAOTexture->GetLevelDesc(0, &aoDesc)))
-			push.compositeAOTexel = D3DXVECTOR4(1.0f / aoDesc.Width, 1.0f / aoDesc.Height, AmbientOcclusionEffect::SkyTakeComposite().x, AmbientOcclusionEffect::SkyTakeComposite().y);
+			push.compositeAOTexel = D3DXVECTOR4(1.0f / aoDesc.Width, 1.0f / aoDesc.Height, AmbientLightEffect::SkyTakeComposite().x, AmbientLightEffect::SkyTakeComposite().y);
 		if (ao) inputs[10] = compositeAOTexture;
 		if (ao && compositeSkyTexture) inputs[11] = compositeSkyTexture;
 	}
@@ -1454,7 +1454,7 @@ bool VolumetricFogEffect::ExtShadowAO(IDirect3DDevice9* Device, IDirect3DSurface
 	if (sunFar) inputs[12] = sunFar;
 	D3DSURFACE_DESC aoDesc = {};
 	if (aoTexture && SUCCEEDED(aoTexture->GetLevelDesc(0, &aoDesc)))
-		push.compositeAOTexel = D3DXVECTOR4(1.0f / aoDesc.Width, 1.0f / aoDesc.Height, AmbientOcclusionEffect::SkyTakeComposite().x, AmbientOcclusionEffect::SkyTakeComposite().y);
+		push.compositeAOTexel = D3DXVECTOR4(1.0f / aoDesc.Width, 1.0f / aoDesc.Height, AmbientLightEffect::SkyTakeComposite().x, AmbientLightEffect::SkyTakeComposite().y);
 	if (aoTexture) inputs[10] = aoTexture;
 	if (sky) inputs[11] = sky;
 	return ExtApplyPass(Device, RenderTarget, RenderedSurface, nullptr, inputs, push, false);

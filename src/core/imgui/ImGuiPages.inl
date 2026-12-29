@@ -166,8 +166,8 @@ static const MenuGroup kMenuGroups[] = {
 		FogType::None, false, "Indoors, with eye adaptation on.", nullptr, &kGT7ExposureSwitch },
 
 	{ "Main.Main.Performance", "DXVK (Vulkan fork)",
-		"NvrDxvkPasses, NvrDxvkVariants, NvrDxvkStencil, NvrDxvkAmbientLight, NvrDxvkClouds, NvrDxvkKeepD3D9, NvrDxvkTestSuffix, NvrDxvkMixCheck, "
-		"NvrDxvkReplacements, NvrSm6Shaders, NvrDxvkDisplacement, AvgLumaCompute, AmbientLightSmoothCompute, AmbientLightBlurCompute",
+		"NvrDxvkPasses, NvrDxvkVariants, NvrDxvkStencil, NvrDxvkClouds, NvrDxvkKeepD3D9, NvrDxvkTestSuffix, NvrDxvkMixCheck, "
+		"NvrDxvkReplacements, NvrSm6Shaders, NvrDxvkDisplacement, AvgLumaCompute",
 		FogType::None, false, "Settings for the DXVK fork's d3d9.dll (the fork this build ships): the mod's effects as Vulkan passes, tessellation and the like. "
 		"Native D3D9 and stock DXVK ignore them.", DxvkStatus },
 
@@ -356,16 +356,6 @@ static const MenuGroup kMenuGroups[] = {
 	{ "Shaders.Bodycam.Interiors", "Overlay", "Text",
 		FogType::None, false, "Indoors: corner overlay opacity.", nullptr },
 
-	// Shaders.AmbientOcclusion.RT
-	{ "Shaders.AmbientOcclusion.RT", "Sky visibility", "Sky, SkyRays, SkyDistance",
-		FogType::None, false, "How much of the sky each spot sees, from rays instead of a top-down map.", nullptr },
-	{ "Shaders.AmbientOcclusion.RT", "Bounce light",
-		"GI, GIDistance, GIStrength, GIOffscreen, GIScreenLight, GIGameLamps, GIClamp, GIAmbient, GISky, SkyMissSH, GIStrengthNight, GISkyNight, SkyMissNightAmbient, GIScreenAmbientOut, GIDenoiseSunGI, GIDenoiseRoomGI, RoomGIGlow, LegacyTilt, GIStrengthInterior, GIAmbientInterior, GIClampInterior, GIDistanceInterior, GlowGIInterior, GlowDirectInterior, LegacyTiltInterior, GISpatial, GIReuse, GIInterleave, GIMovingHistory, GlowGI, GlowDirect",
-		FogType::None, true, "One bounce of light from walls and floors, and glowing signs and windows lighting what is near them.", nullptr },
-	{ "Shaders.AmbientOcclusion.RT", "Light that bounces more than once",
-		"RadianceCache, CacheStrength, CacheCellSize, CacheRays, CacheFrames, CacheExteriors, CacheSpread, CacheRaysExterior, CacheSpreadExterior",
-		FogType::None, false, "A grid of light round you, for light that bounces more than once.", nullptr },
-
 	// Shaders.Reflections.Main
 	{ "Shaders.Reflections.Main", "Surfaces & materials",
 		"MaterialReflect, MaterialRoughnessScale, MaterialMaxRoughness, ProbeStrength, BumpStrength, RoughnessOverrides, MaterialAware, MaterialBufferRoughness",
@@ -431,16 +421,6 @@ static const MenuGroup kMenuGroups[] = {
 		FogType::None, false, "The colour the sun gives the sky at sunrise and sunset.", nullptr },
 	{ "Shaders.Sky.Main", "Stars and moon", "StarStrength, StarTwinkle, MoonBrightness",
 		FogType::None, false, nullptr, nullptr },
-
-	// Shaders.AmbientLight.Main
-	{ "Shaders.AmbientLight.Main", "Edges and outlines", "NoEdgeOutline, EdgeReject, LowScaleFullRes, TemporalJitterFix, MinReach, NormalSmoothing, NormalSmoothingWorld, HorizonBias",
-		FogType::None, true, "Fixes for thin light outlines round things and dark facets on low-poly surfaces.", nullptr },
-	{ "Shaders.AmbientLight.Main", "Light grid bounce",
-		"GridBounce, GridCellSize, GridSteps, GridSpread, GridScreenStrength, GridBlocking, GridWallMemory, GridLamps, GridFine, GridColour, AlbedoBuffer, AlbedoFallbackCap",
-		FogType::None, false, "Bounce light from a 3D grid of light round you, from the sun by day and the lamps indoors and at night.", nullptr },
-	{ "Shaders.AmbientLight.Main", "Screen bounce light",
-		"ComputeGI, ComputeGIStrength, ComputeGIThickness, ComputeGIThinOcclusion, ComputeGIQuality, ComputeGITest",
-		FogType::None, false, "Light bounced from what is on screen (needs the DXVK fork).", nullptr },
 
 	// Shaders.Grass.GPUGrass
 	{ "Shaders.Grass.GPUGrass", "Distance and detail",
@@ -1113,8 +1093,6 @@ struct RtSection { const char* Section; const char* Title; const char* Note; };
 static const RtSection kRtSections[] = {
 	{ "Shaders.ShadowsExteriors.RT", "Sun shadows", "Traced sun shadows outdoors, combined with the shadow maps or replacing them near you (Mode)." },
 	{ "Shaders.ShadowsInteriors.RT", "Lamp shadows", "Traced shadows from the lamps instead of cube maps. Enabled needs a restart; Live switches back and forth at once." },
-	{ "Shaders.AmbientOcclusion.RT", "Ambient occlusion and bounce light",
-		"Traced occlusion in place of the screen estimate, and with GI one bounce of light (more with RadianceCache)." },
 	{ "Shaders.Reflections.RT", "Reflections", "Rays for what the screen-space reflections miss: things off screen or hidden. Needs Reflections on." },
 	// UNOFFICIAL 2026-11-07 (ptaaa-fog)
 	{ "Shaders.VolumetricLight.RT", "Light shafts and fog", "Outdoors only: the sun's shadow in the air (the light shafts and the fog's sunlight) traced with the same scene as "
@@ -1181,55 +1159,36 @@ static RtStatusLine RtLampLine() {
 	return { RtState::Running, "running", detail };
 }
 
-// Ambient light uses the RT occlusion and bounce light unless its own ComputeGI is actually active (needs DXVK fork).
-static bool RtComputeGIInWay() {
-	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight")) return false;
-	AmbientLightEffect* al = TheShaderManager->Effects.AmbientLight;
-	return al ? al->GIActive() : (DxvkCompute::Available() && RtOn("Shaders.AmbientLight.Main", "ComputeGI"));
-}
-
 static RtStatusLine RtAOLine() {
-	const char* s = "Shaders.AmbientOcclusion.RT";
-	const std::string detail = AmbientOcclusionEffect::RtStatusText();
-	if (!RtOn(s, "Enabled")) return { RtState::Off, "off", detail };
+	const std::string detail = AmbientLightEffect::RtStatusText();
+	if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode") != 2) return { RtState::Off, "off", detail };
+	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight"))
+		return { RtState::Blocked, "on (AOMode = 2), but Ambient light is off", detail };
 	if (!RtCore::Running()) return RtNotRunningLine(detail);
 	if (!RtAmbient::PassesWanted()) return { RtState::Blocked, "on, but the Vulkan passes are off ([Main.Main.Performance] NvrDxvkPasses)", detail };
-	const bool exterior = TheShaderManager->GameState.isExterior;
-	const bool aoRuns = TheSettingManager->GetMenuShaderEnabled("AmbientOcclusion") &&
-		RtOn(exterior ? "Shaders.AmbientOcclusion.Exteriors" : "Shaders.AmbientOcclusion.Interiors", "Enabled");
-	const bool alUses = TheSettingManager->GetMenuShaderEnabled("AmbientLight") && !RtComputeGIInWay();
-	if (!aoRuns && !alUses)
-		return { RtState::Blocked, std::string("on, but nothing uses it here: Ambient occlusion is off ") + (exterior ? "outdoors (Exteriors" : "indoors (Interiors") +
-			" Enabled) and Ambient light " + (RtComputeGIInWay() ? "has ComputeGI on" : "is off"), detail };
-	// UNOFFICIAL 2026-11-13: Ambient occlusion and Ambient light step aside while the path traced picture replaces the scene
 	if (RtPathTrace::Replacing())
 		return { RtState::Blocked, "not shown while path tracing is on: the path tracer shades corners itself. Switch path tracing off to see it", detail };
-	if (RtComputeGIInWay()) return { RtState::Blocked, "running, but Ambient light ignores it while its ComputeGI is on (only Ambient occlusion uses it)", detail };
-	// UNOFFICIAL 2026-11-13: Ambient light's D3D9 passes (NvrDxvkAmbientLight off, the default) take the traced occlusion only with OcclusionOnD3D9
-	if (alUses && !TheSettingManager->SettingsMain.Main.NvrDxvkAmbientLight && !RtOn(s, "OcclusionOnD3D9"))
-		return { RtState::Blocked, "traced, but Ambient light keeps its own screen occlusion (OcclusionOnD3D9 is off): only the bounce light uses the rays", detail };
 	return { RtState::Running, "running", detail };
 }
 
 static RtStatusLine RtGILine() {
-	const char* s = "Shaders.AmbientOcclusion.RT";
-	const std::string detail = AmbientOcclusionEffect::RtStatusText();
-	if (!RtOn(s, "GI")) return { RtState::Off, "off (GI)", detail };
+	const std::string detail = AmbientLightEffect::RtStatusText();
+	if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") != 4) return { RtState::Off, "off", detail };
+	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight"))
+		return { RtState::Blocked, "on (GIMode = 4), but Ambient light is off", detail };
 	if (!RtCore::Running()) return RtNotRunningLine(detail);
 	if (!RtAmbient::PassesWanted()) return { RtState::Blocked, "on, but the Vulkan passes are off ([Main.Main.Performance] NvrDxvkPasses)", detail };
-	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight")) return { RtState::Blocked, "on, but Ambient light is off: the bounce light is added there", detail };
-	if (RtComputeGIInWay()) return { RtState::Blocked, "on, but Ambient light's ComputeGI is on: it replaces the RT bounce light", detail };
-	if (RtPathTrace::Replacing())	// UNOFFICIAL 2026-11-13
+	if (RtPathTrace::Replacing())
 		return { RtState::Blocked, "not shown while path tracing is on: the path tracer has its own bounce light. Switch path tracing off to see it", detail };
-	return { RtState::Running, RtOn(s, "RadianceCache") ? "running (more than one bounce: RadianceCache)" : "running (one bounce)", detail };
+	return { RtState::Running, RtOn("Shaders.AmbientLight.Main", "RTMultiBounce") ? "running (multi-bounce radiance cache)" : "running (one bounce)", detail };
 }
 
 static RtStatusLine RtSkyLine() {
-	const std::string detail = AmbientOcclusionEffect::RtStatusText();
-	if (!RtOn("Shaders.AmbientOcclusion.Skylighting", "Enabled") || !RtOn("Shaders.AmbientOcclusion.RT", "Sky"))
+	const std::string detail = AmbientLightEffect::RtStatusText();
+	if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode") != 2)
 		return { RtState::Off, "off", detail };
-	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight") && !TheSettingManager->GetMenuShaderEnabled("AmbientOcclusion"))
-		return { RtState::Blocked, "on, but both Ambient light and Ambient occlusion are off", detail };
+	if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight"))
+		return { RtState::Blocked, "on (SkyMode = 2), but Ambient light is off", detail };
 	if (!TheShaderManager->GameState.isExterior)
 		return { RtState::Off, "indoors: sky occlusion runs outdoors only", detail };
 	if (!RtCore::Running()) return RtNotRunningLine(detail);
@@ -1300,15 +1259,13 @@ struct RtMasterKey { const char* Section; const char* Key; bool Default; };
 static const RtMasterKey kRtMasterKeys[] = {
 	{ "Shaders.ShadowsExteriors.RT", "Enabled", true },
 	{ "Shaders.ShadowsInteriors.RT", "Live", true },
-	{ "Shaders.AmbientOcclusion.RT", "Enabled", true },
-	{ "Shaders.AmbientOcclusion.RT", "Sky", false },
-	{ "Shaders.AmbientOcclusion.RT", "GI", false },
 	{ "Shaders.Reflections.RT", "Enabled", true },
 	{ "Main.Main.RayTracing", "PTRealtime", false },
 	{ "Main.Main.RayTracing", "ReferencePT", false },
 };
 static bool s_rtRemembered = false;
 static bool s_rtMemory[_countof(kRtMasterKeys)] = {};
+static bool s_rtAlAo = false, s_rtAlSky = false, s_rtAlGi = false;
 
 static bool RtAnyOn() {
 	for (const RtMasterKey& k : kRtMasterKeys) {
@@ -1316,13 +1273,20 @@ static bool RtAnyOn() {
 		if (!strcmp(k.Key, "Live") && !RtOn(k.Section, "Enabled")) continue;	// Live means nothing without the lamp shadows on
 		return true;
 	}
+	if (TheSettingManager->GetMenuShaderEnabled("AmbientLight")) {
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode") == 2) return true;
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode") == 2) return true;
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4) return true;
+	}
 	return false;
 }
 
 // 2026-11-25 (unsaved marks): one of the keys the switch writes is unsaved
 static bool RtMasterMarked() {
 	for (const RtMasterKey& k : kRtMasterKeys) if (UnsavedSettings::Key(k.Section, k.Key)) return true;
-	return false;
+	return UnsavedSettings::Key("Shaders.AmbientLight.Main", "AOMode") ||
+		UnsavedSettings::Key("Shaders.AmbientLight.Main", "SkyMode") ||
+		UnsavedSettings::Key("Shaders.AmbientLight.Main", "GIMode");
 }
 
 static void DrawRtMasterSwitch() {
@@ -1334,11 +1298,21 @@ static void DrawRtMasterSwitch() {
 				s_rtMemory[i] = RtOn(kRtMasterKeys[i].Section, kRtMasterKeys[i].Key);
 				TheSettingManager->SetSetting(kRtMasterKeys[i].Section, kRtMasterKeys[i].Key, false);
 			}
+			s_rtAlAo = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode") == 2;
+			s_rtAlSky = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode") == 2;
+			s_rtAlGi = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4;
+			if (s_rtAlAo) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "AOMode", 1);
+			if (s_rtAlSky) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "SkyMode", 1);
+			if (s_rtAlGi) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GIMode", 3);
 			s_rtRemembered = true;
 		}
-		else
+		else {
 			for (size_t i = 0; i < _countof(kRtMasterKeys); i++)
 				TheSettingManager->SetSetting(kRtMasterKeys[i].Section, kRtMasterKeys[i].Key, s_rtRemembered ? s_rtMemory[i] : kRtMasterKeys[i].Default);
+			if (s_rtRemembered ? s_rtAlAo : true) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "AOMode", 2);
+			if (s_rtRemembered && s_rtAlSky) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "SkyMode", 2);
+			if (s_rtRemembered && s_rtAlGi) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GIMode", 4);
+		}
 		TheSettingManager->LoadSettings();
 	}
 	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
@@ -1377,7 +1351,7 @@ static void DrawRtSpaceSwitches() {
 
 // One picker for the RT debug views: picking one sets that DebugView and clears the other three, so only one shows.
 struct RtDebugView { const char* Label; const char* Section; int Value; };
-static const char* const kRtDebugSections[] = { "Shaders.ShadowsExteriors.RT", "Shaders.ShadowsInteriors.RT", "Shaders.AmbientOcclusion.RT", "Shaders.Reflections.RT",
+static const char* const kRtDebugSections[] = { "Shaders.ShadowsExteriors.RT", "Shaders.ShadowsInteriors.RT", "Shaders.AmbientLight.Debug", "Shaders.Reflections.RT",
 	"Shaders.VolumetricLight.RT" };	// (2026-11-13: + the light shafts' A/B)
 static const RtDebugView kRtDebugViews[] = {
 	{ "Off (the normal picture)", nullptr, 0 },
@@ -1385,8 +1359,8 @@ static const RtDebugView kRtDebugViews[] = {
 	{ "Sun shadows: traced visibility (white lit, black blocked)", "Shaders.ShadowsExteriors.RT", 4 },
 	{ "Lamp shadows: traced vs cube maps (red / green where they differ)", "Shaders.ShadowsInteriors.RT", 1 },
 	{ "Lamp shadows: where the traced result is used", "Shaders.ShadowsInteriors.RT", 2 },
-	{ "Ambient occlusion: the traced visibility", "Shaders.AmbientOcclusion.RT", 1 },
-	{ "Bounce light alone (GI)", "Shaders.AmbientOcclusion.RT", 6 },
+	{ "Ambient occlusion: occlusion visibility", "Shaders.AmbientLight.Debug", 1 },
+	{ "Bounce light alone (GI)", "Shaders.AmbientLight.Debug", 2 },
 	{ "Reflections: where each reflection comes from", "Shaders.Reflections.RT", 1 },
 	{ "Reflections: ray hit distance", "Shaders.Reflections.RT", 2 },
 	{ "Reflections: ray tracing alone (screen trace off)", "Shaders.Reflections.RT", 3 },
@@ -1424,6 +1398,8 @@ static void DrawRtDebugPicker() {
 
 static void DrawRtSharedBlocksOnRtPage(const char* rtSection);	// 2026-11-09: below
 static bool RtSharedBlocksMarked(const char* rtSection);	// 2026-11-25 (unsaved marks): below, with them
+static void DrawIndirectLightingPickers();
+static const char* const kAoTabId = "@IndirectLighting";
 
 static void RenderRayTracingPage() {
 	PageTitle("Ray tracing", "Every ray-traced effect in one place. Needs the DXVK fork, NvrRtHelper.exe and a GPU with ray tracing.");
@@ -1448,6 +1424,12 @@ static void RenderRayTracingPage() {
 	DrawRtMasterSwitch();
 	if (DevOptionsShown()) DrawRtDebugPicker();
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
+
+	if (MenuWidgets::SubHeader("Ambient occlusion, sky & bounce light (Indirect Lighting)###rtsection_al", false)) {
+		DrawIndirectLightingPickers();
+		if (ImGui::Button("Open full Indirect Lighting tuning...##rt_jump_ao")) gMenu.page = kAoTabId;
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
+	}
 
 	// The five sections' own rows, each under its header, drawn as their pages draw them (the groups read the page shown)
 	const std::string page = gMenu.page;
@@ -1588,12 +1570,6 @@ static const VisualFolder kLampCommonFolder = { "Lamps and what casts shadows", 
 	{ { "Shaders.ShadowsInteriors.Main", nullptr, nullptr } } };
 static const VisualFolder kLampCapsuleFolder = { "People's lamp shadows (capsules)", "Soft lamp shadows of people from simple shapes round their bones, "
 	"on top of either.", { { "Shaders.ShadowsInteriors.Capsules", nullptr, nullptr } } };
-static const VisualFolder kAmbientLightFolder = { "Ambient light", "Reach, strength and the outline fixes of the all-in-one pass.",
-	{ { "@effect", "AmbientLight", "Ambient light" },
-	{ "Shaders.AmbientLight.Main", "-GridBounce, GridCellSize, GridSteps, GridSpread, GridScreenStrength, GridBlocking, GridWallMemory, GridLamps, GridFine, GridColour, "
-		"AlbedoBuffer, AlbedoFallbackCap, ComputeGI, ComputeGIStrength, ComputeGIThickness, ComputeGIThinOcclusion, ComputeGIQuality, ComputeGITest", nullptr } } };
-static const VisualFolder kGridFolder = { "Light grid bounce", "Sun and lamp light spread through a 3D grid round you (GridBounce above 0 turns it on). "
-	"Adds to any extra bounce light.", { { "Shaders.AmbientLight.Main", "@group:Light grid bounce", nullptr } } };
 static const VisualFolder kSsrFolder = { "Screen-space reflections", "Reach, steadiness, what shows where rays find nothing, and per-material reflections. "
 	"Used by both.", { { "Shaders.Reflections.Main", nullptr, nullptr } } };
 
@@ -1701,8 +1677,6 @@ static const RtSharedBlock kRtSharedBlocks[] = {
 	{ "Shaders.ShadowsExteriors.RT", &kSunContactFolder },
 	{ "Shaders.ShadowsInteriors.RT", &kLampCommonFolder },
 	{ "Shaders.ShadowsInteriors.RT", &kLampCapsuleFolder },
-	{ "Shaders.AmbientOcclusion.RT", &kAmbientLightFolder },
-	{ "Shaders.AmbientOcclusion.RT", &kGridFolder },
 	{ "Shaders.Reflections.RT", &kSsrFolder },
 	{ "Shaders.VolumetricLight.RT", &kShaftsSharedFolder },
 };
@@ -1762,9 +1736,7 @@ struct DebugViewKey { const char* Section; const char* Key; const char* Name; };
 static const DebugViewKey kDebugViews[] = {
 	{ "Main.Main.RayTracing", "PTDebugView", "Path tracing" },
 	{ "Main.Main.ReducedQuality", "SunLayersDebug", "Sun layers" },
-	{ "Shaders.AmbientOcclusion.Skylighting", "DebugView", "Skylighting" },
-	{ "Shaders.AmbientOcclusion.RT", "DebugView", "Ray-traced ambient occlusion" },
-	{ "Shaders.AmbientLight.Main", "DebugView", "Ambient light" },
+	{ "Shaders.AmbientLight.Debug", "DebugView", "Ambient light" },
 	{ "Shaders.Flashlight.Deferred", "DebugView", "Flashlight" },
 	{ "Shaders.Grass.GPUGrass", "DebugView", "GPU grass" },
 	{ "Shaders.Grass.Interaction", "Debug", "Grass interaction" },
@@ -1917,8 +1889,6 @@ static void RenderHidingNotes() {
 		lines.push_back({ "A debug view is on (" + views + "): it replaces or tints the normal picture.", "Turn debug views off", reset });
 	for (const ConflictRule& r : kConflictRules) {
 		if (!r.Applies || !r.Applies()) continue;	// (the always-on ones are warnings for the moment of switching, not hiders)
-		// When AmbientLight and AmbientOcclusion/BounceLight are both on, the AmbientOcclusion/BounceLight rules already offer to turn the unused one off; don't emit a second contradictory button for AmbientLight
-		if (!strcmp(r.Section, "Shaders.AmbientLight.Status") && !strcmp(r.Key, "Enabled")) continue;
 		const bool boolean = !strcmp(r.Value, "true");
 		const bool at = boolean ? SettingOn(r.Section, r.Key) : TheSettingManager->GetSettingI(r.Section, r.Key) == atoi(r.Value);
 		if (!at) continue;
@@ -1954,9 +1924,7 @@ static void RenderHidingNotes() {
 }
 
 // ---- Unified Ambient Occlusion & Bounce Light page -----------------------------------------------------------------------
-// One clean place to pick your AO, Sky Occlusion, and Bounce Light (GI) modes without colliding effects. Writes canonical
-// TOML keys underneath so existing presets and user configs remain 100% compatible.
-static const char* const kAoTabId = "@IndirectLighting";
+// One clean pure-Vulkan AmbientLight pass with 3 orthogonal mode pickers (AO, Sky, GI), a single Quality preset, and 23 settings total.
 static const char* const kQuickTabId = "@QuickSettings";
 
 static void SetShaderEnabled(const char* shader, bool wantOn) {
@@ -1965,187 +1933,124 @@ static void SetShaderEnabled(const char* shader, bool wantOn) {
 }
 
 static int DetectAoMode() {
-	const bool al = EffectOn("AmbientLight");
-	const bool ao = EffectOn("AmbientOcclusion");
-	if (!al && !ao) return 0;
-	const bool rtOn = RtOn("Shaders.AmbientOcclusion.RT", "Enabled");
-	const bool rtAoActive = rtOn && (!al || RtOn("Shaders.AmbientOcclusion.RT", "OcclusionOnD3D9") ||
-		TheSettingManager->SettingsMain.Main.NvrDxvkAmbientLight) && !(al && RtComputeGIInWay());
-	if (rtAoActive) return 4;
-	if (al) return 1;
-	if (RtOn("Shaders.AmbientOcclusion.GTAO", "Enabled")) return 2;
-	return 3;
+	if (!EffectOn("AmbientLight")) return 0;
+	const int m = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode");
+	return m < 0 ? 0 : (m > 2 ? 2 : m);
 }
 
 static int DetectSkyOcclusionMode() {
-	if (!RtOn("Shaders.AmbientOcclusion.Skylighting", "Enabled")) return 0;
-	if (RtOn("Shaders.AmbientOcclusion.RT", "Sky")) return 2;
-	return 1;
+	if (!EffectOn("AmbientLight")) return 0;
+	const int m = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode");
+	return m < 0 ? 0 : (m > 2 ? 2 : m);
 }
 
 static int DetectBounceLightMode() {
-	const bool al = EffectOn("AmbientLight");
-	if (al && RtOn("Shaders.AmbientLight.Main", "ComputeGI")) return 1;
-	if (al && RtOn("Shaders.AmbientOcclusion.RT", "GI")) return 2;
-	if (al && (SettingF("Shaders.AmbientLight.Main", "GridBounce") > 0.0f || SettingF("Shaders.AmbientLight.Main", "GridLamps") > 0.0f)) return 3;
-	if (!al && EffectOn("BounceLight")) return 4;
-	return 0;
+	if (!EffectOn("AmbientLight")) return 0;
+	const int m = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode");
+	return m < 0 ? 0 : (m > 4 ? 4 : m);
 }
 
 static const char* const kAoModeNames[] = {
 	"Off",
-	"Ambient Light (all-in-one, recommended)",
-	"Standalone GTAO (screen-space)",
-	"Standalone Legacy AO (HBAO)",
-	"Ray-traced AO (RTX + DXVK)"
+	"GTAO + Multi-Bounce + Bent Normals (Raster, recommended)",
+	"Ray-traced AO (RTX)"
 };
 static const char* const kSkyModeNames[] = {
 	"Off",
-	"Top-down sky map (fast)",
-	"Ray-traced sky occlusion (RTX + DXVK)"
+	"HeightMap Skylighting (Raster, fast)",
+	"Ray-traced sky occlusion (RTX)"
 };
 static const char* const kBounceModeNames[] = {
 	"Off",
-	"Screen-space GI (ComputeGI, needs DXVK fork)",
-	"Ray-traced GI (RTX + DXVK)",
-	"3D Light Grid (sun + lamp grid)",
-	"Standalone BounceLight (legacy)"
+	"SSGI (Screen-space bounce)",
+	"LightGrid (3D world sun & lamp bounce)",
+	"Hybrid (SSGI + LightGrid, recommended)",
+	"Ray-traced GI (RTX)"
+};
+static const char* const kAlQualityNames[] = {
+	"Performance",
+	"Balanced (recommended)",
+	"High"
 };
 
-// 2026-11-26 (unsaved marks): the three pickers write into each other's settings (AO's Ambient Light hosts the bounce light): one group
 static int IndirectModes() { return DetectAoMode() | DetectSkyOcclusionMode() << 4 | DetectBounceLightMode() << 8; }
 
 static void DrawIndirectLightingPickers() {
 	const int aoMode = DetectAoMode();
 	const int skyMode = DetectSkyOcclusionMode();
 	const int giMode = DetectBounceLightMode();
+	const int qualRaw = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "Quality");
+	const int qual = qualRaw < 0 ? 0 : (qualRaw > 2 ? 2 : qualRaw);
 
 	// 1. Ambient Occlusion mode
 	ImGui::PushID("ao_mode");
-	const float w1 = MenuWidgets::RowBegin("Ambient occlusion", MenuWidgets::ResetSlotWidth(), ModeMarked("ao", DetectAoMode));	// 2026-11-25 (unsaved marks)
+	const float w1 = MenuWidgets::RowBegin("Ambient occlusion", MenuWidgets::ResetSlotWidth(), ModeMarked("ao", DetectAoMode));
 	ImGui::SetNextItemWidth(w1);
-	const int pickedAo = NamePicker("##aomode", kAoModeNames[aoMode], kAoModeNames, 5, aoMode);
+	const int pickedAo = NamePicker("##aomode", kAoModeNames[aoMode], kAoModeNames, 3, aoMode);
 	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
-		WrappedTooltip("Controls corner and crevice shading.\n\n"
-			"Ambient Light: fast all-in-one GTAO pass that also hosts ComputeGI, Light Grid, and RT GI.\n"
-			"Standalone GTAO / Legacy AO: separate AmbientOcclusion effect (disables AmbientLight).\n"
-			"Ray-traced AO: traced occlusion with zero screen-edge halos (requires RTX + DXVK fork).");
+		WrappedTooltip("Controls corner, crevice, and contact shading.\n\n"
+			"GTAO + Multi-Bounce + Bent Normals: fast pure-Vulkan raster AO with Jimenez colored multi-bounce and bent-normal sky alignment.\n"
+			"Ray-traced AO: hardware ray-traced occlusion with zero screen-edge falloff (requires RTX).");
 	ImGui::PopID();
 	if (pickedAo >= 0 && pickedAo != aoMode) {
-		PickerWrites writes("il", IndirectModes);	// 2026-11-26 (unsaved marks)
-		if (pickedAo == 0) {
-			SetShaderEnabled("AmbientLight", false);
-			SetShaderEnabled("AmbientOcclusion", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Enabled", false);
-		}
-		else if (pickedAo == 1) {
-			SetShaderEnabled("AmbientLight", true);
-			SetShaderEnabled("AmbientOcclusion", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Enabled", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "OcclusionOnD3D9", true);
-		}
-		else if (pickedAo == 2 || pickedAo == 3) {
-			SetShaderEnabled("AmbientLight", false);
-			SetShaderEnabled("AmbientOcclusion", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.Exteriors", "Enabled", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.Interiors", "Enabled", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.GTAO", "Enabled", pickedAo == 2);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Enabled", false);
-		}
-		else if (pickedAo == 4) {
-			SetShaderEnabled("AmbientLight", true);
-			SetShaderEnabled("AmbientOcclusion", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Enabled", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "OcclusionOnD3D9", true);
-		}
+		PickerWrites writes("il", IndirectModes);
+		if (pickedAo > 0) SetShaderEnabled("AmbientLight", true);
+		TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "AOMode", pickedAo);
 		TheSettingManager->LoadSettings();
 	}
 
 	// 2. Sky Occlusion mode
 	ImGui::PushID("sky_mode");
-	const float w2 = MenuWidgets::RowBegin("Sky occlusion", MenuWidgets::ResetSlotWidth(), ModeMarked("sky", DetectSkyOcclusionMode));	// 2026-11-25 (unsaved marks)
+	const float w2 = MenuWidgets::RowBegin("Sky occlusion", MenuWidgets::ResetSlotWidth(), ModeMarked("sky", DetectSkyOcclusionMode));
 	ImGui::SetNextItemWidth(w2);
 	const int pickedSky = NamePicker("##skymode", kSkyModeNames[skyMode], kSkyModeNames, 3, skyMode);
 	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
 		WrappedTooltip("Outdoors, darkens ambient sky light under porches, roofs, bridges and overhangs.\n"
-			"Top-down sky map is fast and works on every GPU. Ray-traced sky occlusion uses rays for exact multi-story cover.");
+			"HeightMap Skylighting is fast and works on every GPU. Ray-traced sky occlusion traces exact multi-story cover (RTX).");
 	ImGui::PopID();
 	if (pickedSky >= 0 && pickedSky != skyMode) {
-		PickerWrites writes("il", IndirectModes);	// 2026-11-26 (unsaved marks)
-		if (pickedSky == 0) {
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.Skylighting", "Enabled", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Sky", false);
-		}
-		else if (pickedSky == 1) {
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.Skylighting", "Enabled", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Sky", false);
-			if (!EffectOn("AmbientLight") && !EffectOn("AmbientOcclusion")) SetShaderEnabled("AmbientLight", true);
-		}
-		else if (pickedSky == 2) {
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.Skylighting", "Enabled", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "Sky", true);
-			if (!EffectOn("AmbientLight") && !EffectOn("AmbientOcclusion")) SetShaderEnabled("AmbientLight", true);
-		}
+		PickerWrites writes("il", IndirectModes);
+		if (pickedSky > 0) SetShaderEnabled("AmbientLight", true);
+		TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "SkyMode", pickedSky);
 		TheSettingManager->LoadSettings();
 	}
 
 	// 3. Bounce Light (GI) mode
 	ImGui::PushID("gi_mode");
-	const float w3 = MenuWidgets::RowBegin("Bounce light (GI)", MenuWidgets::ResetSlotWidth(), ModeMarked("gi", DetectBounceLightMode));	// 2026-11-25 (unsaved marks)
+	const float w3 = MenuWidgets::RowBegin("Bounce light (GI)", MenuWidgets::ResetSlotWidth(), ModeMarked("gi", DetectBounceLightMode));
 	ImGui::SetNextItemWidth(w3);
 	const int pickedGi = NamePicker("##gimode", kBounceModeNames[giMode], kBounceModeNames, 5, giMode);
 	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
 		WrappedTooltip("Indirect light bouncing off lit surfaces onto nearby ones.\n\n"
-			"Screen-space GI (ComputeGI): fast screen-space bounce light on the DXVK fork.\n"
-			"Ray-traced GI: off-screen accurate bounce light and glowing signs (RTX + DXVK fork).\n"
-			"3D Light Grid: soft sun and lamp bounce spread through a 3D grid around you.\n"
-			"Standalone BounceLight: legacy separate effect (disables AmbientLight).");
+			"SSGI: screen-space bounce light with colored inter-reflection.\n"
+			"LightGrid: 3D world-space sun and lamp bounce grid (stable off-screen).\n"
+			"Hybrid: combines SSGI near-field bounce with LightGrid room/sun fill (recommended).\n"
+			"Ray-traced GI: hardware ray-traced bounce light and glowing signs (RTX).");
 	ImGui::PopID();
 	if (pickedGi >= 0 && pickedGi != giMode) {
-		PickerWrites writes("il", IndirectModes);	// 2026-11-26 (unsaved marks)
-		if (pickedGi == 0) {
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "GI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GridBounce", 0.0f);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GridLamps", 0.0f);
-			SetShaderEnabled("BounceLight", false);
-		}
-		else if (pickedGi == 1) {
-			SetShaderEnabled("AmbientLight", true);
-			SetShaderEnabled("BounceLight", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", true);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "GI", false);
-		}
-		else if (pickedGi == 2) {
-			SetShaderEnabled("AmbientLight", true);
-			SetShaderEnabled("BounceLight", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "GI", true);
-		}
-		else if (pickedGi == 3) {
-			SetShaderEnabled("AmbientLight", true);
-			SetShaderEnabled("BounceLight", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "GI", false);
-			if (SettingF("Shaders.AmbientLight.Main", "GridBounce") <= 0.0f)
-				TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GridBounce", 0.7f);
-			if (SettingF("Shaders.AmbientLight.Main", "GridLamps") <= 0.0f)
-				TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GridLamps", 0.5f);
-		}
-		else if (pickedGi == 4) {
-			SetShaderEnabled("AmbientLight", false);
-			TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "ComputeGI", false);
-			TheSettingManager->SetSetting("Shaders.AmbientOcclusion.RT", "GI", false);
-			SetShaderEnabled("BounceLight", true);
-		}
+		PickerWrites writes("il", IndirectModes);
+		if (pickedGi > 0) SetShaderEnabled("AmbientLight", true);
+		TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GIMode", pickedGi);
+		TheSettingManager->LoadSettings();
+	}
+
+	// 4. Unified Quality preset
+	ImGui::PushID("al_quality");
+	const float w4 = MenuWidgets::RowBegin("Quality preset", MenuWidgets::ResetSlotWidth(), UnsavedSettings::Key("Shaders.AmbientLight.Main", "Quality"));
+	ImGui::SetNextItemWidth(w4);
+	const int pickedQ = NamePicker("##alqual", kAlQualityNames[qual], kAlQualityNames, 3, qual);
+	if (ImGui::IsItemHovered() || MenuWidgets::RowLabelHovered())
+		WrappedTooltip("Scales sample counts, temporal/spatial filtering, and LightGrid/RT ray budgets across AO, Sky, and GI.");
+	ImGui::PopID();
+	if (pickedQ >= 0 && pickedQ != qual) {
+		TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "Quality", pickedQ);
 		TheSettingManager->LoadSettings();
 	}
 }
 
 static void RenderIndirectLightingPage() {
 	PageTitle("Ambient occlusion & bounce light",
-		"Choose one mode for corner shading (AO), sky occlusion under roofs, and bounce light (GI). All modes write standard settings underneath.");
+		"Unified pure-Vulkan indirect lighting: pick AO, exterior sky occlusion, and bounce light (GI) modes independently.");
 
 	if (RtPathTrace::Replacing()) {
 		ImGui::PushTextWrapPos(0.0f);
@@ -2161,62 +2066,35 @@ static void RenderIndirectLightingPage() {
 	const int skyMode = DetectSkyOcclusionMode();
 	const int giMode = DetectBounceLightMode();
 
-	// Live status hints when requirements are missing
-	if (giMode == 1 && !DxvkCompute::Available()) {
+	if (!DxvkCompute::Available()) {
 		ImGui::PushTextWrapPos(0.0f);
-		ImGui::TextColored(kRestartOrange, "Screen-space GI (ComputeGI) needs the DXVK fork's d3d9.dll (not loaded in this session).");
+		ImGui::TextColored(kRestartOrange, "Unified AmbientLight requires the DXVK fork's d3d9.dll (not loaded in this session).");
 		ImGui::PopTextWrapPos();
 	}
-	if ((aoMode == 4 || skyMode == 2 || giMode == 2) && !RtCore::Running()) {
+	if ((aoMode == 2 || skyMode == 2 || giMode == 4) && !RtCore::Running()) {
 		DrawRtStatusLine("Ray tracing", RtCoreLine());
 	}
-	if (giMode == 2) DrawRtStatusLine("RT Bounce", RtGILine());
+	if (giMode == 4) DrawRtStatusLine("RT Bounce", RtGILine());
 	if (skyMode == 2) DrawRtStatusLine("RT Sky", RtSkyLine());
-	if (aoMode == 4) DrawRtStatusLine("RT AO", RtAOLine());
+	if (aoMode == 2) DrawRtStatusLine("RT AO", RtAOLine());
 
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	ImGui::Separator();
 
-	// Active tuning blocks in 2 columns when wide enough (zero dead space)
 	const int cols = ImGui::GetContentRegionAvail().x > ImGui::GetFontSize() * 55.0f ? 2 : 1;
 	if (ImGui::BeginTable("##il_tuning", cols, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_PadOuterX)) {
 		ImGui::TableNextColumn();
-		if (aoMode == 1 && MenuWidgets::SubHeader("Ambient occlusion tuning (Ambient Light)###il_ao_al", true)) {
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DrawDistance, DarkestOcclusion, BrightnessFade", nullptr }, false);
+		if (aoMode > 0 && MenuWidgets::SubHeader(aoMode == 2 ? "Ambient occlusion tuning (Ray-traced)###il_ao" : "Ambient occlusion tuning (GTAO)###il_ao", true)) {
+			DrawVisualItem({ "Shaders.AmbientLight.AO", aoMode == 1 ? nullptr : "Strength, Radius, Darkest, DrawDistance", nullptr }, false);
 		}
-		else if ((aoMode == 2 || aoMode == 3) && MenuWidgets::SubHeader("Ambient occlusion tuning (Standalone)###il_ao_sa", true)) {
-			DrawVisualItem({ "Shaders.AmbientOcclusion.Exteriors", "Enabled, StrengthMultiplier, Range, ClampStrength, LumThreshold", "Outdoors" }, true);
-			DrawVisualItem({ "Shaders.AmbientOcclusion.Interiors", "Enabled, StrengthMultiplier, Range, ClampStrength, LumThreshold", "Indoors" }, true);
-			if (aoMode == 2) DrawVisualItem({ "Shaders.AmbientOcclusion.GTAO", "Enabled, MaxRadius", "GTAO" }, true);
-		}
-		else if (aoMode == 4 && MenuWidgets::SubHeader("Ambient occlusion tuning (Ray-traced)###il_ao_rt", true)) {
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "RayCount, Distance, OcclusionOnD3D9", nullptr }, false);
-			if (EffectOn("AmbientLight"))
-				DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DarkestOcclusion, BrightnessFade", "Strength & darkness" }, true);
-			else if (EffectOn("AmbientOcclusion")) {
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Exteriors", "StrengthMultiplier, ClampStrength, LumThreshold", "Outdoors" }, true);
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Interiors", "StrengthMultiplier, ClampStrength, LumThreshold", "Indoors" }, true);
-			}
-		}
-
-		if (skyMode > 0 && MenuWidgets::SubHeader("Sky occlusion tuning###il_sky", true)) {
-			DrawVisualItem({ "Shaders.AmbientOcclusion.Skylighting", "Strength, Distance, Reflections", nullptr }, false);
-			if (skyMode == 2) DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "SkyRays, SkyDistance", "Ray-traced sky" }, true);
+		if (skyMode > 0 && MenuWidgets::SubHeader(skyMode == 2 ? "Sky occlusion tuning (Ray-traced)###il_sky" : "Sky occlusion tuning (HeightMap)###il_sky", true)) {
+			DrawVisualItem({ "Shaders.AmbientLight.Sky", nullptr, nullptr }, false);
 		}
 
 		ImGui::TableNextColumn();
-		if (giMode == 1 && MenuWidgets::SubHeader("Bounce light tuning (ComputeGI)###il_gi_ssgi", true)) {
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "ComputeGIStrength, ComputeGIQuality, ComputeGIThickness, ComputeGIThinOcclusion", nullptr }, false);
-		}
-		else if (giMode == 2 && MenuWidgets::SubHeader("Bounce light tuning (Ray-traced GI)###il_gi_rt", true)) {
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "SunGI, RoomGI, AmbientReplace, AmbientFloor, AmbientReplaceInterior, AmbientFloorInterior", "Ambient replacement" }, false);
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "GIStrength, GIDistance, GISky, SkyMissSH, GIAmbient, RadianceCache, CacheExteriors, GIStrengthNight, GIStrengthInterior, GlowGI, GlowDirect", "Ray-traced bounce" }, true);
-		}
-		else if (giMode == 3 && MenuWidgets::SubHeader("Bounce light tuning (3D Light Grid)###il_gi_grid", true)) {
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "GridBounce, GridLamps, GridSpread, GridColour", nullptr }, false);
-		}
-		else if (giMode == 4 && MenuWidgets::SubHeader("Bounce light tuning (Standalone)###il_gi_sa", true)) {
-			DrawVisualItem({ "Shaders.BounceLight.Main", "Strength, Radius, BlurRadius, QuarterResolution, Temporal", nullptr }, false);
+		if (giMode > 0 && MenuWidgets::SubHeader("Bounce light (GI) tuning###il_gi", true)) {
+			if (giMode == 4) DrawVisualItem({ "Shaders.AmbientLight.Main", "RTMultiBounce", nullptr }, false);
+			DrawVisualItem({ "Shaders.AmbientLight.GI", nullptr, nullptr }, false);
 		}
 		else if (giMode == 0) {
 			ImGui::TextDisabled("Bounce light is currently off. Pick a Bounce light (GI) mode above to tune it.");
@@ -2225,7 +2103,7 @@ static void RenderIndirectLightingPage() {
 	}
 
 	ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
-	ImGui::TextDisabled("Tip: Turn on Advanced (top right) to access every fine-tuning parameter in AmbientLight / AmbientOcclusion / BounceLight.");
+	ImGui::TextDisabled("Unified pure-Vulkan AmbientLight: 23 settings total across Main, AO, Sky, and GI.");
 }
 
 // ---- Dedicated Deferred Renderer & Unified Debug Views pages --------------------------------------------------------------
@@ -2347,10 +2225,7 @@ static void RenderDebugSettingsPage() {
 		{ "Main.Main.ReducedQuality", "SunLayersDebug", "Sun layers (SunLayersDebug)", DbgKind::IntZero },
 	};
 	static const DbgItem kDbgLighting[] = {
-		{ "Shaders.AmbientLight.Main", "DebugView", "Ambient light (DebugView)", DbgKind::IntZero },
-		{ "Shaders.AmbientLight.Main", "DebugGIExposure", "Ambient light GI exposure (DebugGIExposure)", DbgKind::FloatOne },
-		{ "Shaders.AmbientOcclusion.Skylighting", "DebugView", "Skylighting (DebugView)", DbgKind::IntZero },
-		{ "Shaders.AmbientOcclusion.RT", "DebugView", "RT AO / GI (DebugView)", DbgKind::IntZero },
+		{ "Shaders.AmbientLight.Debug", "DebugView", "Ambient light (DebugView)", DbgKind::IntZero },
 		{ "Shaders.Flashlight.Deferred", "DebugView", "Flashlight (DebugView)", DbgKind::IntZero },
 		{ "Shaders.LocalExposure.Main", "DebugView", "Local exposure (DebugView)", DbgKind::IntZero },
 		{ "Shaders.DustMotes.Main", "DebugView", "Dust motes (DebugView)", DbgKind::IntZero },
@@ -2926,14 +2801,14 @@ static void RenderCatLighting() {
 
 	// Competing mode pickers across the top
 	if (MenuWidgets::SubHeader("Ambient occlusion, sky occlusion & bounce light###cat_il_modes", true,
-			ModeMarked("ao", DetectAoMode) || ModeMarked("sky", DetectSkyOcclusionMode) || ModeMarked("gi", DetectBounceLightMode))) {	// 2026-11-25 (unsaved marks)
+			ModeMarked("ao", DetectAoMode) || ModeMarked("sky", DetectSkyOcclusionMode) || ModeMarked("gi", DetectBounceLightMode))) {
 		DrawIndirectLightingPickers();
 		const int aoMode = DetectAoMode(), skyMode = DetectSkyOcclusionMode(), giMode = DetectBounceLightMode();
-		if (giMode == 1 && !DxvkCompute::Available())
-			ImGui::TextColored(kRestartOrange, "Screen-space GI (ComputeGI) needs the DXVK fork's d3d9.dll (not loaded in this session).");
-		if (giMode == 2) DrawRtStatusLine("RT Bounce", RtGILine());
+		if (!DxvkCompute::Available())
+			ImGui::TextColored(kRestartOrange, "Unified AmbientLight requires the DXVK fork's d3d9.dll (not loaded in this session).");
+		if (giMode == 4) DrawRtStatusLine("RT Bounce", RtGILine());
 		if (skyMode == 2) DrawRtStatusLine("RT Sky", RtSkyLine());
-		if (aoMode == 4) DrawRtStatusLine("RT AO", RtAOLine());
+		if (aoMode == 2) DrawRtStatusLine("RT AO", RtAOLine());
 		if (ImGui::Button("Open full AO & Bounce Light tuning...##cat_jump_ao")) gMenu.page = kAoTabId;
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
 	}
@@ -2943,60 +2818,27 @@ static void RenderCatLighting() {
 		// Active AO & GI quick tuning
 		const int aoMode = DetectAoMode(), skyMode = DetectSkyOcclusionMode(), giMode = DetectBounceLightMode();
 		s_inCategoryPage = true;
-		if (aoMode == 1) {
+		if (aoMode > 0) {
 			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ambient Light tuning", 1.08f);
+			MenuWidgets::Title(aoMode == 2 ? "Ray-traced Ambient Occlusion" : "Ambient Occlusion (GTAO)", 1.08f);
 			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DrawDistance, DarkestOcclusion, BrightnessFade", nullptr }, false);
-			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
-		}
-		else if (aoMode == 2 || aoMode == 3) {
-			DrawSimpleEffectCard("AmbientOcclusion", "Ambient occlusion", { "Exteriors", "Interiors", "GTAO" });
-		}
-		else if (aoMode == 4) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ray-traced Ambient Occlusion", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "RayCount, Distance", nullptr }, false);
-			if (EffectOn("AmbientLight"))
-				DrawVisualItem({ "Shaders.AmbientLight.Main", "OcclusionStrength, DarkestOcclusion, BrightnessFade", nullptr }, false);
-			else if (EffectOn("AmbientOcclusion")) {
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Exteriors", "ClampStrength, LumThreshold", "Outdoors" }, false);
-				DrawVisualItem({ "Shaders.AmbientOcclusion.Interiors", "ClampStrength, LumThreshold", "Indoors" }, false);
-			}
+			DrawVisualItem({ "Shaders.AmbientLight.AO", aoMode == 1 ? "Strength, Radius, Darkest, MultiBounce" : "Strength, Radius, Darkest", nullptr }, false);
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
 		if (skyMode > 0) {
 			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
 			MenuWidgets::Title("Sky occlusion (under roofs)", 1.08f);
 			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientOcclusion.Skylighting", "Strength, Distance, Reflections", nullptr }, false);
+			DrawVisualItem({ "Shaders.AmbientLight.Sky", "Strength, Distance, DarkenReflections", nullptr }, false);
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
 		}
-		if (giMode == 1) {
+		if (giMode > 0) {
 			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Screen-space bounce light (ComputeGI)", 1.08f);
+			MenuWidgets::Title(giMode == 4 ? "Ray-traced bounce light (GI)" : "Bounce light (GI)", 1.08f);
 			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "ComputeGIStrength, ComputeGIQuality", nullptr }, false);
+			if (giMode == 4) DrawVisualItem({ "Shaders.AmbientLight.Main", "RTMultiBounce", nullptr }, false);
+			DrawVisualItem({ "Shaders.AmbientLight.GI", "StrengthExterior, StrengthNight, StrengthInterior, Distance, GlowStrength", nullptr }, false);
 			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
-		}
-		else if (giMode == 2) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("Ray-traced bounce light (GI)", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "SunGI, RoomGI, AmbientReplace, AmbientFloor", nullptr }, false);
-			DrawVisualItem({ "Shaders.AmbientOcclusion.RT", "GIStrength, GIDistance, GISky, SkyMissSH, RadianceCache, GIStrengthInterior, GlowGI", nullptr }, false);
-			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
-		}
-		else if (giMode == 3) {
-			ImGui::PushStyleColor(ImGuiCol_Text, MenuSkin::Heading(0.25f));
-			MenuWidgets::Title("3D Light Grid bounce", 1.08f);
-			ImGui::PopStyleColor(); ImGui::Separator();
-			DrawVisualItem({ "Shaders.AmbientLight.Main", "GridBounce, GridLamps", nullptr }, false);
-			ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.9f));
-		}
-		else if (giMode == 4) {
-			DrawSimpleEffectCard("BounceLight", "Bounce light", { "Main" });
 		}
 		s_inCategoryPage = false;
 

@@ -43,7 +43,6 @@
 #include "BloodFluid.h"
 #include "StormLightning.h"
 #include "../effects/Reflections/Reflections.h"
-#include "../effects/AmbientOcclusion/AmbientOcclusion.h"
 #include "../effects/AmbientLight/AmbientLight.h"
 #include "../effects/VolumetricFog/VolumetricFog.h"
 #include "../effects/VolumetricClouds/VolumetricClouds.h"

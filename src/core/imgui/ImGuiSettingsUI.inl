@@ -151,11 +151,9 @@ struct PickerWrites {
 
 static const char* const kScopeAllEffects = "Main.Main.Misc:RenderEffects";
 static const char* const kScopeMaxQuality = "Main.Main.Quality:MaxQuality";
-static const char* const kScopeAoMode = "@AmbientLight, @AmbientOcclusion, Shaders.AmbientOcclusion.RT:Enabled, Shaders.AmbientOcclusion.RT:OcclusionOnD3D9, "
-	"Shaders.AmbientOcclusion.GTAO:Enabled";
-static const char* const kScopeSkyMode = "Shaders.AmbientOcclusion.Skylighting:Enabled, Shaders.AmbientOcclusion.RT:Sky";
-static const char* const kScopeGiMode = "@AmbientLight, @BounceLight, Shaders.AmbientLight.Main:ComputeGI, Shaders.AmbientOcclusion.RT:GI, "
-	"Shaders.AmbientLight.Main:GridBounce, Shaders.AmbientLight.Main:GridLamps";
+static const char* const kScopeAoMode = "@AmbientLight, Shaders.AmbientLight.Main:AOMode";
+static const char* const kScopeSkyMode = "@AmbientLight, Shaders.AmbientLight.Main:SkyMode";
+static const char* const kScopeGiMode = "@AmbientLight, Shaders.AmbientLight.Main:GIMode";
 static const char* const kScopeAaMode = "Main.Main.ReducedQuality:FXAA, @SMAA, @TAA, Shaders.TAA.FSR:Enabled, Shaders.TAA.DLSS:Enabled";
 
 // Kept in the file for old setups but read by nothing (the code that read them is commented out): drawn greyed, not hidden.
@@ -202,7 +200,6 @@ static const RestartSetting kRestartSettings[] = {
 	{ "Shaders.ShadowsInteriors.Forward",     "TexelFilter",        RestartRule::Changed },	// POINT_SHADOW_TEXEL (deep/lampedge)
 	{ "Shaders.ShadowsInteriors.RT",          "Enabled",            RestartRule::Changed },	// POINT_SHADOW_RT (RtLampShadows.h); Live is live
 	{ "Shaders.ShadowsInteriors.Main",        "ShadowCubeMapSize",  RestartRule::Changed },	// cube maps made at start (ShadowManager)
-	{ "Shaders.AmbientLight.Main",           "LowScaleFullRes",    RestartRule::Changed },	// UNOFFICIAL 2026-11-01: buffers made at start (AmbientLight.cpp EnsureBuffers)
 	{ "Shaders.ShadowsInteriors.Atlas",       "NearCubeSize",       RestartRule::Changed },	// UNOFFICIAL 2026-11-01: cube slots 0-7 made at start (ShadowsExterior.cpp)
 	{ "Shaders.PBR.Main",                     "LampReachSkip",      RestartRule::Changed },
 	{ "Shaders.PBR.Main",                     "UnlitShadowSkip",    RestartRule::Changed },
@@ -471,10 +468,11 @@ static const char* InactiveReason(const char* section, const char* key) {
 	}
 	if (sec == "Shaders.ShadowsInteriors.Main" && is({ "ContactLength", "ContactThickness", "ContactDistance" }) && NumericSetting(section, "ContactShadows") <= 0.0f)
 		return "Only used when ContactShadows is above 0.";
-	// UNOFFICIAL 2026-10-19 Reflections GridFallback (ReflectionsEffect::GridStep): reads Ambient Light's light grid, made only while it runs with GridBounce.
+	// Reflections GridFallback reads AmbientLight's 3D LightGrid, active when GIMode is LightGrid (2) or Hybrid (3).
 	if (sec == "Shaders.Reflections.Main" && is({ "GridFallback", "GridBrightness" }) &&
-		(NumericSetting("Shaders.AmbientLight.Status", "Enabled") == 0.0f || NumericSetting("Shaders.AmbientLight.Main", "GridBounce") <= 0.0f))
-		return "Only used while Ambient Light is on with GridBounce above 0 (Ambient Light > Main): it reads the light grid that makes.";
+		(NumericSetting("Shaders.AmbientLight.Status", "Enabled") == 0.0f ||
+			(NumericSetting("Shaders.AmbientLight.Main", "GIMode") != 2.0f && NumericSetting("Shaders.AmbientLight.Main", "GIMode") != 3.0f)))
+		return "Only used while Ambient Light is on with GIMode set to LightGrid (2) or Hybrid (3).";
 	if (sec == "Shaders.Reflections.Main" && is({ "GridBrightness" }) && NumericSetting(section, "GridFallback") == 0.0f)
 		return "Only used with GridFallback on.";
 	// UNOFFICIAL 2026-10-20 MaterialAware (core/ReflMaterial.h): the material comes from the _rmaos maps.
@@ -535,8 +533,8 @@ static const char* InactiveReason(const char* section, const char* key) {
 
 	// DXVK fork required (native D3D9 / stock DXVK ignores these)
 	if (!DxvkCompute::Available()) {
-		if ((sec == "Shaders.AmbientLight.Main" && is({ "ComputeGI", "ComputeGIStrength", "ComputeGIThickness", "ComputeGIThinOcclusion", "ComputeGIQuality" })) ||
-			(sec == "Main.Main.Performance" && is({ "NvrDxvkPasses", "NvrDxvkClouds", "NvrDxvkDisplacement", "NvrDxvkAmbientLight" })) ||
+		if (sec.rfind("Shaders.AmbientLight.", 0) == 0 ||
+			(sec == "Main.Main.Performance" && is({ "NvrDxvkPasses", "NvrDxvkClouds", "NvrDxvkDisplacement" })) ||
 			sec == "Shaders.Terrain.Displacement" || sec == "Shaders.POM.Displacement")
 			return "Needs the DXVK fork's d3d9.dll: not active on standard D3D9 or stock DXVK.";
 	}
@@ -581,13 +579,19 @@ static const char* InactiveReason(const char* section, const char* key) {
 	if (sec == "Shaders.Skin.SSS" && !is({ "Kernel" }) && NumericSetting(section, "Kernel") == 0.0f)
 		return "Only used when Skin > SSS Kernel is non-zero (experimental SSS kernel).";
 
-	// AmbientLight replaces standalone AmbientOcclusion and BounceLight (Skylighting still runs!)
-	if (TheSettingManager->GetMenuShaderEnabled("AmbientLight")) {
-		if (sec == "Shaders.AmbientOcclusion.Exteriors" || sec == "Shaders.AmbientOcclusion.Interiors" || sec == "Shaders.AmbientOcclusion.GTAO")
-			return "Replaced while Ambient Light is on: Ambient Light does corner shading itself. Switch modes on Lighting > Ambient occlusion & bounce light.";
-		if (sec == "Shaders.BounceLight.Main")
-			return "Replaced while Ambient Light is on: Ambient Light handles bounce light. Switch modes on Lighting > Ambient occlusion & bounce light.";
+	// AmbientLight mode-specific gating
+	if (sec == "Shaders.AmbientLight.AO") {
+		const int aoMode = (int)NumericSetting("Shaders.AmbientLight.Main", "AOMode");
+		if (aoMode == 0) return "Only used when AOMode is not Off (AmbientLight > Main).";
+		if (aoMode != 1 && is({ "NormalSmoothing", "MultiBounce" }))
+			return "Only used in Raster GTAO mode (AOMode = 1).";
 	}
+	if (sec == "Shaders.AmbientLight.Sky" && (int)NumericSetting("Shaders.AmbientLight.Main", "SkyMode") == 0)
+		return "Only used when SkyMode is not Off (AmbientLight > Main).";
+	if (sec == "Shaders.AmbientLight.GI" && (int)NumericSetting("Shaders.AmbientLight.Main", "GIMode") == 0)
+		return "Only used when GIMode is not Off (AmbientLight > Main).";
+	if (sec == "Shaders.AmbientLight.Main" && is({ "RTMultiBounce" }) && (int)NumericSetting("Shaders.AmbientLight.Main", "GIMode") != 4)
+		return "Only used in Ray-Traced GI mode (GIMode = 4).";
 
 	// Shadow Darkness / Contrast rules
 	if (sec == "Shaders.ShadowsExteriors.Main" && is({ "Darkness" }) && NumericSetting(section, "ForwardShadows") != 0.0f)
@@ -1173,26 +1177,16 @@ struct ConflictRule {
 static bool SettingOn(const char* section, const char* key) { return TheSettingManager->GetSettingI(section, key) != 0; }
 static bool EffectOn(const char* name) { return TheSettingManager->GetMenuShaderEnabled(name); }
 static bool AnyRtOn() {
+	const bool alRt = EffectOn("AmbientLight") && (
+		TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode") == 2 ||
+		TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode") == 2 ||
+		TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4);
 	return SettingOn("Shaders.ShadowsExteriors.RT", "Enabled") || SettingOn("Shaders.ShadowsInteriors.RT", "Enabled") ||
-		SettingOn("Shaders.AmbientOcclusion.RT", "Enabled") || SettingOn("Shaders.AmbientOcclusion.RT", "GI") ||
-		(SettingOn("Shaders.AmbientOcclusion.Skylighting", "Enabled") && SettingOn("Shaders.AmbientOcclusion.RT", "Sky")) ||
-		SettingOn("Shaders.Reflections.RT", "Enabled");
+		alRt || SettingOn("Shaders.Reflections.RT", "Enabled");
 }
 static bool CloudsCastShadows() { return EffectOn("VolumetricClouds") && TheSettingManager->GetSettingF("Shaders.VolumetricClouds.Main", "Shadows") > 0.0f; }
 
 static const ConflictRule kConflictRules[] = {
-	{ "Shaders.AmbientLight.Main", "ComputeGI", "true",
-		[]() { return SettingOn("Shaders.AmbientOcclusion.RT", "GI"); },
-		"Screen-space bounce light replaces your ray-traced bounce light: the ray-traced one does nothing while this is on." },
-	{ "Shaders.AmbientOcclusion.RT", "GI", "true",
-		[]() { return EffectOn("AmbientLight") && SettingOn("Shaders.AmbientLight.Main", "ComputeGI"); },
-		"Screen-space bounce light (on the Ambient light page) is on and replaces this: ray-traced bounce light does nothing until you turn that off." },
-	{ "Shaders.AmbientOcclusion.Status", "Enabled", "true", []() { return EffectOn("AmbientLight"); },
-		"Ambient light already does ambient occlusion and switches this effect off while it runs: this does nothing unless Ambient light is off." },
-	{ "Shaders.BounceLight.Status", "Enabled", "true", []() { return EffectOn("AmbientLight"); },
-		"Ambient light already does bounce light and switches this effect off while it runs: this does nothing unless Ambient light is off." },
-	{ "Shaders.AmbientLight.Status", "Enabled", "true", []() { return EffectOn("AmbientOcclusion") || EffectOn("BounceLight"); },
-		"Ambient light does ambient occlusion and bounce light itself: the separate Ambient occlusion and Bounce light effects switch off while it runs." },
 	{ "Main.Main.RayTracing", "PTRealtime", "true", []() { return !SettingOn("Main.Main.RayTracing", "PTRealtime"); },	// (2026-11-11: only when it turns ON: the preset choice writes it with every pick)
 		"Path tracing lights the whole picture itself: Ambient light, ambient occlusion and specular highlights switch off, and the path "
 		"tracer's own settings are overridden. It also turns on Grass (near you, up to 1000 units, with See-through meshes on) and "
@@ -1327,21 +1321,6 @@ static const SimpleRow kSimpleRows[] = {
 		"Sharp: hard edges, the cheapest. Soft: lamps have a size, so edges blur with distance (a little grain that the anti-aliasing smooths). "
 		"Soft, less grainy: four rays per lamp (more expensive)." },
 	{ "Shaders.ShadowsInteriors.RT", "Exteriors", "Also outdoors at night", nullptr, "Street lamps outdoors at night cast traced shadows too. Takes effect after a restart." },
-	// Ambient occlusion and bounce light
-	{ "Shaders.AmbientOcclusion.RT", "Enabled", "Ray-traced ambient occlusion", nullptr, "Soft shadows in corners and under objects, worked out with rays instead of from the screen: no halos, nothing vanishes at the screen edge." },
-	{ "Shaders.AmbientOcclusion.RT", "GI", "Ray-traced bounce light", nullptr, "Light bounces off lit surfaces onto nearby ones, tinted by their colour. Turn off Screen-space bounce light, or it replaces this." },
-	{ "Shaders.AmbientOcclusion.RT", nullptr, "Bounce light quality",
-		"Low: GIReuse=8 GISpatial=0 RadianceCache=false CacheExteriors=false | Medium: GIReuse=8 GISpatial=2 RadianceCache=false CacheExteriors=false | "
-		"High: GIReuse=8 GISpatial=2 RadianceCache=true CacheExteriors=false | Ultra: GIReuse=8 GISpatial=2 RadianceCache=true CacheExteriors=true",
-		"Low: one bounce of light. Medium: less grain. High: light also bounces more than once indoors. Ultra: more than once outdoors too "
-		"(expensive)." },
-	{ "Shaders.AmbientOcclusion.RT", "GIStrength", "Bounce light strength", nullptr, "How much bounced light is added. Higher looks more vivid, less realistic." },
-	{ "Shaders.AmbientOcclusion.RT", "GIStrengthNight", "Bounce light strength at night", nullptr, "Outdoors at night, this replaces Bounce light strength. It blends in over dusk and dawn. -1 uses the daytime value." },
-	{ "Shaders.AmbientOcclusion.RT", "GIStrengthInterior", "Bounce light strength indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
-	{ "Shaders.AmbientOcclusion.RT", "GIClampInterior", "Brightest single bounce indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
-	{ "Shaders.AmbientOcclusion.RT", "GIDistanceInterior", "Bounce light reach indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
-	{ "Shaders.AmbientOcclusion.RT", "GlowGIInterior", "Light from glowing surfaces indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
-	{ "Shaders.AmbientOcclusion.RT", "GlowDirectInterior", "Direct light from glowing objects indoors", nullptr, "Indoors, this replaces the setting of the same name without Interior. -1 uses that setting indoors too." },
 	// Reflections
 	{ "Shaders.Reflections.RT", "Enabled", "Ray-traced reflections", nullptr, "Rays fill in what normal reflections miss: things off screen or hidden behind something. Needs Reflections on." },
 	{ "Shaders.Reflections.RT", nullptr, "RT ray roughness cutoff",
@@ -1406,41 +1385,39 @@ static const SimpleRow kSimpleRows[] = {
 		"roughly doubles the frame rate. A preset does not change your anti-aliasing or any other setting. "
 		"Custom means your settings match none of the three (for example path tracing switched on by its own switch above)." },
 	// AmbientLight (Main)
-	{ "Shaders.AmbientLight.Main", "OcclusionStrength", "Corner shading strength", nullptr, "How dark creases, corners and the ground under things get." },
-	{ "Shaders.AmbientLight.Main", "Radius", "Corner shading reach", nullptr, "How far the corner shading and bounce light reach." },
-	{ "Shaders.AmbientLight.Main", "GridBounce", "Sun bounce light strength", nullptr, "Soft bounce light from the sun in daylight, spread by a 3D light grid round you. Experimental." },
-	{ "Shaders.AmbientLight.Main", "GridLamps", "Lamp bounce light (indoors, night)", nullptr, "Lamps and fires light the room softly, with light pooling and spreading round them. Indoors and at night." },
-	{ "Shaders.AmbientLight.Main", "ComputeGI", "Screen-space bounce light", nullptr, "Light bounces off what is on screen onto nearby surfaces. Replaces ray-traced bounce light when on. Needs the DXVK fork." },
-	{ "Shaders.AmbientLight.Main", "ComputeGIStrength", "Screen-space bounce light strength", nullptr, "How strong the screen-space bounce light is. Needs the DXVK fork." },
-	{ "Shaders.AmbientLight.Main", nullptr, "Screen-space bounce light quality",
-		"Low: ComputeGIQuality=0 | Medium: ComputeGIQuality=1 | High: ComputeGIQuality=2",
-		"More detail in the shading and bounce light: smoother and steadier, but costs more." },
-	// AmbientOcclusion (Exteriors)
-	{ "Shaders.AmbientOcclusion.Exteriors", "Enabled", "Corner shading outdoors", nullptr, "Darkens corners and creases outdoors for more depth." },
-	{ "Shaders.AmbientOcclusion.Exteriors", "StrengthMultiplier", "Corner shading strength", nullptr, "How dark corners and creases get." },
-	{ "Shaders.AmbientOcclusion.Exteriors", "Range", "Shading reach (larger is softer)", nullptr, "Larger gives wider, softer shading; smaller gives sharper detail in creases." },
-	{ "Shaders.AmbientOcclusion.Exteriors", "ClampStrength", "Darkest shading allowed", nullptr, "Limits how dark the shading may get. Lower values allow near black." },
-	// AmbientOcclusion (Interiors)
-	{ "Shaders.AmbientOcclusion.Interiors", "Enabled", "Corner shading indoors", nullptr, "Darkens corners and creases indoors for more depth." },
-	{ "Shaders.AmbientOcclusion.Interiors", "StrengthMultiplier", "Corner shading strength", nullptr, "How dark corners and creases get." },
-	{ "Shaders.AmbientOcclusion.Interiors", "Range", "Shading reach (larger is softer)", nullptr, "Larger gives wider, softer shading; smaller gives sharper detail in creases." },
-	{ "Shaders.AmbientOcclusion.Interiors", "ClampStrength", "Darkest shading allowed", nullptr, "Limits how dark the shading may get. Lower values allow near black." },
-	// AmbientOcclusion (GTAO)
-	{ "Shaders.AmbientOcclusion.GTAO", "Enabled", "Better corner shading (GTAO)", nullptr, "A more accurate version of the corner shading: no grey flat ground and no halos round objects." },
-	{ "Shaders.AmbientOcclusion.GTAO", "MaxRadius", "Longest reach (pixels)", nullptr, "The widest area on screen the shading looks at. Larger reaches further but costs more." },
-	// AmbientOcclusion (Skylighting)
-	{ "Shaders.AmbientOcclusion.Skylighting", "Enabled", "Darker under roofs and overhangs", nullptr, "Outdoors, removes sky light under roofs, porches, bridges and cliffs so they look properly shaded." },
-	{ "Shaders.AmbientOcclusion.Skylighting", "Strength", "Strength", nullptr, "How much light is taken away under cover." },
-	{ "Shaders.AmbientOcclusion.Skylighting", "Distance", "How far to look for cover", nullptr, "How far the light travels. Larger reaches further." },
-	{ "Shaders.AmbientOcclusion.Skylighting", "Reflections", "Also darken sky reflections under cover", nullptr, "Wet floors and puddles under cover stop mirroring a bright sky." },
-	// BounceLight (Main)
-	{ "Shaders.BounceLight.Main", "Strength", "Bounce light strength", nullptr, "How much light bounces from lit surfaces onto nearby ones." },
-	{ "Shaders.BounceLight.Main", "Radius", "Bounce light reach", nullptr, "How far the bounce light reaches." },
-	{ "Shaders.BounceLight.Main", "BlurRadius", "Softness", nullptr, "Smooths out grain. Higher is softer." },
-	{ "Shaders.BounceLight.Main", nullptr, "Quality",
-		"Faster: QuarterResolution=true | Sharper: QuarterResolution=false",
-		"Faster works the bounce out on a quarter of the pixels (no visible difference for most people). Sharper uses half of them and costs a little more." },
-	{ "Shaders.BounceLight.Main", "Temporal", "Steadier light (less grain)", nullptr, "Keeps light from the last frame to reduce grain and flicker. Can trail slightly when turning." },
+	{ "Shaders.AmbientLight.Main", nullptr, "Ambient occlusion mode",
+		"Off: AOMode=0 | GTAO + Multi-Bounce (Raster): AOMode=1 | Ray-traced AO (RTX): AOMode=2",
+		"Corner and contact shading mode. Raster GTAO includes Jimenez multi-bounce colored AO and bent normals." },
+	{ "Shaders.AmbientLight.Main", nullptr, "Sky occlusion mode",
+		"Off: SkyMode=0 | HeightMap (Raster): SkyMode=1 | Ray-traced Sky (RTX): SkyMode=2",
+		"Outdoors, darkens sky ambient under porches, overhangs, bridges, and roofs." },
+	{ "Shaders.AmbientLight.Main", nullptr, "Bounce light (GI) mode",
+		"Off: GIMode=0 | SSGI: GIMode=1 | LightGrid: GIMode=2 | Hybrid (SSGI + LightGrid): GIMode=3 | Ray-traced GI (RTX): GIMode=4",
+		"Indirect bounce light mode. Hybrid combines near-field screen-space GI with a 3D world-space sun and lamp grid." },
+	{ "Shaders.AmbientLight.Main", nullptr, "Quality",
+		"Performance: Quality=0 | Balanced: Quality=1 | High: Quality=2",
+		"Scales sample counts, spatial/temporal filtering, and LightGrid/RT ray budgets." },
+	{ "Shaders.AmbientLight.Main", "RTMultiBounce", "RT multi-bounce radiance cache", nullptr, "Enables the world-space multi-bounce radiance cache when using Ray-traced GI (GIMode = 4)." },
+	// AmbientLight (AO)
+	{ "Shaders.AmbientLight.AO", "Strength", "Corner shading strength", nullptr, "How dark creases, corners, and contact shadows get." },
+	{ "Shaders.AmbientLight.AO", "Radius", "Corner shading reach", nullptr, "Reach of ambient occlusion in world units (~70 = 1 m)." },
+	{ "Shaders.AmbientLight.AO", "Darkest", "Darkest shading floor", nullptr, "Lowest brightness floor occlusion may darken a pixel to." },
+	{ "Shaders.AmbientLight.AO", "DrawDistance", "Draw distance", nullptr, "Distance from the camera where occlusion and GI fade out." },
+	{ "Shaders.AmbientLight.AO", "NormalSmoothing", "Low-poly normal smoothing", nullptr, "Half-res normal smoothing radius to soften faceted rock edges (0 = off)." },
+	{ "Shaders.AmbientLight.AO", "MultiBounce", "Multi-bounce colored AO & bent normals", nullptr, "Jimenez multi-bounce colored AO (stops bright surfaces going muddy grey) and bent-normal sky alignment." },
+	// AmbientLight (Sky)
+	{ "Shaders.AmbientLight.Sky", "Strength", "Under-roof darkening strength", nullptr, "How dark porches, roofs, bridges, and alcoves get outdoors." },
+	{ "Shaders.AmbientLight.Sky", "Distance", "Cover reach", nullptr, "How far from the camera exterior sky occlusion extends." },
+	{ "Shaders.AmbientLight.Sky", "DarkenReflections", "Darken sky reflections under cover", nullptr, "Wet floors and puddles under overhangs stop mirroring bright open sky." },
+	// AmbientLight (GI)
+	{ "Shaders.AmbientLight.GI", "StrengthExterior", "Bounce strength (day)", nullptr, "Exterior bounce light intensity during daytime." },
+	{ "Shaders.AmbientLight.GI", "StrengthNight", "Bounce strength (night)", nullptr, "Exterior bounce light intensity at night." },
+	{ "Shaders.AmbientLight.GI", "StrengthInterior", "Bounce strength (indoors)", nullptr, "Interior bounce light intensity from lamps, glow, and screen bounce." },
+	{ "Shaders.AmbientLight.GI", "Distance", "Bounce reach", nullptr, "Reach of 3D LightGrid span and ray-traced GI rays." },
+	{ "Shaders.AmbientLight.GI", "AmbientReplaceExterior", "Replace flat ambient (outdoors)", nullptr, "0 = purely additive GI; higher values replace flat exterior sky ambient with real GI." },
+	{ "Shaders.AmbientLight.GI", "AmbientReplaceInterior", "Replace flat ambient (indoors)", nullptr, "0 = purely additive GI; higher values replace flat interior cell ambient with real GI." },
+	{ "Shaders.AmbientLight.GI", "AmbientFloor", "Minimum flat ambient", nullptr, "Minimum ambient floor kept when AmbientReplace is above 0." },
+	{ "Shaders.AmbientLight.GI", "GlowStrength", "Glowing surface bounce", nullptr, "How strongly neon signs, screens, and glowing surfaces bounce light onto nearby walls." },
 	// Specular (Exterior)
 	{ "Shaders.Specular.Exterior", "SunStrength", "Sun highlight strength", nullptr, "How bright the sun glint is on surfaces. Strongest when looking towards the sun." },
 	{ "Shaders.Specular.Exterior", "Roughness", "Highlight softness", nullptr, "Lower gives small bright highlights and clear reflections; higher gives a broad faint sheen." },

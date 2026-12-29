@@ -74,22 +74,12 @@ public:
 	void	UpdateSettings();
 	bool	ShouldRender();
 
-	// The bounce light's full-resolution step and this effect's in one pass (technique SpecularBounce), for frames where
-	// nothing renders between them. bounce: BounceLight's low-resolution result; data, layout: its constants. Returns
-	// false, leaving the image untouched, if it could not.
-	bool	CanTakeBounce();
-	bool	RenderWithBounce(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface,
-		IDirect3DTexture9* bounce, const D3DXVECTOR4& data, const D3DXVECTOR4& layout);
-
-	// UNOFFICIAL 2026-10-25 (NVR DXVK): the passes as Vulkan passes (Compute\Specular*.spv, from src\hlsl\NewVegas\Compute): techniques
-	// 1 (SpecularPrep) and 2 (SpecularLow) draw into the effect's own quarter-resolution targets, technique 0 adds to the frame through
-	// the chain; SpecularBounce is ExtRenderBounce (RenderWithBounce). False: nothing drawn, the D3D9 technique runs.
+	// Pure-Vulkan Specular passes (Compute\Specular*.spv): techniques 1 (SpecularPrep) and 2 (SpecularLow)
+	// draw into quarter-resolution targets; technique 0 adds to the frame through the chain.
 	bool	ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) override;
-	bool	ExtRenderBounce(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface,
-		IDirect3DBaseTexture9* bounce, const D3DXVECTOR4& data, const D3DXVECTOR4& layout);
 
 private:
-	ExtPass					extPrep, extLight, extAdd, extBounce;
+	ExtPass					extPrep, extLight, extAdd;
 	ExtUniformBuffer		extUniforms;
 	// What BindExtras set for the light step (null where it bound none) and the NVR_SpecularExtra values.
 	IDirect3DBaseTexture9*	extraSkyVisibility = nullptr;

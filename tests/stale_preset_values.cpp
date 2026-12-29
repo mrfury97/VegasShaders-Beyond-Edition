@@ -21,10 +21,10 @@ int main() {
 	// an old default of a fix: passed over
 	Expect("Shaders.ShadowsInteriors.Main", "LightPoints", 10.0f, Verdict::PassOver);
 	Expect("Shaders.ShadowsInteriors.Main", "DrawDistance", 2800.0f, Verdict::PassOver);
-	Expect("Shaders.AmbientLight.Main", "AlbedoBuffer", 0.0f, Verdict::PassOver);
+	Expect("Shaders.PBR.Metal", "PolishedRoughness", 0.65f, Verdict::PassOver);
 	Expect("Shaders.Exposure.Main", "LightAdaptSpeed", 50.0f, Verdict::PassOver);
-	Expect("Shaders.AmbientOcclusion.RT", "GIOffscreen", 0.1f, Verdict::PassOver);
-	Expect("Shaders.AmbientOcclusion.RT", "GIOffscreen", (float)0.1, Verdict::PassOver);	// a double from a script, narrowed
+	Expect("Shaders.Reflections.RT", "WeaponRoughness", 0.3f, Verdict::PassOver);
+	Expect("Shaders.Reflections.RT", "WeaponRoughness", (float)0.3, Verdict::PassOver);	// a double from a script, narrowed
 	Expect("shaders.smaa.status", "enabled", 1.0f, Verdict::PassOver);	// case does not matter (as the settings lookup)
 	Expect("Main.Main.Misc", "FlashDetect", 1.0f, Verdict::PassOver);
 	Expect("Shaders.VolumetricLight.Main", "NightStrength", 0.45f, Verdict::PassOver);	// no single new key
@@ -32,10 +32,10 @@ int main() {
 	Expect("Shaders.PBR.Linear", "LinearScene", 0.0f, Verdict::Set);
 	Expect("Shaders.ShadowsInteriors.Main", "LightPoints", 16.0f, Verdict::Set);
 	Expect("Shaders.ShadowsInteriors.Main", "DrawDistance", 4000.0f, Verdict::Set);
-	Expect("Shaders.AmbientLight.Main", "AlbedoBuffer", 1.0f, Verdict::Set);
+	Expect("Shaders.PBR.Metal", "PolishedRoughness", 0.5f, Verdict::Set);
 	Expect("Shaders.Exposure.Main", "LightAdaptSpeed", 0.5f, Verdict::Set);
 	Expect("Shaders.SMAA.Status", "Enabled", 0.0f, Verdict::Set);
-	Expect("Shaders.AmbientOcclusion.RT", "GIOffscreen", 0.12f, Verdict::Set);
+	Expect("Shaders.Reflections.RT", "WeaponRoughness", 0.25f, Verdict::Set);
 	// the look and the effect switches: always the preset's
 	Expect("Shaders.Tonemapping.Main", "Exposure", 1.5f, Verdict::Set);
 	Expect("Shaders.PBR.Main", "LightingScale", 0.725f, Verdict::Set);

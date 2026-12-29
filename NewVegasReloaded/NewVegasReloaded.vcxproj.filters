@@ -52,8 +52,8 @@
     <ClInclude Include="..\src\core\Device\Hook.h">
       <Filter>Core\Device</Filter>
     </ClInclude>
-    <ClInclude Include="..\src\effects\AmbientOcclusion\AmbientOcclusion.h">
-      <Filter>Effects</Filter>
+    <ClInclude Include="..\src\core\ReprojectionMath.h">
+      <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="..\src\effects\Animator.h">
       <Filter>Effects</Filter>
@@ -426,9 +426,6 @@
     <ClCompile Include="..\src\core\Device\Hook.cpp">
       <Filter>Core\Device</Filter>
     </ClCompile>
-    <ClCompile Include="..\src\effects\AmbientOcclusion\AmbientOcclusion.cpp">
-      <Filter>Effects</Filter>
-    </ClCompile>
     <ClCompile Include="..\src\effects\Animator.cpp">
       <Filter>Effects</Filter>
     </ClCompile>
@@ -439,6 +436,9 @@
       <Filter>Effects</Filter>
     </ClCompile>
     <ClCompile Include="..\src\effects\AmbientLight\AmbientLight.cpp">
+      <Filter>Effects</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\effects\AmbientLight\AmbientLightSkyRt.cpp">
       <Filter>Effects</Filter>
     </ClCompile>
     <ClCompile Include="..\src\effects\BloomLegacy\BloomLegacy.cpp">

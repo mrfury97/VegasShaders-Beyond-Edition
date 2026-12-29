@@ -175,109 +175,88 @@ namespace RtAmbient {
 	inline bool InteriorNow = false;	// UNOFFICIAL 2026-11-10: set by AmbientOcclusion's RT pass each frame; UpdateSettings applies the <Key>Interior values while true
 
 	inline void UpdateSettings() {
-		const char* s = "Shaders.AmbientOcclusion.RT";
-		Current.Enabled = TheSettingManager->GetSettingI(s, "Enabled") != 0;
-		Current.RayCount = std::clamp(TheSettingManager->GetSettingI(s, "RayCount"), 1, 16);
-		Current.Distance = std::clamp(TheSettingManager->GetSettingF(s, "Distance"), 8.0f, 1000.0f);
-		Current.Sky = TheSettingManager->GetSettingI(s, "Sky") != 0;
-		Current.SkyRays = TheSettingManager->GetSettingI(s, "SkyRays") <= 8 ? 8 : 16;
-		Current.SkyDistance = std::clamp(TheSettingManager->GetSettingF(s, "SkyDistance"), 64.0f, 8000.0f);
-		{	// UNOFFICIAL 2026-11-08 (alsky): on unless the toml says false
-			SettingManager::Configuration::ConfigNode node;
-			Current.SkyInsideFix = !TheSettingManager->Config.FillNode(&node, s, "SkyInsideFix") || node.BoolValue;
-			Current.GIAmbientUnits = !TheSettingManager->Config.FillNode(&node, s, "GIAmbientUnits") || node.BoolValue;	// UNOFFICIAL 2026-11-11 (sungi, F9)
-			Current.SkySoftEdges = !TheSettingManager->Config.FillNode(&node, s, "SkySoftEdges") || node.BoolValue;
-			Current.RtFarFade = !TheSettingManager->Config.FillNode(&node, s, "RtFarFade") || node.BoolValue;
-			// UNOFFICIAL 2026-11-12 (sungi p3): a missing key = the default (visibility on, 2 cascades, directional sky on)
-			Current.CacheVisibility = !TheSettingManager->Config.FillNode(&node, s, "CacheVisibility") || node.BoolValue;
-			Current.CacheCascades = TheSettingManager->Config.FillNode(&node, s, "CacheCascades") ? std::clamp((int)node.IntValue, 1, 2) : 2;
-			Current.SkyMissSH = !TheSettingManager->Config.FillNode(&node, s, "SkyMissSH") || node.BoolValue;
-		}
-		Current.DebugView = std::clamp(TheSettingManager->GetSettingI(s, "DebugView"), 0, 9);	// (9: UNOFFICIAL 2026-11-12)
-		Current.GI = TheSettingManager->GetSettingI(s, "GI") != 0;
-		Current.GIDistance = std::clamp(TheSettingManager->GetSettingF(s, "GIDistance"), 100.0f, 8000.0f);
-		Current.GIStrength = std::clamp(TheSettingManager->GetSettingF(s, "GIStrength"), 0.0f, 20.0f);	// UNOFFICIAL 2026-11-09: 20 (was 4); the menu clamps to the same [0-20] its description gives
-		Current.GIAmbient = std::clamp(TheSettingManager->GetSettingF(s, "GIAmbient"), 0.0f, 1.0f);
-		Current.GISky = std::clamp(TheSettingManager->GetSettingF(s, "GISky"), 0.0f, 1.0f);	// (0-1: 4 x GIStrength 4 blew the ground out white)	// UNOFFICIAL 2026-11-10 (gisky)
-		Current.GIOffscreen = std::clamp(TheSettingManager->GetSettingF(s, "GIOffscreen"), 0.0f, 1.0f);
-		Current.GIScreenLight = TheSettingManager->GetSettingI(s, "GIScreenLight") != 0;	// UNOFFICIAL 2026-11-03 (rtgi-cal)
-		Current.GIGameLamps = TheSettingManager->GetSettingI(s, "GIGameLamps") != 0;	// UNOFFICIAL 2026-11-03 (rtspec)
-		Current.GIClamp = std::clamp(TheSettingManager->GetSettingF(s, "GIClamp"), 0.05f, 4.0f);
-		{ const int i = TheSettingManager->GetSettingI(s, "Interleave"); Current.Interleave = i >= 4 ? 4 : i >= 2 ? 2 : 1; }
-		Current.Denoise = TheSettingManager->GetSettingI(s, "Denoise") != 0;
-		{ const int i = TheSettingManager->GetSettingI(s, "GIInterleave"); Current.GIInterleave = i >= 4 ? 4 : i >= 2 ? 2 : 1; }
-		{ const int i = TheSettingManager->GetSettingI(s, "AOAlpha"); Current.AOAlpha = i <= 0 ? 0 : i >= 2 ? 2 : 1; }
-		Current.DenoiseKernel = TheSettingManager->GetSettingI(s, "DenoiseKernel") >= 5 ? 5 : 3;
-		Current.GIReuse = std::clamp(TheSettingManager->GetSettingI(s, "GIReuse"), 0, 32);
-		Current.GISpatial = std::clamp(TheSettingManager->GetSettingI(s, "GISpatial"), 0, 4);
-		Current.GlowGI = std::clamp(TheSettingManager->GetSettingF(s, "GlowGI"), 0.0f, 4.0f);
-		Current.GlowDirect = std::clamp(TheSettingManager->GetSettingF(s, "GlowDirect"), 0.0f, 8.0f);
-		Current.RadianceCache = TheSettingManager->GetSettingI(s, "RadianceCache") != 0;
-		Current.CacheStrength = std::clamp(TheSettingManager->GetSettingF(s, "CacheStrength"), 0.0f, 2.0f);
-		Current.CacheCellSize = std::clamp(TheSettingManager->GetSettingF(s, "CacheCellSize"), 32.0f, 512.0f);
-		Current.CacheRays = std::clamp(TheSettingManager->GetSettingI(s, "CacheRays"), 1, 32);
-		Current.CacheFrames = std::clamp(TheSettingManager->GetSettingI(s, "CacheFrames"), 1, 32);
-		auto pow2 = [](int v) { int p = 1; while (p * 2 <= v && p < 32) p *= 2; return p; };	// (the cells split into whole 64-thread groups)
-		Current.CacheExteriors = TheSettingManager->GetSettingI(s, "CacheExteriors") != 0;
-		Current.CacheSpread = pow2(std::clamp(TheSettingManager->GetSettingI(s, "CacheSpread"), 1, 32));
-		Current.CacheRaysExterior = std::clamp(TheSettingManager->GetSettingI(s, "CacheRaysExterior"), 1, 32);
-		Current.CacheSpreadExterior = pow2(std::clamp(TheSettingManager->GetSettingI(s, "CacheSpreadExterior"), 1, 32));
-		Current.GIMovingHistory = std::clamp(TheSettingManager->GetSettingI(s, "GIMovingHistory"), 0, 16);
-		{	// UNOFFICIAL 2026-11-08 (rtgi-ghost): on / 3 unless the toml says otherwise
-			SettingManager::Configuration::ConfigNode node;
-			Current.GIReuseSpread = !TheSettingManager->Config.FillNode(&node, s, "GIReuseSpread") || node.BoolValue;
-			Current.GIReuseShuffle = !TheSettingManager->Config.FillNode(&node, s, "GIReuseShuffle") || node.BoolValue;
-			Current.GIDenoiseAntiLag = TheSettingManager->Config.FillNode(&node, s, "GIDenoiseAntiLag") ? std::clamp(node.FloatValue, 0.0f, 16.0f) : 3.0f;
-			Current.GIDenoiseAntiFirefly = !TheSettingManager->Config.FillNode(&node, s, "GIDenoiseAntiFirefly") || node.BoolValue;
-			Current.GIDenoiseFireflyK = TheSettingManager->Config.FillNode(&node, s, "GIDenoiseFireflyK") ? std::clamp(node.FloatValue, 0.0f, 64.0f) : 2.0f;
-			Current.GIDenoiseFireflySpread = TheSettingManager->Config.FillNode(&node, s, "GIDenoiseFireflySpread") ? std::clamp((int)node.IntValue, 0, 64) : 4;
-			Current.SampleLockFix = !TheSettingManager->Config.FillNode(&node, s, "SampleLockFix") || node.BoolValue;	// UNOFFICIAL 2026-11-09 (rtgi-lock)
-			Current.NormalGuard = !TheSettingManager->Config.FillNode(&node, s, "NormalGuard") || node.BoolValue;	// UNOFFICIAL 2026-11-09 (rt-review)
-			Current.GIStrengthNight = TheSettingManager->Config.FillNode(&node, s, "GIStrengthNight") ? std::clamp(node.FloatValue, -1.0f, 20.0f) : -1.0f;	// UNOFFICIAL 2026-11-10
-			Current.GISkyNight = TheSettingManager->Config.FillNode(&node, s, "GISkyNight") ? std::clamp(node.FloatValue, -1.0f, 1.0f) : -1.0f;
-			Current.LegacyTilt = TheSettingManager->Config.FillNode(&node, s, "LegacyTilt") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.0f;	// UNOFFICIAL 2026-11-10
-			if (InteriorNow) {
-				auto indoors = [&](const char* key, float& value, float lo, float hi) {
-					if (TheSettingManager->Config.FillNode(&node, s, key) && node.FloatValue >= 0.0f) value = std::clamp(node.FloatValue, lo, hi);
-				};
-				indoors("GIStrengthInterior", Current.GIStrength, 0.0f, 20.0f);
-				indoors("GIAmbientInterior", Current.GIAmbient, 0.0f, 1.0f);
-				indoors("GIClampInterior", Current.GIClamp, 0.05f, 4.0f);
-				indoors("GIDistanceInterior", Current.GIDistance, 100.0f, 8000.0f);
-				indoors("GlowGIInterior", Current.GlowGI, 0.0f, 4.0f);
-				indoors("GlowDirectInterior", Current.GlowDirect, 0.0f, 8.0f);
-				indoors("LegacyTiltInterior", Current.LegacyTilt, 0.0f, 1.0f);
-			}
-		}
-		{	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI: the one switch. Outdoors only: indoors every key is the user's own (SunGI changes no interior).
-			SettingManager::Configuration::ConfigNode node;
-			Current.SunGI = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "SunGI") && node.BoolValue;
-			Current.GIDenoiseSunGI = !TheSettingManager->Config.FillNode(&node, s, "GIDenoiseSunGI") || node.BoolValue;
-			// UNOFFICIAL 2026-11-12 (sungi nights): the keys as written (a missing key: -1 / 0 = nothing changes); what is in use: the helpers below
-			Current.GlowGINight = TheSettingManager->Config.FillNode(&node, s, "GlowGINight") ? std::clamp(node.FloatValue, -1.0f, 4.0f) : -1.0f;
-			Current.GIClampNight = TheSettingManager->Config.FillNode(&node, s, "GIClampNight") ? (node.FloatValue < 0.0f ? -1.0f : std::clamp(node.FloatValue, 0.05f, 4.0f)) : -1.0f;
-			Current.SkyMissNightAmbient = TheSettingManager->Config.FillNode(&node, s, "SkyMissNightAmbient") ? std::clamp(node.FloatValue, -1.0f, 1.0f) : -1.0f;
-			Current.GISunDuskFade = TheSettingManager->Config.FillNode(&node, s, "GISunDuskFade") ? std::clamp(node.FloatValue, -1.0f, 1.0f) : -1.0f;
-			Current.GILeafTransmission = TheSettingManager->Config.FillNode(&node, s, "GILeafTransmission") ? std::clamp(node.FloatValue, 0.0f, 0.9f) : 0.0f;
-			// UNOFFICIAL 2026-11-13 (rtgi-review)
-			Current.GIDenoiseTune = TheSettingManager->Config.FillNode(&node, s, "GIDenoiseTune") ? std::clamp((int)node.IntValue, 0, 2) : 2;
-			Current.GIGrassDenoise = TheSettingManager->Config.FillNode(&node, s, "GIGrassDenoise") ? std::clamp((int)node.IntValue, 0, 3) : 2;
-			Current.GISamplePoints = TheSettingManager->Config.FillNode(&node, s, "GISamplePoints") && node.BoolValue;
-			Current.GIScreenAmbientOut = TheSettingManager->Config.FillNode(&node, s, "GIScreenAmbientOut") && node.BoolValue;
-			Current.GIValidate = !TheSettingManager->Config.FillNode(&node, s, "GIValidate") || node.BoolValue;
-			if (Current.SunGI && !InteriorNow) Current.GI = Current.RadianceCache = Current.CacheExteriors = true;
-			// UNOFFICIAL 2026-12-27: Allow SunGI outdoors to honor the user's GIAmbient slider live (presets with
-			// GIAmbient = 0.0 stay unchanged; users can dial moderate ambient lift without losing SunGI contrast).
-			Current.RoomGI = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "RoomGI") && node.BoolValue;
-			Current.GIDenoiseRoomGI = !TheSettingManager->Config.FillNode(&node, s, "GIDenoiseRoomGI") || node.BoolValue;
-			Current.OcclusionOnD3D9 = !TheSettingManager->Config.FillNode(&node, s, "OcclusionOnD3D9") || node.BoolValue;	// UNOFFICIAL 2026-11-13
-			if (Current.RoomGI && InteriorNow) {
-				Current.GI = Current.RadianceCache = true;
-				Current.GIAmbient = 0.0f;
-				Current.RoomGIGlow = TheSettingManager->Config.FillNode(&node, s, "RoomGIGlow") ? std::clamp(node.FloatValue, 0.0f, 4.0f) : 1.0f;
-				if (Current.GlowGI <= 0.0f) Current.GlowGI = Current.RoomGIGlow;
-			}
-		}
+		const int aoMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode"), 0, 2);
+		const int skyMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode"), 0, 2);
+		const int giMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode"), 0, 4);
+		const int quality = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "Quality"), 0, 2);
+		const bool rtMultiBounce = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "RTMultiBounce") != 0;
+
+		Current.Enabled = (aoMode == 2);
+		Current.Sky = (skyMode == 2);
+		Current.GI = (giMode == 4);
+		Current.RayCount = quality >= 2 ? 2 : 1;
+		Current.Distance = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.AO", "Radius"), 10.0f, 1000.0f);
+		Current.SkyRays = quality == 0 ? 8 : 16;
+		Current.SkyDistance = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Sky", "Distance"), 500.0f, 8000.0f);
+		Current.SkyInsideFix = true;
+		Current.GIAmbientUnits = true;
+		Current.SkySoftEdges = true;
+		Current.RtFarFade = true;
+		Current.CacheVisibility = true;
+		Current.CacheCascades = 2;
+		Current.SkyMissSH = true;
+		Current.DebugView = 0;
+
+		const float giExt = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthExterior"), 0.0f, 20.0f);
+		const float giNight = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthNight"), 0.0f, 20.0f);
+		const float giInt = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthInterior"), 0.0f, 20.0f);
+		const float giDist = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "Distance"), 100.0f, 8000.0f);
+		const float glow = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "GlowStrength"), 0.0f, 10.0f);
+
+		Current.GIDistance = giDist;
+		Current.GIStrength = InteriorNow ? giInt : giExt;
+		Current.GIStrengthNight = giNight;
+		Current.GIAmbient = 0.0f;
+		Current.GISky = 0.0f;
+		Current.GISkyNight = -1.0f;
+		Current.GIOffscreen = 1.0f;
+		Current.GIScreenLight = false;
+		Current.GIGameLamps = true;
+		Current.GIClamp = 2.0f;
+		Current.Interleave = quality == 0 ? 2 : 1;
+		Current.GIInterleave = quality == 0 ? 2 : 1;
+		Current.Denoise = true;
+		Current.DenoiseKernel = quality >= 2 ? 5 : 3;
+		Current.AOAlpha = 1;
+		Current.GIReuse = 8;
+		Current.GISpatial = 1;
+		Current.GlowGI = (std::min)(glow, 4.0f);
+		Current.GlowDirect = (std::min)(glow * 0.5f, 4.0f);
+		Current.RadianceCache = rtMultiBounce;
+		Current.CacheStrength = 1.0f;
+		Current.CacheCellSize = 128.0f;
+		Current.CacheRays = quality >= 2 ? 8 : 4;
+		Current.CacheFrames = 16;
+		Current.CacheExteriors = rtMultiBounce;
+		Current.CacheSpread = 8;
+		Current.CacheRaysExterior = 4;
+		Current.CacheSpreadExterior = 8;
+		Current.GIMovingHistory = 4;
+		Current.GIReuseSpread = true;
+		Current.GIReuseShuffle = true;
+		Current.GIDenoiseAntiLag = 3.0f;
+		Current.GIDenoiseAntiFirefly = true;
+		Current.GIDenoiseFireflyK = 2.0f;
+		Current.GIDenoiseFireflySpread = 4;
+		Current.SampleLockFix = true;
+		Current.NormalGuard = true;
+		Current.LegacyTilt = 0.0f;
+		Current.GIDenoiseTune = 2;
+		Current.GIGrassDenoise = 2;
+		Current.GISamplePoints = false;
+		Current.GIScreenAmbientOut = false;
+		Current.GIValidate = true;
+		Current.SunGI = Current.GI && !InteriorNow;
+		Current.RoomGI = Current.GI && InteriorNow;
+		Current.GIDenoiseSunGI = true;
+		Current.GIDenoiseRoomGI = true;
+		Current.OcclusionOnD3D9 = true;
+		Current.RoomGIGlow = Current.GlowGI;
+		Current.GlowGINight = (std::min)(glow, 4.0f);
+		Current.GIClampNight = -1.0f;
+		Current.SkyMissNightAmbient = -1.0f;
+		Current.GISunDuskFade = -1.0f;
+		Current.GILeafTransmission = 0.35f;
 	}
 
 	inline constexpr int GILampsMax = 8;

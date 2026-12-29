@@ -2074,7 +2074,7 @@ namespace CapturedNormals {
 			bool forGI = false, beam = false;
 			if (GrassKey && !traced && AlbedoCompiledIn() && !GrassWriters.empty()) {
 				// (2026-11-15 RT master switches: the RT AO + GI keys count as off while RtCore::Gated; SunGI's switch keeps its own fallback rule)
-				forGI = SunGIWantsAlbedo || (!RtCore::Gated() && TheSettingManager->GetSettingI("Shaders.AmbientOcclusion.RT", "Enabled") != 0 && TheSettingManager->GetSettingI("Shaders.AmbientOcclusion.RT", "GI") != 0);
+				forGI = SunGIWantsAlbedo || (!RtCore::Gated() && TheSettingManager->GetSettingI("Shaders.AmbientLight.Status", "Enabled") != 0 && TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4);
 				if (forGI && GrassOwnBeam) { forGI = false; beam = true; GrassBeamFrames++; }
 			}
 			// UNOFFICIAL 2026-11-13 PTAlbedoCoverage ([Main.Main.RayTracing], a missing key: on; RtPathTrace.comp gAlbedoCover has the capture's

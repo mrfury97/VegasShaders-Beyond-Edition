@@ -108,7 +108,7 @@ public:
 		static const char* const kEligible[] = {
 			"BloomLegacy", "Coloring", "LUT", "Cinema", "DepthOfField", "Debug", "GodRays",
 			"ImageAdjust", "Lens", "SunGlare", "LowHF", "MotionBlur", "Precipitations",
-			"Sharpening", "BounceLight", "PointShadows2", "Specular", "Snow", "WaterLens",
+			"Sharpening", "PointShadows2", "Specular", "Snow", "WaterLens",
 			"HeatHaze", "Sandstorm", "VolumetricLight", "SkyDither", "Aurora", "Bodycam", "Dream",
 			"DitherBuster", "SMAA", "FXAA", "DustMotes"
 		};

@@ -4,14 +4,12 @@ One folder per effect: its C++, `README.md` (what it does, inputs, settings, pas
 
 | Effect | On by default | Doc | Shader files | Settings sections | C++ | Purpose |
 |---|---|---|---|---|---|---|
-| [AmbientLight](AmbientLight/) | true | - | 40 | 2 | AmbientLight.cpp, AmbientLight.h |  |
-| [AmbientOcclusion](AmbientOcclusion/) | false | yes | 18 | 7 | AmbientOcclusion.cpp, AmbientOcclusion.h | Ambient occlusion darkens the parts of the picture that a real surface would receive less skylight and bounce light on: inside corners and creases, the undersid |
+| [AmbientLight](AmbientLight/) | true | yes | 45 | 6 | AmbientLight.cpp, AmbientLight.h, AmbientLightSkyRt.cpp |  |
 | [Aurora](Aurora/) | false | yes | 5 | 2 | Aurora.cpp, Aurora.h |  |
 | [AvgLuma](AvgLuma/) | - | yes | 5 | 0 | AvgLuma.cpp, AvgLuma.h | AvgLuma measures how bright the picture is, and where the focus of the depth of field should sit, and keeps both smoothed over time. Its result is a single 1 x  |
 | [Bloom](Bloom/) | true | yes | 17 | 5 | Bloom.cpp, Bloom.h | Bloom is the soft glow that spreads out from bright light sources (lamps, neon, fire, the sun, bright sky) so they look like they are shining into the lens. It  |
 | [BloomLegacy](BloomLegacy/) | false | yes | 7 | 3 | BloomLegacy.cpp, BloomLegacy.h | An older, alternative bloom that works on the finished (tonemapped) picture rather than the HDR scene. Bright areas are pulled out, blurred in two directions, a |
 | [Bodycam](Bodycam/) | false | - | 5 | 4 | Bodycam.cpp, Bodycam.h, BodycamAudio.h |  |
-| [BounceLight](BounceLight/) | false | - | 10 | 2 | BounceLight.cpp, BounceLight.h, BounceLightMath.h |  |
 | [Cinema](Cinema/) | true | yes | 3 | 2 | Cinema.cpp, Cinema.h | Cinema gives the picture a film look. It adds black letterbox bars at the top and bottom of the screen for a wide aspect ratio, a faint lens colour split (red a |
 | [Coloring](Coloring/) | false | yes | 3 | 2 | Coloring.cpp, Coloring.h | Coloring is the colour grade of the picture: the overall look of a place (saturation, contrast, gamma, a bleach-bypass style overlay, colour curves and a split  |
 | [CombineDepth](CombineDepth/) | - | yes | 3 | 0 | CombineDepth.cpp, CombineDepth.h | CombineDepth makes the picture's depth buffer that almost every Vegas Shaders effect reads. The game's own depth (the world, and the first-person weapon and han |
@@ -55,11 +53,11 @@ One folder per effect: its C++, `README.md` (what it does, inputs, settings, pas
 | [SkyView](SkyView/) | - | - | 7 | 0 | SkyView.cpp, SkyView.h |  |
 | [Snow](Snow/) | false | yes | 6 | 2 | Snow.cpp, Snow.h | While it snows outdoors, the picture gets drifting snowflakes laid over the whole view. Flakes are drawn in layers at increasing distance from the camera, so ne |
 | [SnowAccumulation](SnowAccumulation/) | false | yes | 3 | 2 | SnowAccumulation.cpp, SnowAccumulation.h | While it snows outdoors, snow builds up on the ground, on the tops of rocks, walls and cars, and stays for a while after the flakes stop, then melts over game h |
-| [Specular](Specular/) | false | - | 10 | 3 | Specular.cpp, Specular.h |  |
+| [Specular](Specular/) | false | - | 8 | 3 | Specular.cpp, Specular.h |  |
 | [SunFar](SunFar/) | true | - | 3 | 1 | SunFar.cpp, SunFar.h |  |
 | [SunGlare](SunGlare/) | false | yes | 1 | 2 | SunGlare.cpp, SunGlare.h | The sun's lens glare: what a camera lens (or the eye, through its lashes) makes of a small, very bright source. Round the sun's place on screen it adds - a tigh |
 | [SunShadows](SunShadows/) | - | yes | 13 | 0 | SunShadows.cpp, SunShadows.h | SunShadows writes the outdoor sun's shadow term into the two-channel buffer `TESR_PointShadowBuffer` (G16R16, 0..1). - Red: sun visibility, 1 = lit. It always h |
-| [TAA](TAA/) | true | - | 8 | 6 | TAA.cpp, TAA.h, TAAFSR.cpp, TAAUpscale.cpp |  |
+| [TAA](TAA/) | true | - | 8 | 7 | TAA.cpp, TAA.h, TAAFSR.cpp, TAAUpscale.cpp |  |
 | [Terrain](Terrain/) | true | - | 0 | 13 | LandHeights.cpp, LandHeights.h, LodNifScanner.h, Terrain.cpp, Terrain.h |  |
 | [TerrainShadows](TerrainShadows/) | - | - | 0 | 0 | TerrainShadows.cpp, TerrainShadows.h |  |
 | [Tonemapping](Tonemapping/) | true | - | 0 | 4 | Tonemapping.cpp, Tonemapping.h |  |

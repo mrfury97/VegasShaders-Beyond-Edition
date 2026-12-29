@@ -1,166 +1,102 @@
 #include "AmbientLight.h"
-#include "../../core/RtPathTrace.h"	// UNOFFICIAL 2026-11-03 PTReplace (Replacing)
-#include "../../core/TemporalBackbone.h"	// UNOFFICIAL 2026-11-01 SharedNoise
-#include "../BounceLight/BounceLightMath.h"
-#include "../../core/FlickerWatch.h"	// UNOFFICIAL 2026-10-23 test only
-#include "../../core/DxvkCompute.h"	// UNOFFICIAL 2026-10-25 AmbientLightBlurCompute
-#include "../../core/ObjectMotion.h"	// UNOFFICIAL 2026-10-29 ObjectMotion (Accumulate's motion input)
-#include "../../core/RenderRect.h"	// UNOFFICIAL 2026-10-27 RenderScale v2
-#include "../../core/RtAmbient.h"	// UNOFFICIAL 2026-10-28 (fork RT) [Shaders.AmbientOcclusion.RT]
-#include "../../core/GrassMaskedAlbedo.h"	// UNOFFICIAL 2026-11-15 GIGrassBlur's grass mask from the MaterialBuffer's grass mark
-#include "../../core/MixCheck.h"	// UNOFFICIAL 2026-10-30 NvrDxvkMixCheck
-#include "../../core/Upscaler.h"	// UNOFFICIAL 2026-10-30 DLSS RR (RayReconstructionWantsRaw: the RT estimate's blurs and history are skipped)
-#include "../../core/CapturedNormals.h"	// UNOFFICIAL 2026-10-31 AlbedoBuffer (TESR_AlbedoBuffer: the bounce's surface colour)
-#include "../../core/FdIndirect.h"	// UNOFFICIAL 2026-11-15 DeferredALAlbedo (full deferred renderer, phase 6: docs/next/FD-GI-RESULTS.md)
-#include "../PBR/PBR.h"	// UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance (LinearScales.y: the lit shaders' ambient scale)
+#include "../../core/RtPathTrace.h"
+#include "../../core/TemporalBackbone.h"
+#include "../../core/ReprojectionMath.h"
+#include "../../core/FlickerWatch.h"
+#include "../../core/DxvkCompute.h"
+#include "../../core/ObjectMotion.h"
+#include "../../core/RenderRect.h"
+#include "../../core/RtAmbient.h"
+#include "../../core/MixCheck.h"
+#include "../../core/Upscaler.h"
+#include "../../core/CapturedNormals.h"
+#include "../../core/FdIndirect.h"
+#include "../PBR/PBR.h"
 
 void AmbientLightEffect::RegisterConstants() {
 	TheShaderManager->RegisterConstant("TESR_AmbientLightData", &Constants.Data);
 	TheShaderManager->RegisterConstant("TESR_AmbientLightData2", &Constants.Data2);
+	RegisterSkyConstants();
 }
 
-// UNOFFICIAL 2026-11-11 (sungi p2) AmbientReplace (STUDY phase 2): outdoors the game's ambient is taken out of the pixel and the RT GI (with the sky light of its
-// ray misses) puts it back. Render also requires the RT GI to be on (the screen-space GI has no sky light).
-bool AmbientLightEffect::AmbientReplaceActive() const {
-	return AmbientReplaceNow() > 0.0f && TheShaderManager->GameState.isExterior;
-}
-
-// UNOFFICIAL 2026-11-12 (sungi nights) AmbientReplaceNight / AmbientFloorNight (-1 = no night value: the day value itself, exactly as before): the replace
-// share and the floor in use outdoors, blended by the game's day-night curve as GIStrengthNight / GISkyNight are (GameState.transitionCurve: 1 by day,
-// 0 at night; it moves mostly in the second half of dusk). ambientReplace is the day value in use (the key, or SunGI's). Why a night value: at night the
-// game's flat ambient is most of the picture's light, and what the traced chain can put back is the moon's bounce, the lamps and the sky at the misses.
 float AmbientLightEffect::AmbientReplaceNow() const {
-	if (ambientReplaceNight < 0.0f || !TheShaderManager->GameState.isExterior) return ambientReplace;
-	const float day = std::clamp(TheShaderManager->GameState.transitionCurve, 0.0f, 1.0f);
-	return day >= 1.0f ? ambientReplace : ambientReplace * day + ambientReplaceNight * (1.0f - day);
+	return TheShaderManager->GameState.isExterior ? ambientReplace : 0.0f;
 }
-float AmbientLightEffect::AmbientFloorNow() const {
-	if (ambientFloorNight < 0.0f || !TheShaderManager->GameState.isExterior) return ambientFloor;
-	const float day = std::clamp(TheShaderManager->GameState.transitionCurve, 0.0f, 1.0f);
-	return day >= 1.0f ? ambientFloor : ambientFloor * day + ambientFloorNight * (1.0f - day);
+
+bool AmbientLightEffect::AmbientReplaceActive() const {
+	return ambientReplace > 0.0f && TheShaderManager->GameState.isExterior;
 }
 
 void AmbientLightEffect::UpdateSettings() {
-	Constants.Data.x = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "Radius"), 10.0f, 1000.0f);
-	Constants.Data.y = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "OcclusionStrength"), 0.0f, 4.0f);
-	Constants.Data.z = 0.0f;	// UNOFFICIAL 2026-10-14: the screen bounce removed (BounceStrength); GridBounce is the bounce
-	Constants.Data.w = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "DrawDistance"), 500.0f, 50000.0f);
-	Constants.Data2.x = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "DarkestOcclusion"), 0.0f, 1.0f);
-	Constants.Data2.y = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "BrightnessFade"), 0.0f, 4.0f);
-	Constants.Data2.z = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "BlurRadius"), 0.5f, 4.0f);
-	Constants.Data2.w = (float)std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "DebugView"), 0, 15);	// 13: ComputeGI's light (2026-10-27); 14 / 15: UNOFFICIAL 2026-11-12, the RT bounce as traced / as denoised (Render: giDebugTexture)
-	{	// UNOFFICIAL 2026-11-12 DebugGIExposure (a missing key: 1 = the views exactly as the strength gives them)
-		SettingManager::Configuration::ConfigNode node;
-		debugGIExposure = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "DebugGIExposure") ? std::clamp(node.FloatValue, 0.01f, 64.0f) : 1.0f;
-	}
-	temporal = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "Temporal") != 0;
-	gridBounce = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridBounce"), 0.0f, 40.0f);	// UNOFFICIAL 2026-11-09: 40 (was 10): the sun's bounce outdoors; the menu clamps to the same [0-40]
-	gridCell = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridCellSize"), 50.0f, 800.0f);
-	gridSteps = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GridSteps"), 1, 16);
-	gridSpread = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridSpread"), 0.0f, 0.6f);
-	gridBlocking = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridBlocking"), 0.0f, 4.0f);
-	gridScreenStrength = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridScreenStrength"), 0.0f, 40.0f);
-	gridColour = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridColour"), 0.0f, 1.0f);
-	gridWallMemory = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GridWallMemory") != 0;	// UNOFFICIAL 2026-10-22 (lightgrid2)
-	gridLamps = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "GridLamps"), 0.0f, 40.0f);	// (lightgrid2)
-	gridFine = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GridFine") != 0;	// (lightgrid2)
-	interiorBalance = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "InteriorBalance") != 0;
-	{	// UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance / GISingleHistory (missing key, an older toml: on)
-		SettingManager::Configuration::ConfigNode node;
-		exteriorBalance = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "ExteriorBalance") || node.BoolValue;
-		giSingleHistory = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "GISingleHistory") || node.BoolValue;
-		giGrassBlur = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "GIGrassBlur") || node.BoolValue;	// UNOFFICIAL 2026-11-13 (GI sparkles on grass)
-		// UNOFFICIAL 2026-11-11 (sungi p2) AmbientReplace / AmbientFloor (missing key, an older toml: 0 / 0.15)
-		ambientReplace = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientReplace") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.0f;
-		ambientFloor = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientFloor") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.15f;
-		// UNOFFICIAL 2026-11-12 (sungi nights) AmbientReplaceNight / AmbientFloorNight (missing key, an older toml: -1 = the day value all night)
-		ambientReplaceNight = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientReplaceNight") ? std::clamp(node.FloatValue, -1.0f, 1.0f) : -1.0f;
-		ambientFloorNight = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientFloorNight") ? std::clamp(node.FloatValue, -1.0f, 1.0f) : -1.0f;
-		{
-			static float loggedReplaceNight = -1.0f, loggedFloorNight = -1.0f;	// (one line per change of the keys; none while both are -1)
-			if (ambientReplaceNight != loggedReplaceNight || ambientFloorNight != loggedFloorNight) {
-				loggedReplaceNight = ambientReplaceNight; loggedFloorNight = ambientFloorNight;
-				Logger::Log("UNOFFICIAL AmbientLight: night values outdoors: AmbientReplaceNight %.2f, AmbientFloorNight %.2f (-1 = the day value; blended by the day-night curve; needs the RT bounce).",
-					ambientReplaceNight, ambientFloorNight);
-			}
-		}
-		// UNOFFICIAL 2026-11-12 AmbientReplaceInterior / AmbientFloorInterior (missing key: 0 / 0.3): the same two indoors, where the ambient taken out is the
-		// cell's (InteriorBalance's share of the pixel) and the RT bounce of the lamps and glowing surfaces puts light back; 0 = off (Render)
-		ambientReplaceInterior = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientReplaceInterior") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.0f;
-		ambientFloorInterior = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AmbientFloorInterior") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.3f;
-	}
-	interiorBounceShare = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "InteriorBounceShare"), 0.0f, 4.0f);
-	noEdgeOutline = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "NoEdgeOutline") != 0;	// UNOFFICIAL 2026-10-21 (aloutline)
-	{	// UNOFFICIAL 2026-11-01 EdgeReject (missing key, an older toml: on)
-		SettingManager::Configuration::ConfigNode node;
-		edgeReject = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "EdgeReject") || node.BoolValue;
-		temporalJitterFix = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "TemporalJitterFix") || node.BoolValue;
-		minReach = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "MinReach") || node.BoolValue;
-		// UNOFFICIAL 2026-11-02 MinReachTexels (bench sweep, og-goodsprings FSR 0.33, the effects before vs after the upscale: 2 left the
-		// ground +3.7 levels lighter before (the nearest reads pushed out of short creases at the small frame's coarser texels), 0 / 0.5
-		// darker by up to 8 (reads back on their own texel), 0.75 closest: +1.2. Missing key, an older toml: 0.75)
-		minReachTexels = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "MinReachTexels") ? (std::max)(0.0f, (std::min)(node.FloatValue, 8.0f)) : 0.75f;
-	}
-	albedoBuffer = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AlbedoBuffer") != 0;	// UNOFFICIAL 2026-10-31 AlbedoBuffer
-	gridBounceKey = gridBounce;
-	{	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI, the one switch (missing key: off): in memory, outdoors only (indoors every key is the user's own).
-		// Forced here: ExteriorBalance on, AmbientReplace (the key if above 0, else 0.8), AlbedoBuffer (this effect's key), the Status switch. The grid
-		// fallback (GridBounce) depends on the RT core and is SunGIFrame's. The strength / quality keys are not touched.
-		SettingManager::Configuration::ConfigNode node;
-		sunGi = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "SunGI") && node.BoolValue;
-		roomGi = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "RoomGI") && node.BoolValue;	// UNOFFICIAL 2026-11-12 RoomGI (missing key: off)
-		const bool status = TheSettingManager->GetSettingI("Shaders.AmbientLight.Status", "Enabled") != 0;
-		const bool wasForced = sunGiForced || roomGiForced;
-		sunGiForced = sunGi && !status;
-		roomGiForced = roomGi && !status;	// UNOFFICIAL 2026-11-12 RoomGI: the same for the interior switch (ShouldRender keeps each to its own side of the door)
-		// the runtime Enabled flag follows a live change of the key (load and revert: SettingManager::GetMenuShaderEnabled)
-		if ((sunGi || roomGi) && !Enabled) {
-			if (IsLoaded()) Enabled = true;
-			else if (PendingLazyLoad) {
-				Enabled = true;
-				LazyLoadQueued = true;
-				if (TheShaderManager) TheShaderManager->LazyEffectLoadQueued = true;
-			}
-		}
-		else if (!sunGi && !roomGi && wasForced && !status) {
-			Enabled = false;
-			if (!IsLoaded()) LazyLoadQueued = false;
-		}
-		settingsOutdoors = TheShaderManager->GameState.isExterior;
-		const bool on = sunGi && settingsOutdoors;
-		CapturedNormals::SunGIWantsAlbedo = on;
-		ambientReplaceKey = ambientReplace;
-		ambientReplaceSunGI = ambientReplaceKey > 0.0f ? ambientReplaceKey : 0.8f;
-		if (on) { exteriorBalance = true; albedoBuffer = true; ambientReplace = ambientReplaceSunGI; }
-		// UNOFFICIAL 2026-11-12 RoomGI: the keys as read (albedoBuffer after SunGI's own forcing: that one is outdoors, this one indoors), then what RoomGIFrame
-		// last decided is put back in use (a settings re-read must not drop it for a frame). With RoomGI off nothing here changes a value.
-		interiorBalanceKey = interiorBalance; albedoBufferKey = albedoBuffer; ambientReplaceInteriorKey = ambientReplaceInterior;
-		if (roomGi) RoomGIApply(roomGiOn && !settingsOutdoors);
-	}
-	{	// UNOFFICIAL 2026-11-10 AlbedoFallbackCap (AmbientLight.fx.hlsl FallbackCap; missing key, an older toml: 0.12)
-		SettingManager::Configuration::ConfigNode node;
-		albedoFallbackCap = TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "AlbedoFallbackCap") ? std::clamp(node.FloatValue, 0.0f, 1.0f) : 0.12f;
-	}
-	normalSmoothing = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "NormalSmoothing"), 0, 64);	// UNOFFICIAL 2026-10-21 (alrocks)
-	normalSmoothingWorld = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "NormalSmoothingWorld"), 0.0f, 64.0f);	// UNOFFICIAL 2026-10-24 (charfacets)
-	horizonBias = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "HorizonBias"), 0.0f, 45.0f);
-	// UNOFFICIAL 2026-10-27 (NVR DXVK, deep/fork2-ssgi) ComputeGI (AmbientLight.h).
-	computeGI = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "ComputeGI") != 0;
-	giStrength = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "ComputeGIStrength"), 0.0f, 20.0f);	// UNOFFICIAL 2026-11-09: 20 (was 4), as RT GIStrength
-	giThickness = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Main", "ComputeGIThickness"), 5.0f, 500.0f);
-	giQuality = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "ComputeGIQuality"), 0, 2);
-	giThinOcclusion = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "ComputeGIThinOcclusion") != 0;
-	giTest = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "ComputeGITest"), 0, 2);
-	// UNOFFICIAL 2026-10-28 (fork RT) [Shaders.AmbientOcclusion.RT] (core/RtAmbient.h): its DebugView 1 (the raw RT visibility) and 3 (rays
-	// that began inside something) come out through Estimate's occlusion, so they show through this effect's view 1 (the occlusion alone).
-	RtAmbient::UpdateSettings();
-	CapturedNormals::SunGIWantsAlbedo = (sunGi && settingsOutdoors) || (roomGi && roomGiOn && !settingsOutdoors) || (Enabled && albedoBuffer && RtAmbient::Current.GI);
-	const float ownDebugView = Constants.Data2.w;	// UNOFFICIAL 2026-11-12: this effect's own key, before the RT views below replace it
-	const int rtView = RtAmbient::Current.DebugView;
-	if (RtAmbient::Current.Enabled && (rtView == 1 || rtView == 3 || rtView == 4 || rtView == 5 || rtView == 8)) Constants.Data2.w = 1.0f;
-	// (rt-ao-gi) RT DebugView 6: the RT bounce light alone, through this effect's view 13 (the GI light as it arrives).
-	if (RtAmbient::Current.GI && (rtView == 6 || rtView == 7 || rtView == 9))
-		Constants.Data2.w = ownDebugView > 12.5f ? ownDebugView : 13.0f;	// (7: 2026-10-31; UNOFFICIAL 2026-11-12: 9 too (the light at the pixel, in the bounce's place), and this effect's own 13 / 14 / 15 kept)
+	aoMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode"), 0, 2);
+	skyMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode"), 0, 2);
+	giMode = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode"), 0, 4);
+	quality = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "Quality"), 0, 2);
+	rtMultiBounce = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "RTMultiBounce") != 0;
+
+	const float aoStrength = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.AO", "Strength"), 0.0f, 4.0f);
+	Constants.Data.x = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.AO", "Radius"), 10.0f, 1000.0f);
+	Constants.Data.y = (aoMode == 0) ? 0.0f : aoStrength;
+	Constants.Data.z = 0.0f;
+	Constants.Data.w = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.AO", "DrawDistance"), 500.0f, 50000.0f);
+	Constants.Data2.x = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.AO", "Darkest"), 0.0f, 1.0f);
+	Constants.Data2.y = 0.7f;
+	Constants.Data2.z = 1.25f;
+	Constants.Data2.w = (float)std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.Debug", "DebugView"), 0, 15);
+	normalSmoothing = std::clamp(TheSettingManager->GetSettingI("Shaders.AmbientLight.AO", "NormalSmoothing"), 0, 64);
+	normalSmoothingWorld = 0.0f;
+	horizonBias = 0.0f;
+	multiBounceAO = TheSettingManager->GetSettingI("Shaders.AmbientLight.AO", "MultiBounce") != 0;
+
+	skyStrength = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Sky", "Strength"), 0.0f, 2.0f);
+	skyDistance = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.Sky", "Distance"), 500.0f, 20000.0f);
+	skyDarkenReflections = TheSettingManager->GetSettingI("Shaders.AmbientLight.Sky", "DarkenReflections") != 0;
+
+	giStrengthExterior = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthExterior"), 0.0f, 20.0f);
+	giStrengthNight = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthNight"), 0.0f, 20.0f);
+	giStrengthInterior = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "StrengthInterior"), 0.0f, 20.0f);
+	giDistance = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "Distance"), 100.0f, 10000.0f);
+	ambientReplace = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "AmbientReplaceExterior"), 0.0f, 1.0f);
+	ambientReplaceInterior = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "AmbientReplaceInterior"), 0.0f, 1.0f);
+	ambientFloor = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "AmbientFloor"), 0.0f, 1.0f);
+	ambientFloorInterior = ambientFloor;
+	glowStrength = std::clamp(TheSettingManager->GetSettingF("Shaders.AmbientLight.GI", "GlowStrength"), 0.0f, 10.0f);
+
+	// Derive internal raster GI parameters cleanly from GIMode + Quality
+	computeGI = (giMode == 1 || giMode == 3);
+	giQuality = quality;
+	giThickness = 100.0f;
+	giThinOcclusion = false;
+
+	const float distScale = std::clamp(giDistance / 2000.0f, 0.25f, 4.0f);
+	gridCell = std::clamp((quality == 0 ? 300.0f : quality == 1 ? 200.0f : 180.0f) * distScale, 50.0f, 800.0f);
+	gridSteps = quality == 0 ? 5 : quality == 1 ? 6 : 8;
+	gridFine = (quality >= 1);
+	gridSpread = 0.25f;
+	gridBlocking = 1.0f;
+	gridScreenStrength = 6.0f + glowStrength * 2.0f;
+	gridColour = 0.40f;
+	gridWallMemory = true;
+	gridLamps = 8.0f;
+	gridBounce = (giMode == 2 || giMode == 3) ? (giStrengthExterior * 5.0f) : 0.0f;
+
+	// Always-on proven bug fixes & physical balance
+	temporal = true;
+	interiorBalance = true;
+	exteriorBalance = true;
+	interiorBounceShare = 1.0f;
+	noEdgeOutline = true;
+	edgeReject = true;
+	temporalJitterFix = true;
+	minReach = true;
+	minReachTexels = 0.75f;
+	albedoBuffer = true;
+	albedoFallbackCap = 0.12f;
+	giSingleHistory = true;
+	giGrassBlur = true;
+
+	UpdateSkySettings();
+	CapturedNormals::SunGIWantsAlbedo = Enabled && (giMode == 4);
 }
 
 // Half resolution, made the first time it runs (about 29 MB at 1440p: one A32B32G32R32F, four A16B16G16R16F).
@@ -175,14 +111,12 @@ void AmbientLightEffect::EnsureBuffers() {
 	// of half resolution at RenderScale 0.7. Every pass takes its sizes from the buffers (NVR_ALLayout), as with Max Quality.
 	bool lowScale = false;
 	{
-		SettingManager::Configuration::ConfigNode node;
-		const bool wanted = !TheSettingManager->Config.FillNode(&node, "Shaders.AmbientLight.Main", "LowScaleFullRes") || node.BoolValue;
 		const bool dlss = TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "Enabled") != 0;
 		const bool upscaler = TheSettingManager->GetSettingI("Shaders.TAA.Status", "Enabled") != 0 && (dlss || TheSettingManager->GetSettingI("Shaders.TAA.FSR", "Enabled") != 0);
 		const float scale = TheSettingManager->GetSettingF(dlss ? "Shaders.TAA.DLSS" : "Shaders.TAA.FSR", "RenderScale");
-		SettingManager::Configuration::ConfigNode afterNode;	// (2026-11-01: the effects always run before the upscale unless EffectsAfterUpscale, TAA.cpp)
+		SettingManager::Configuration::ConfigNode afterNode;
 		const bool effectsAfter = TheSettingManager->Config.FillNode(&afterNode, "Shaders.TAA.FSR", "EffectsAfterUpscale") && afterNode.BoolValue;
-		lowScale = wanted && upscaler && scale > 0.0f && scale <= 0.5f && !effectsAfter;
+		lowScale = upscaler && scale > 0.0f && scale <= 0.5f && !effectsAfter;
 	}
 	fullResBuffers = lowScale;
 	const int aoDiv = TheSettingManager->SettingsMain.Main.AOLowRes ? 4 : 2;
@@ -257,8 +191,8 @@ bool AmbientLightEffect::WantsGridSunMap(const D3DXVECTOR3& sunDir) {
 	gridSunFresh = false;
 	gridSunPropagateDue = false;
 	gridSunActive = false;
-	SunGIFrame();	// UNOFFICIAL 2026-11-12 (sungi p4): the grid fallback's GridBounce is set before the sun map is asked for
-	if (!Enabled || !IsLoaded() || !ExtOn() || gridBounce <= 0.0f || sunDir.z < 0.03f || TheShaderManager->GameState.isUnderwater) return false;
+	const bool wantGrid = (giMode == 2 || giMode == 3) || (giMode == 4 && !RtAmbient::GIReady());
+	if (!Enabled || !IsLoaded() || !ExtOn() || !wantGrid || giStrengthExterior <= 0.0f || sunDir.z < 0.03f || TheShaderManager->GameState.isUnderwater) return false;
 	EnsureGridBuffers();
 	if (!gridSunSurface || !gridSunDepth || !gridWaveSurface[0] || !gridWaveSurface[1] || !gridAccumSurface[0] || !gridAccumSurface[1] || !gridGeometrySurface) return false;
 	gridSunActive = true;
@@ -466,77 +400,8 @@ void AmbientLightEffect::RenderGrid(IDirect3DDevice9* Device, bool sun, bool scr
 	}
 }
 
-// UNOFFICIAL 2026-11-12 (sungi p4) SunGI, once a frame (RtWants, WantsGridSunMap, Render): follows the player in and out (RtAmbient::InteriorNow, then every
-// setting re-read: the overrides are outdoors only) and applies what depends on the RT core running. With RT GI: AmbientReplace as forced, GridBounce the
-// user's own (the two bounces must not stack). Without it (native D3D9, stock DXVK, no ray-tracing GPU, NvrDxvkPasses off): no AmbientReplace (it needs the
-// RT GI), ExteriorBalance on, and the light grid supplies the sun bounce: GridBounce = the key if above 0, else 1.0. One log line per change of state.
-void AmbientLightEffect::SunGIFrame() {
-	const bool outdoors = TheShaderManager->GameState.isExterior;
-	if (RtAmbient::InteriorNow == outdoors || settingsOutdoors != outdoors) {
-		RtAmbient::InteriorNow = !outdoors;
-		UpdateSettings();
-	}
-	const bool on = sunGi && outdoors;
-	const bool rt = RtAmbient::SunGIRtRunning();
-	if (sunGi) {
-		gridBounce = on && !rt ? (gridBounceKey > 0.0f ? gridBounceKey : 1.0f) : gridBounceKey;
-		ambientReplace = on ? (rt ? ambientReplaceSunGI : 0.0f) : ambientReplaceKey;
-	}
-	RoomGIFrame(outdoors, rt);	// UNOFFICIAL 2026-11-12 RoomGI (returns at once while the key is off)
-	CapturedNormals::SunGIWantsAlbedo = on || (roomGiOn && !outdoors) || (Enabled && albedoBuffer && RtAmbient::Current.GI);
-	const int state = !sunGi ? 0 : !outdoors ? 1 : rt ? 2 : 3;
-	if (state == sunGiState) return;
-	sunGiState = state;
-	if (state == 0) Logger::Log("UNOFFICIAL SunGI: off (the settings are the toml's own).");
-	else if (state == 1) Logger::Log("UNOFFICIAL SunGI: on, indoors: nothing forced (interiors keep the toml's settings%s).", sunGiForced ? "; AmbientLight does not render there, its Status is off" : "");
-	else if (state == 2) Logger::Log("UNOFFICIAL SunGI: on, outdoors, ray-traced path running. Forced in memory: RT GI + RadianceCache + CacheExteriors on (RT AO / RT Sky left to own switches), ExteriorBalance on, "
-		"AmbientReplace %.2f, AlbedoBuffer (AmbientLight key) on%s; GridBounce stays %.2f (the RT bounce is the sun bounce); GI denoiser %s.", ambientReplace,
-		sunGiForced ? ", AmbientLight Status on (it was off)" : "", gridBounce, RtAmbient::Current.GIDenoiseSunGI ? "SunGI settings (GIDenoiseSunGI)" : "as before (GIDenoiseSunGI off)");
-	else Logger::Log("UNOFFICIAL SunGI: on, outdoors, FALLBACK: the RT core is not running (native D3D9, stock DXVK, no ray-tracing GPU, NvrDxvkPasses off, or ray tracing switched off for this kind of space: RTInteriors / RTExteriors). Forced in memory: "
-		"ExteriorBalance on, AlbedoBuffer on%s; no AmbientReplace (it needs the RT GI); the light grid is the sun bounce: GridBounce %.2f.", sunGiForced ? ", AmbientLight Status on (it was off)" : "", gridBounce);
-	static bool albedoNoted = false;
-	if (on && !albedoNoted && !CapturedNormals::AlbedoCompiledIn()) {
-		albedoNoted = true;
-		Logger::Log("UNOFFICIAL SunGI: [Main.Main.Quality] AlbedoBuffer is off (a restart key: the template writes the target only if it is on at start): the bounce uses the guessed surface colour until a restart with it on.");
-	}
-}
-
-// UNOFFICIAL 2026-11-12 RoomGI ([Shaders.AmbientLight.Main] RoomGI): the values in use. room = the key on, indoors, the RT core running: InteriorBalance on (the
-// replace share is its ambient share of the pixel), AlbedoBuffer on (this effect's key; the share and the bounce take the surface's real colour),
-// AmbientReplaceInterior = the key if above 0, else 0.6 (less than SunGI's 0.8 outdoors: a room's ambient also stands for light the trace cannot see, the
-// cell's directional fill and lamps that are only painted on). Else the toml's own keys.
-void AmbientLightEffect::RoomGIApply(bool room) {
-	interiorBalance = room ? true : interiorBalanceKey;
-	albedoBuffer = room ? true : albedoBufferKey;
-	ambientReplaceInterior = room ? (ambientReplaceInteriorKey > 0.0f ? ambientReplaceInteriorKey : 0.6f) : ambientReplaceInteriorKey;
-	CapturedNormals::SunGIWantsAlbedo = room || (sunGi && settingsOutdoors) || (Enabled && albedoBuffer && RtAmbient::Current.GI);
-}
-
-// UNOFFICIAL 2026-11-12 RoomGI, once a frame (from SunGIFrame, after it followed the player in or out). The RT side (RtAmbient::UpdateSettings: Enabled / GI /
-// RadianceCache on, GIAmbient 0, GlowGI) is forced indoors whether or not the core runs (that is what starts it); this side only while it does. FALLBACK (native
-// D3D9, stock DXVK, no ray-tracing GPU, NvrDxvkPasses off): nothing is changed, the room keeps the game's ambient and the user's own keys. One log line per
-// change of state. Key off: one test, no work.
-void AmbientLightEffect::RoomGIFrame(bool outdoors, bool rt) {
-	if (!roomGi && roomGiState == 0) return;
-	const bool room = roomGi && !outdoors && rt;
-	if (roomGi) RoomGIApply(room);
-	roomGiOn = room;
-	const int state = !roomGi ? 0 : outdoors ? 1 : rt ? 2 : 3;
-	if (state == roomGiState) return;
-	roomGiState = state;
-	if (state == 0) Logger::Log("UNOFFICIAL RoomGI: off (the settings are the toml's own).");
-	else if (state == 1) Logger::Log("UNOFFICIAL RoomGI: on, outdoors: nothing forced (exteriors keep the toml's settings, or SunGI's).");
-	else if (state == 2) Logger::Log("UNOFFICIAL RoomGI: on, indoors, ray-traced path running. Forced in memory: RT GI + RadianceCache on (RT AO left to own switch), GIAmbient 0, GlowGI %.2f, "
-		"InteriorBalance on, AlbedoBuffer (AmbientLight key) on, AmbientReplaceInterior %.2f with AmbientFloorInterior %.2f%s; GI denoiser %s.", RtAmbient::Current.GlowGI,
-		ambientReplaceInterior, ambientFloorInterior, roomGiForced ? ", AmbientLight Status on (it was off)" : "",
-		RtAmbient::Current.GIDenoiseRoomGI ? "SunGI's settings (GIDenoiseRoomGI)" : "as before (GIDenoiseRoomGI off)");
-	else Logger::Log("UNOFFICIAL RoomGI: on, indoors, FALLBACK: the RT core is not running (native D3D9, stock DXVK, no ray-tracing GPU, NvrDxvkPasses off, or ray tracing switched off for this kind of space: RTInteriors / RTExteriors). "
-		"Nothing is changed: the room keeps the game's ambient%s.", roomGiForced ? "; AmbientLight does not render here, its Status is off" : "");
-}
-
 bool AmbientLightEffect::ShouldRender() {
 	if (RtPathTrace::Replacing()) return false;
-	if ((sunGiForced || roomGiForced) && !(TheShaderManager->GameState.isExterior ? sunGi : roomGi && RtAmbient::SunGIRtRunning())) return false;
 	return Enabled && IsLoaded() && ExtOn() && !TheShaderManager->GameState.isUnderwater;
 }
 
@@ -938,7 +803,10 @@ bool AmbientLightEffect::GIActive() {
 void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
 	IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget,
 	IDirect3DSurface9* SourceBuffer) {
-	SunGIFrame();	// UNOFFICIAL 2026-11-12 (sungi p4)
+	if (RtAmbient::InteriorNow == TheShaderManager->GameState.isExterior) {
+		RtAmbient::InteriorNow = !TheShaderManager->GameState.isExterior;
+		RtAmbient::UpdateSettings();
+	}
 	if (!ShouldRender()) { EffectStatus::Note(StatusSlot, Name, EffectStatus::ShouldRenderFalse); renderTime = 0; historyValid = false; return; }
 	EnsureBuffers();
 	// UNOFFICIAL 2026-10-18 (ambfix): the scene's own light (the cell's ambient and directional colours indoors, the sky's ambient and
@@ -1008,18 +876,18 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		return;
 	}
 	RenderRect::WholeViewport(Device, original);	// UNOFFICIAL 2026-10-27 RenderScale v2: the layout is for the whole target
-	// UNOFFICIAL 2026-10-20 (skyamb) Skylighting: outdoors with it on, Apply reads the sky visibility target at half resolution.
-	IDirect3DTexture9* skyTexture = nullptr;
-	if (AmbientOcclusionEffect* ao = TheShaderManager->Effects.AmbientOcclusion; ao && AmbientOcclusionEffect::SkyV2Active()) {
-		IDirect3DTexture9* written = ao->SkyTexture();
+	// Unified Skylighting: outdoors with SkyMode > 0, Apply reads our half-res sky visibility target.
+	IDirect3DTexture9* skyVisTexture = nullptr;
+	if (SkyV2Active()) {
+		IDirect3DTexture9* written = SkyTexture();
 		D3DSURFACE_DESC skyDesc = {};
 		if (written && SUCCEEDED(written->GetLevelDesc(0, &skyDesc)) && skyDesc.Width == half.Width && skyDesc.Height == half.Height) {
-			skyTexture = written;
+			skyVisTexture = written;
 		}
 		static int reported = -1;
-		if ((skyTexture ? 1 : 0) != reported) {
-			reported = skyTexture ? 1 : 0;
-			Logger::Log("UNOFFICIAL AmbientLight: Skylighting %s.", skyTexture ? "applied (sky visibility target bound)" :
+		if ((skyVisTexture ? 1 : 0) != reported) {
+			reported = skyVisTexture ? 1 : 0;
+			Logger::Log("UNOFFICIAL AmbientLight: Skylighting %s.", skyVisTexture ? "applied (sky visibility target bound)" :
 				"NOT applied (no sky target this frame)");
 		}
 	}
@@ -1040,6 +908,16 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	Device->GetDepthStencilSurface(&depthSurface);
 	if (!ReShadeIntegration::KeepDepthBoundFor(Device)) Device->SetDepthStencilSurface(nullptr);
 
+	// Effective GI strength for this space & time of day
+	const float dayBlend = std::clamp(TheShaderManager->GameState.transitionCurve, 0.0f, 1.0f);
+	const float curGiStrength = TheShaderManager->GameState.isExterior
+		? std::lerp(giStrengthNight, giStrengthExterior, dayBlend)
+		: giStrengthInterior;
+	giStrength = curGiStrength;
+	IDirect3DTexture9* rtGI = (giMode == 4 && RtAmbient::GIReady()) ? RtGI() : nullptr;
+	const bool wantGrid = (giMode == 2 || giMode == 3) || (giMode == 4 && !rtGI);
+	gridBounce = wantGrid ? (curGiStrength * 5.0f) : 0.0f;
+
 	// Light grid: inject and spread when the sun map was drawn this frame (outdoors) or screen memory is due (indoors/night).
 	const bool gridOn = gridBounce > 0.0f;
 	if (gridOn) {
@@ -1051,41 +929,18 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		}
 		gridSunFresh = false;
 		gridSunPropagateDue = false;
-		gridSunActive = false;	// WantsGridSunMap sets it again next frame while the sun map is in use
+		gridSunActive = false;
 	}
-	// ComputeGI / RT GI bounce strength in TESR_AmbientLightData.z
+	// ComputeGI (SSGI) / RT GI bounce strength in TESR_AmbientLightData.z
 	const bool giOn = GIActive();
 	bool giLightReady = false;
 	giDrawn = false;
-	AmbientOcclusionEffect* rtAO = TheShaderManager->Effects.AmbientOcclusion;
-	IDirect3DTexture9* rtGI = !giOn && rtAO && RtAmbient::GIReady() ? rtAO->RtGI() : nullptr;
-	const RtAmbient::Settings& rtS = RtAmbient::Current;
-	const float rtGIStrength = TheShaderManager->GameState.isExterior && rtS.GIStrengthNight >= 0.0f ? std::lerp(rtS.GIStrengthNight, rtS.GIStrength, TheShaderManager->GameState.transitionCurve) : rtS.GIStrength;
-	Constants.Data.z = giOn ? giStrength : rtGI ? rtGIStrength : 0.0f;
-	if (Constants.Data2.w > 12.5f && (giOn || rtGI)) {
-		if (rtGI && Constants.Data2.w > 13.5f) Constants.Data.z = 1.0f;
-		if (debugGIExposure != 1.0f) Constants.Data.z *= debugGIExposure;
-	}
-	// DebugView 14 / 15: bind raw or RT-denoised GI texture directly into Apply's bounce stage.
+	Constants.Data.z = giOn ? curGiStrength : rtGI ? curGiStrength : 0.0f;
+	if (Constants.Data2.w > 13.5f && rtGI) Constants.Data.z = 1.0f;
 	IDirect3DTexture9* giDebugTexture = nullptr;
-	{
-		static int loggedGiView = 0, giViewLines = 0;
-		int giView = 0;
-		if (Constants.Data2.w > 13.5f) {
-			giView = -1;
-			if (rtGI) {
-				IDirect3DTexture9* clean = Constants.Data2.w > 14.5f ? rtAO->RtDenoisedGI(Device) : nullptr;
-				giDebugTexture = clean ? clean : rtGI;
-				giView = clean ? 15 : 14;
-			}
-		}
-		if (giView != loggedGiView && giViewLines < 20) {
-			loggedGiView = giView;
-			if (giView != 0) giViewLines++;
-			if (giView > 0) Logger::Log("UNOFFICIAL AmbientLight: DebugView %d: the RT bounce light %s, x DebugGIExposure %.2f (GIStrength left out).", giView,
-				giView == 14 ? "as traced this frame (NVR_RTGIRaw: before the RT denoiser, the blurs and the history)" : "from the RT denoiser (before this effect's blurs and history)", debugGIExposure);
-			else if (giView < 0) Logger::Log("UNOFFICIAL AmbientLight: DebugView 14 / 15 cannot run: no ray-traced bounce light this frame; the picture is what view 13 gives without it.");
-		}
+	if (Constants.Data2.w > 13.5f && rtGI) {
+		IDirect3DTexture9* clean = Constants.Data2.w > 14.5f ? RtDenoisedGI(Device) : nullptr;
+		giDebugTexture = clean ? clean : rtGI;
 	}
 
 	const bool gridUse = gridOn && gridValid;
@@ -1233,13 +1088,12 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		bool drawn = false;
 		static bool rtChecked = false, rtFile = false;
 		if (!rtChecked) { rtChecked = true; rtFile = DxvkCompute::HasSpirv("AmbientLightEstimateRT"); }
-		AmbientOcclusionEffect* ao = TheShaderManager->Effects.AmbientOcclusion;
-		IDirect3DTexture9* rtRaw = !giLightReady && rtFile && ao && RtAmbient::AOReady() ? ao->RtRaw() : nullptr;
+		IDirect3DTexture9* rtRaw = !giLightReady && rtFile && RtAmbient::AOReady() ? RtRaw() : nullptr;
 		if (rtRaw) {
 			static GpuTimer rtTimer("  Ambient light RT estimate (half)");
 			GpuProfileScope rtGpu(rtTimer, Device);
-			IDirect3DTexture9* rtVis = ao->RtDenoised(Device);
-			IDirect3DTexture9* rtGIClean = rtGI ? ao->RtDenoisedGI(Device) : nullptr;
+			IDirect3DTexture9* rtVis = RtDenoised(Device);
+			IDirect3DTexture9* rtGIClean = rtGI ? RtDenoisedGI(Device) : nullptr;
 			IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 			IDirect3DBaseTexture9* rtTextures[] = { prepTexture, rtVis ? rtVis : rtRaw, rtGIUsed ? (IDirect3DBaseTexture9*)rtGIUsed : (IDirect3DBaseTexture9*)rtRaw };
 			drawn = ExtDrawUbo(ExtEstimateRT, targets, 2, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reducedRect, uniforms);
@@ -1294,7 +1148,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			drawn = estimateRT(estTargets);
 			if (!drawn && giLightReady) drawn = giDrawn = ExtDrawUbo((ExtShader)(ExtGIEstimate0 + giQuality), estTargets, 2, textures, 0, reducedRect, uniforms);
 			if (!drawn) {
-				IDirect3DTexture9* rtGIClean = rtGI && rtAO ? rtAO->RtDenoisedGI(Device) : nullptr;
+				IDirect3DTexture9* rtGIClean = rtGI ? RtDenoisedGI(Device) : nullptr;
 				IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 				textures[2] = rtGIUsed;
 				drawn = ExtDrawUbo(ExtEstimate, estTargets, 2, textures, rtGIUsed ? 0x100u : 0u, reducedRect, uniforms);
@@ -1312,7 +1166,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		}
 		else if (p == 4) {
 			const bool objectMotion = ObjectMotion::Ready();
-			if (giDrawn && giTest != 1) {
+			if (giDrawn) {
 				IDirect3DBaseTexture9* giTextures[] = { bufferTexture[0], prepTexture, occlusionHistory[readIndex], historyTexture[readIndex],
 					objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr, bentTexture };
 				drawn = ExtDrawUbo(ExtGIAccumulate, targets, 2, giTextures, (giDenoised ? 1u : 0u) | (objectMotion ? 4u : 0u), reducedRect, uniforms);
@@ -1333,25 +1187,25 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		else {
 			IDirect3DBaseTexture9* waveStage = Constants.Data2.w > 11.5f && gridUse ? gridGeometry : gridScreenValid ? gridScreen[gridScreenIndex] : nullptr;
 			IDirect3DBaseTexture9* balance = interiorMode ? balanceTexture[balanceRuns ? balanceWrite : balanceRead] : nullptr;
-			IDirect3DBaseTexture9* texturesGI[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+			IDirect3DBaseTexture9* texturesGI[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyVisTexture, viewModel,
 				occlusionHistory[writeIndex], waveStage, grid, gridColourTex, balance, bufferTexture[0], albedoTexture,
 				giDebugTexture ? giDebugTexture : historyTexture[writeIndex], shadingNormals, materialTexture };
-			IDirect3DBaseTexture9* texturesPlain[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
+			IDirect3DBaseTexture9* texturesPlain[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyVisTexture, viewModel,
 				occlusionHistory[writeIndex], waveStage, grid, gridColourTex, balance, bufferTexture[0], albedoTexture,
 				shadingNormals, materialTexture };
-			const UINT variant = (skyTexture ? 1u : 0u) | (waveStage ? 2u : 0u);
+			const UINT variant = (skyVisTexture ? 1u : 0u) | (waveStage ? 2u : 0u);
 			D3DVIEWPORT9 applyViewport = original;
 			if (RenderRect::Active()) {
 				applyViewport.Width = RenderRect::Width(original.Width);
 				applyViewport.Height = RenderRect::Height(original.Height);
 			}
-			if (giDrawn && giTest == 0) {
+			if (giDrawn) {
 				if (!interiorMode && Constants.Data2.w < 0.5f && (variant & 2u) == 0u)
 					drawn = ExtDrawUbo(ExtGIApplyFast, targets, 1, texturesGI, variant, applyViewport, uniforms);
 				if (!drawn) drawn = ExtDrawUbo(ExtGIApply, targets, 1, texturesGI, variant, applyViewport, uniforms);
 			}
 			if (!drawn) drawn = ExtDrawUbo(ExtApply, targets, 1, texturesPlain, variant, applyViewport, uniforms);
-			if (giDrawn && giTest == 0 && drawn && giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's bounce light applied (GI pass, accumulate, apply as Vulkan passes).");
+			if (giDrawn && drawn && giFrames == 1) Logger::Log("UNOFFICIAL AmbientLight: ComputeGI's bounce light applied (GI pass, accumulate, apply as Vulkan passes).");
 		}
 		if (!drawn) {
 			static bool passFailLogged = false;
