@@ -270,9 +270,35 @@ vec3 SurfaceAlbedo(texture2D albedoTex, vec2 uv, vec3 lin) {
     float take = step(0.5, cb.alFlags.z) * step(0.5, a.a);
     return mix(SurfaceColourCap(lin, FallbackCap()), clamp(a.rgb, vec3(0.0), vec3(0.85)), take);
 }
+// Inline G-buffer v2 metal decode (replaces FdIndirect::ALAlbedo full-res D3D9 pass).
+// cb.alBump.w > 0 = gain (> 0 applies (1 - metal) * cb.alBump.w; 0 = raw albedo).
+vec3 AlbedoDiffuse(vec4 alb4, texture2D matTex, vec2 uv) {
+    vec3 rgb = max(alb4.rgb, vec3(0.0));
+    if (cb.alBump.w > 0.0) {
+        vec4 m = pointLod(matTex, uv);
+        float mc = floor(m.r + 0.01);
+        float mMod = mc >= 15.5 ? mc - 16.0 : mc;
+        float metal = (m.r > 0.5 && abs(mMod - 4.0) > 0.5 && abs(mMod - 15.0) > 0.5)
+            ? saturate((m.r - floor(m.r + 0.004)) / 0.484375) : 0.0;
+        rgb *= (1.0 - metal) * cb.alBump.w;
+    }
+    return clamp(rgb, vec3(0.0), vec3(0.85));
+}
+vec3 SurfaceAlbedoMat(texture2D albedoTex, texture2D matTex, vec2 uv, vec3 lin) {
+    vec4 a = pointLod(albedoTex, uv);
+    float take = step(0.5, cb.alFlags.z) * step(0.5, a.a);
+    return mix(SurfaceColourCap(lin, FallbackCap()), AlbedoDiffuse(a, matTex, uv), take);
+}
+bool IsGrassMaterial(texture2D matTex, vec2 uv) {
+    vec4 m = pointLod(matTex, uv);
+    float cls = floor(m.r + 0.01);
+    float baseCls = cls >= 16.0 ? cls - 16.0 : cls;
+    return m.r > 0.5 && (abs(m.g - 4.5) < 0.1 || (m.g > 15.99 && m.g < 1024.0) || abs(baseCls - 5.0) < 0.5);
+}
 vec3 MultiBounceAO(float v, vec3 albedo) {
-    vec3 a =  2.0404 * albedo - 0.3324;
-    vec3 b = -4.7951 * albedo + 0.6417;
-    vec3 c =  2.7552 * albedo + 0.6903;
-    return max(vec3(v), ((v * a + b) * v + c) * v);
+    vec3 alb = clamp(albedo, vec3(0.0), vec3(0.85));
+    vec3 a =  2.0404 * alb - 0.3324;
+    vec3 b = -4.7951 * alb + 0.6417;
+    vec3 c =  2.7552 * alb + 0.6903;
+    return clamp(((v * a + b) * v + c) * v, vec3(v), vec3(1.0));
 }

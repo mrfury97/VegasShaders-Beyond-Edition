@@ -13,9 +13,13 @@ layout(set = 1, binding = 1) uniform texture2D t_rt;         // NVR_RTAORaw (the
 layout(set = 1, binding = 2) uniform texture2D t_gi;         // NVR_RTGIRaw (2026-10-29, rt-ao-gi: the bounce light, rgb; read with variant bit 8)
 
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_bent;
 
-vec4 EstimateRT(vec2 uv) {
+vec4 EstimateRT(vec2 uv, out vec4 outBent) {
     vec4 center = pointLod(t_prep, uv);
+    vec3 normal = OctDecode(Unpack2(center.y));
+    vec3 worldGeom = safeNormalize((vec4(normal, 0.0) * cb.viewTransform).xyz, vec3(0.0, 0.0, 1.0));
+    outBent = vec4(OctEncode(worldGeom), 0.0, 1.0);
     vec3 origin = PositionFromViewZ(uv, center.x);
     float fade = smoothstep(NearFade, NearFade * 2.0, origin.z) * (1.0 - smoothstep(DrawDistance * 0.7, DrawDistance, origin.z));
     // UNOFFICIAL 2026-11-08 (alsky; tester: RT GI strength + AmbientLight DrawDistance 12000 drew a hard line across the ground) RtFarFade
@@ -38,4 +42,4 @@ vec4 EstimateRT(vec2 uv) {
     return vec4(bounce, saturate(mix(1.0, visibility, fade)));
 }
 
-void main() { o_color = EstimateRT(frameRectUV()); }
+void main() { o_color = EstimateRT(frameRectUV(), o_bent); }

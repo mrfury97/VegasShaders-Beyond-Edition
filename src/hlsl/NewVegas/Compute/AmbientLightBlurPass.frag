@@ -8,6 +8,7 @@
 
 layout(set = 1, binding = 0) uniform texture2D t_depth;      // TESR_DepthBuffer
 layout(set = 1, binding = 1) uniform texture2D t_buffer;     // NVR_ALBuffer
+layout(set = 1, binding = 2) uniform texture2D t_material;   // optional CapturedNormals::MaterialTexture (GIGrassBlur; variant bit 3)
 
 layout(location = 0) out vec4 o_color;
 
@@ -40,7 +41,8 @@ vec4 Blur(vec2 uvIn, vec2 axis) {
     // UNOFFICIAL 2026-11-13 (rtgi-review R1) GIDenoisedNoBlur (variant bit 1): the RT-denoised bounce passes through (AmbientLight.fx.hlsl Blur)
     // UNOFFICIAL 2026-11-13 GIGrassBlur (variant bit 2): where the depth is busy along the axis (grass, bushes) the loose blur is back (AmbientLight.fx.hlsl Blur)
     const float bend = min(abs(tapDepth[2] + tapDepth[4] - 2.0 * depth), min(abs(tapDepth[1] + depth - 2.0 * tapDepth[2]), abs(depth + tapDepth[5] - 2.0 * tapDepth[4])));
-    const float busy = (pc.variant & 4u) != 0u ? clamp(bend / depth * 40.0 - 0.1, 0.0, 1.0) : 0.0;
+    float busy = (pc.variant & 4u) != 0u ? clamp(bend / max(depth, 1.0e-4) * 40.0 - 0.1, 0.0, 1.0) : 0.0;
+    if ((pc.variant & 12u) == 12u && IsGrassMaterial(t_material, uvIn)) busy = 1.0;
     const vec3 blurred = bounce / total.y;
     return vec4((pc.variant & 2u) != 0u ? mix(center.rgb, blurred, busy) : blurred, visibility / total.x);
 }

@@ -206,6 +206,7 @@ void AmbientLightEffect::EnsureBuffers() {
 	Logger::Log("UNOFFICIAL AmbientLight: prep %d x %d, %s", width, height, slimPrep ? "two numbers a texel (SlimPrep, 8 bytes)" : "four numbers a texel (16 bytes)");
 	TheTextureManager->InitTexture("NVR_AmbientLight0", &bufferTexture[0], &bufferSurface[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_AmbientLight1", &bufferTexture[1], &bufferSurface[1], width, height, D3DFMT_A16B16G16R16F);
+	TheTextureManager->InitTexture("NVR_AmbientLightBent", &bentTexture, &bentSurface, width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_AmbientLightHistory0", &historyTexture[0], &historySurface[0], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_AmbientLightHistory1", &historyTexture[1], &historySurface[1], width, height, D3DFMT_A16B16G16R16F);
 	TheTextureManager->InitTexture("NVR_AmbientLightOcclusion0", &occlusionHistory[0], &occlusionHistorySurface[0], width, height, D3DFMT_A16B16G16R16F);
@@ -598,27 +599,24 @@ namespace {
 	const ALExtShader ALExtShaders[AmbientLightEffect::ExtShaderCount] = {
 		{ "AmbientLightPrepare",    3,  0 },		// depth, normals, view model
 		{ "AmbientLightSmoothPass", 1,  0 },		// prep (X) / buffer 1 (Y)
-		{ "AmbientLightEstimate",   3,  1u << 2 },	// prep, blue noise, optional RT GI (NVR_RTGIRaw / NVR_RTGIDenoised)
-		{ "AmbientLightBlurPass",   2,  0 },		// depth, buffer
-		{ "AmbientLightAccumulate", 4,  1u << 3 },	// buffer, prep, last occlusion history, (UNOFFICIAL 2026-10-29) ObjectMotion's buffer
-		{ "AmbientLightStats",      8,  (1u << 6) | (1u << 7) },	// source, depth, view model, occlusion history, normals, grid, grid colour, albedo
+		{ "AmbientLightEstimate",   3,  1u << 2 },	// prep, blue noise, optional RT GI (MRT0 buffer, MRT1 bent normal)
+		{ "AmbientLightBlurPass",   3,  1u << 2 },	// depth, buffer, optional material (GIGrassBlur)
+		{ "AmbientLightAccumulate", 5,  1u << 3 },	// buffer, prep, last occlusion history, optional ObjectMotion, bent normal
+		{ "AmbientLightStats",      9,  (1u << 6) | (1u << 7) | (1u << 8) },	// source, depth, view model, occlusion history, normals, grid, grid colour, albedo, material
 		{ "AmbientLightReduce",     2,  0 },		// stats, last balance
-		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo, shading normals
-		{ "AmbientLightApply",      15, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 14) },
+		// source, SunFar, depth, normals, point shadows, sky, view model, occlusion history, grid wave stage, grid, grid colour, balance, buffer, albedo, shading normals, material
+		{ "AmbientLightApply",      16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 14) | (1u << 15) },
 		{ "AmbientLightScreen",     6,  1u << 2 },	// screen memory, its colour, its walls, depth, normals, source
 		{ "AmbientLightInject",     5,  0x1F },		// sun depth, sun colour, screen memory, its colour, wall memory
 		{ "AmbientLightPropagate",  5,  (1u << 3) | (1u << 4) },	// geometry, wave, accum, wave colour, accum colour
-		// UNOFFICIAL 2026-10-27 (deep/fork2-ssgi) ComputeGI: the light pass (the frame), the GI pass per ComputeGIQuality (Estimate's prep and
-		// blue noise + the light), its accumulate (buffer, prep, last occlusion history, last bounce history) and Apply with the bounce light
-		// (Apply's 14 + this frame's bounce history + optional DeferredBumpedNormals shading normals).
 		{ "AmbientLightGILight",      1,  0, 0 },
 		{ "AmbientLightEstimate-gi0", 3,  0, 1 },
 		{ "AmbientLightEstimate-gi1", 3,  0, 1 },
 		{ "AmbientLightEstimate-gi2", 3,  0, 1 },
-		{ "AmbientLightGIAccumulate", 5,  1u << 4, 0 },
-		{ "AmbientLightApply-gi",      16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
-		{ "AmbientLightApply-gi-fast", 16, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15), 0 },
-		{ "AmbientLightEstimateRT",   3,  0, 0 },	// UNOFFICIAL 2026-10-28 (fork RT): prep, the traced values (AmbientOcclusionEffect::RtRaw), the bounce light (RtGI; 2026-10-29)
+		{ "AmbientLightGIAccumulate", 6,  1u << 4, 0 },
+		{ "AmbientLightApply-gi",      17, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15) | (1u << 16), 0 },
+		{ "AmbientLightApply-gi-fast", 17, (1u << 1) | (1u << 5) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 13) | (1u << 15) | (1u << 16), 0 },
+		{ "AmbientLightEstimateRT",   3,  0, 0 },	// prep, traced vis, bounce light (MRT0 buffer, MRT1 bent normal)
 	};
 	static_assert(_countof(ALExtShaders) == AmbientLightEffect::ExtShaderCount, "ALExtShaders matches ExtShader enum");
 	struct ALExtPush {	// AmbientLight.glsl's push block, 32 bytes
@@ -858,7 +856,7 @@ bool AmbientLightEffect::ExtDrawUbo(ExtShader Shader, IDirect3DSurface9* const* 
 	ExtPass& pass = extPasses[Shader][TargetCount - 1];
 	if (!pass.Tried) {
 		pass.Tried = true;
-		NVR_EXT_BINDING_DESC bindings[16 + 4] = {};
+		NVR_EXT_BINDING_DESC bindings[24 + 4] = {};
 		for (UINT i = 0; i < info.Textures; i++) bindings[i] = { 1, i, NVR_EXT_BIND_SAMPLED_IMAGE, i, NVR_EXT_VIEW_2D, FALSE, 0 };
 		bindings[info.Textures] = { 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 };
 		for (UINT s = 0; s < 3; s++) bindings[info.Textures + 1 + s] = { 0, 0, NVR_EXT_BIND_SAMPLER, s, NVR_EXT_VIEW_2D, FALSE, 16 + 4 * s };
@@ -867,7 +865,7 @@ bool AmbientLightEffect::ExtDrawUbo(ExtShader Shader, IDirect3DSurface9* const* 
 	ID3D9NvrExtSampler* samplers[3] = { DxvkCompute::PointClamp(), DxvkCompute::LinearClamp(), DxvkCompute::PointWrap() };
 	if (!pass.Pipeline || !samplers[0] || !samplers[1] || !samplers[2]) return false;
 
-	NVR_EXT_RESOURCE_BINDING resources[16 + 4] = {};
+	NVR_EXT_RESOURCE_BINDING resources[24 + 4] = {};
 	IDirect3DBaseTexture9* standIn = ExtFileTexture("TESR_DepthBuffer");
 	for (UINT i = 0; i < info.Textures; i++) {
 		IDirect3DBaseTexture9* texture = Textures[i];
@@ -997,7 +995,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	D3DVIEWPORT9 original = {};
 	D3DSURFACE_DESC half = {};
 	if (!ExtOn() || !scene || !prepTexture || !prepSurface || !bufferTexture[0] || !bufferTexture[1] || !bufferSurface[0] ||
-		!bufferSurface[1] || !historyTexture[0] || !historyTexture[1] || !historySurface[0] || !historySurface[1] ||
+		!bufferSurface[1] || !bentTexture || !bentSurface || !historyTexture[0] || !historyTexture[1] || !historySurface[0] || !historySurface[1] ||
 		!occlusionHistory[0] || !occlusionHistory[1] || !occlusionHistorySurface[0] || !occlusionHistorySurface[1] ||
 		FAILED(Device->GetViewport(&original)) || FAILED(bufferSurface[0]->GetDesc(&half))) {
 		static bool reported = false;
@@ -1146,17 +1144,25 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	D3DXVECTOR4 reach(minReach ? 1.0f : 0.0f, minReachTexels, albedoFallbackCap, RtAmbient::Current.RtFarFade ? 1.0f : 0.0f);
 
 	const bool shadow = foldShadow;
-	const bool albedoNeeded = gridOn || giOn || rtGI != nullptr || interiorMode
+	const bool albedoNeeded = multiBounceAO || gridOn || giOn || rtGI != nullptr || interiorMode
 		|| (TheShaderManager->GameState.isExterior && exteriorBalance)
 		|| AmbientReplaceActive() || Constants.Data2.w > 0.5f;
 	const bool albedoOn = albedoBuffer && albedoNeeded && CapturedNormals::AlbedoData.x > 0.5f && CapturedNormals::AlbedoTexture != nullptr;
-	IDirect3DBaseTexture9* const albedoTexture = albedoOn ? FdIndirect::ALAlbedo(Device, ExtFileTexture("TESR_DepthBuffer")) : nullptr;
+	// Direct G-buffer albedo + material binding (inline metal-split in GLSL; eliminates full-res FdIndirect::ALAlbedo D3D9 pass).
+	IDirect3DBaseTexture9* const albedoTexture = albedoOn ? (IDirect3DBaseTexture9*)CapturedNormals::AlbedoTexture : nullptr;
+	IDirect3DBaseTexture9* const materialTexture = (CapturedNormals::MaterialData.x > 0.5f && CapturedNormals::MaterialTexture)
+		? (IDirect3DBaseTexture9*)CapturedNormals::MaterialTexture : nullptr;
+	float albedoMetalGain = 0.0f;
+	if (albedoOn && materialTexture && FdIndirect::ALAlbedoOn()) {
+		albedoMetalGain = TheSettingManager->GetSettingF("Main.Main.Quality", "DeferredALAlbedoGain");
+		albedoMetalGain = albedoMetalGain < 0.25f ? 0.25f : albedoMetalGain > 3.0f ? 3.0f : albedoMetalGain;
+	}
 	IDirect3DBaseTexture9* const rawNormals = ExtFileTexture("TESR_NormalsBuffer");
 	IDirect3DBaseTexture9* const shadingNormals = ((gridOn || giOn || rtGI != nullptr) && FdIndirect::BumpedNormalsOn())
 		? FdIndirect::ShadingNormals(Device, rawNormals, ExtFileTexture("TESR_DepthBuffer"))
 		: nullptr;
 	const bool bumpedGrid = shadingNormals && shadingNormals != rawNormals;
-	D3DXVECTOR4 bump(bumpedGrid ? 1.0f : 0.0f, roomShareScaleOffset, 0.0f, 0.0f);
+	D3DXVECTOR4 bump(bumpedGrid ? 1.0f : 0.0f, roomShareScaleOffset, multiBounceAO ? 1.0f : 0.0f, albedoMetalGain);
 	if (albedoOn && !albedoLogged) {
 		albedoLogged = true;
 		Logger::Log("UNOFFICIAL AmbientLight: AlbedoBuffer on: the bounce takes the surfaces' own colour from TESR_AlbedoBuffer where written (elsewhere, grass for one, the guessed colour capped at %.2f: AlbedoFallbackCap)", albedoFallbackCap > 0.0f ? albedoFallbackCap : 0.6f);
@@ -1236,7 +1242,7 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			IDirect3DTexture9* rtGIClean = rtGI ? ao->RtDenoisedGI(Device) : nullptr;
 			IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 			IDirect3DBaseTexture9* rtTextures[] = { prepTexture, rtVis ? rtVis : rtRaw, rtGIUsed ? (IDirect3DBaseTexture9*)rtGIUsed : (IDirect3DBaseTexture9*)rtRaw };
-			drawn = ExtDrawUbo(ExtEstimateRT, targets, 1, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reducedRect, uniforms);
+			drawn = ExtDrawUbo(ExtEstimateRT, targets, 2, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reducedRect, uniforms);
 			if (drawn && rtGI) giDrawn = true;
 			giDenoised = drawn && rtGIClean && giSingleHistory;
 			giNoBlur = drawn && rtGIClean;
@@ -1283,14 +1289,15 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			drawn = ExtDrawUbo(ExtPrepare, targets, 1, textures, 0, reducedRect, uniforms);
 		}
 		else if (p == 1) {
+			IDirect3DSurface9* estTargets[2] = { bufferSurface[0], bentSurface };
 			IDirect3DBaseTexture9* textures[] = { prepTexture, BlueNoiseTexture(), giLightTexture };
-			drawn = estimateRT(targets);
-			if (!drawn && giLightReady) drawn = giDrawn = ExtDrawUbo((ExtShader)(ExtGIEstimate0 + giQuality), targets, 1, textures, 0, reducedRect, uniforms);
+			drawn = estimateRT(estTargets);
+			if (!drawn && giLightReady) drawn = giDrawn = ExtDrawUbo((ExtShader)(ExtGIEstimate0 + giQuality), estTargets, 2, textures, 0, reducedRect, uniforms);
 			if (!drawn) {
 				IDirect3DTexture9* rtGIClean = rtGI && rtAO ? rtAO->RtDenoisedGI(Device) : nullptr;
 				IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
 				textures[2] = rtGIUsed;
-				drawn = ExtDrawUbo(ExtEstimate, targets, 1, textures, rtGIUsed ? 0x100u : 0u, reducedRect, uniforms);
+				drawn = ExtDrawUbo(ExtEstimate, estTargets, 2, textures, rtGIUsed ? 0x100u : 0u, reducedRect, uniforms);
 				if (drawn && rtGIUsed) {
 					giDrawn = true;
 					giDenoised = rtGIClean && giSingleHistory;
@@ -1299,22 +1306,24 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			}
 		}
 		else if (p == 2 || p == 3) {
-			IDirect3DBaseTexture9* textures[] = { depth, bufferTexture[p == 2 ? 0 : 1] };
-			drawn = ExtDrawUbo(ExtBlur, targets, 1, textures, (p == 3 ? 1u : 0u) | (giNoBlur ? 2u : 0u) | (giNoBlur && giGrassBlur ? 4u : 0u), reducedRect, uniforms);
+			IDirect3DBaseTexture9* textures[] = { depth, bufferTexture[p == 2 ? 0 : 1], materialTexture };
+			drawn = ExtDrawUbo(ExtBlur, targets, 1, textures,
+				(p == 3 ? 1u : 0u) | (giNoBlur ? 2u : 0u) | (giNoBlur && giGrassBlur ? 4u : 0u) | (materialTexture ? 8u : 0u), reducedRect, uniforms);
 		}
 		else if (p == 4) {
 			const bool objectMotion = ObjectMotion::Ready();
 			if (giDrawn && giTest != 1) {
 				IDirect3DBaseTexture9* giTextures[] = { bufferTexture[0], prepTexture, occlusionHistory[readIndex], historyTexture[readIndex],
-					objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr };
+					objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr, bentTexture };
 				drawn = ExtDrawUbo(ExtGIAccumulate, targets, 2, giTextures, (giDenoised ? 1u : 0u) | (objectMotion ? 4u : 0u), reducedRect, uniforms);
 			}
 			if (!drawn) giDrawn = false;
-			IDirect3DBaseTexture9* textures[] = { bufferTexture[0], prepTexture, occlusionHistory[readIndex], objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr };
+			IDirect3DBaseTexture9* textures[] = { bufferTexture[0], prepTexture, occlusionHistory[readIndex],
+				objectMotion ? (IDirect3DBaseTexture9*)ObjectMotion::Texture : nullptr, bentTexture };
 			if (!drawn) drawn = ExtDrawUbo(ExtAccumulate, targets, 2, textures, objectMotion ? 4u : 0u, reducedRect, uniforms);
 		}
 		else if (p == 5) {
-			IDirect3DBaseTexture9* textures[] = { scene, depth, viewModel, occlusionHistory[writeIndex], normals, grid, gridColourTex, albedoTexture };
+			IDirect3DBaseTexture9* textures[] = { scene, depth, viewModel, occlusionHistory[writeIndex], normals, grid, gridColourTex, albedoTexture, materialTexture };
 			drawn = ExtDrawUbo(ExtStats, targets, 1, textures, 0, statsViewport, uniforms);
 		}
 		else if (p == 6) {
@@ -1326,10 +1335,10 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 			IDirect3DBaseTexture9* balance = interiorMode ? balanceTexture[balanceRuns ? balanceWrite : balanceRead] : nullptr;
 			IDirect3DBaseTexture9* texturesGI[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
 				occlusionHistory[writeIndex], waveStage, grid, gridColourTex, balance, bufferTexture[0], albedoTexture,
-				giDebugTexture ? giDebugTexture : historyTexture[writeIndex], shadingNormals };
+				giDebugTexture ? giDebugTexture : historyTexture[writeIndex], shadingNormals, materialTexture };
 			IDirect3DBaseTexture9* texturesPlain[] = { scene, sunFar, depth, normals, ExtFileTexture("TESR_PointShadowBuffer"), skyTexture, viewModel,
 				occlusionHistory[writeIndex], waveStage, grid, gridColourTex, balance, bufferTexture[0], albedoTexture,
-				shadingNormals };
+				shadingNormals, materialTexture };
 			const UINT variant = (skyTexture ? 1u : 0u) | (waveStage ? 2u : 0u);
 			D3DVIEWPORT9 applyViewport = original;
 			if (RenderRect::Active()) {

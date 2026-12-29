@@ -18,12 +18,14 @@ layout(set = 1, binding = 9)  uniform texture2D t_gridAccum;         // NVR_Grid
 layout(set = 1, binding = 10) uniform texture2D t_gridAccumColor;    // NVR_GridAccumColor (LINEAR)
 layout(set = 1, binding = 11) uniform texture2D t_balance;           // NVR_ALBalance (NVR_ALHistory's stage)
 layout(set = 1, binding = 12) uniform texture2D t_buffer;            // NVR_ALBuffer
-layout(set = 1, binding = 13) uniform texture2D t_albedo;            // NVR_ALAlbedo (FdIndirect::ALAlbedo when active; cb.alFlags.z)
+layout(set = 1, binding = 13) uniform texture2D t_albedo;            // CapturedNormals::AlbedoTexture (cb.alFlags.z)
 #ifdef NVR_GI_APPLY
 layout(set = 1, binding = 14) uniform texture2D t_gi;                // NVR_AmbientLightHistory (this frame's)
 layout(set = 1, binding = 15) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
+layout(set = 1, binding = 16) uniform texture2D t_material;          // CapturedNormals::MaterialTexture (inline metal split; cb.alBump.w)
 #else
 layout(set = 1, binding = 14) uniform texture2D t_shadingNormals;    // NVR_ALShadingNormals (DeferredBumpedNormals; cb.alBump.x)
+layout(set = 1, binding = 15) uniform texture2D t_material;          // CapturedNormals::MaterialTexture (inline metal split; cb.alBump.w)
 #endif
 
 layout(location = 0) out vec4 o_color;
@@ -207,7 +209,7 @@ vec3 ApplyInteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
             const vec3 tapLin = linearize(pointLod(t_source, tapRuv).rgb);
             const vec4 tapAlb = cb.alFlags.z > 0.5 ? pointLod(t_albedo, tapRuv) : vec4(0.0);
             const float tapAlbLum = (tapAlb.a > 0.5)
-                ? max(luma(clamp(tapAlb.rgb, vec3(0.0), vec3(0.85))), 0.04)
+                ? max(luma(AlbedoDiffuse(tapAlb, t_material, tapRuv)), 0.04)
                 : max(luma(SurfaceColourCap(tapLin, FallbackCap())), 0.04);
             const float tapIrrad = clamp(luma(tapLin) / tapAlbLum, 0.0, cellFillLum * 4.0);
 
@@ -229,7 +231,7 @@ vec3 ApplyInteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
     // Protect emissive glow maps (a.rgb ~ 0 and linLum >> cellFillLum) while allowing dark unlit metal slides to darken cleanly.
     const float dimGuard = 1.0 - smoothstep(1.8 * cellFillLum, 4.0 * cellFillLum, linLum);
     const vec3 vmEffAlbedo = (vmAlb4.a > 0.5)
-        ? max(clamp(vmAlb4.rgb, vec3(0.0), vec3(0.85)), vec3(0.18) * dimGuard)
+        ? max(AlbedoDiffuse(vmAlb4, t_material, ruv), vec3(0.18) * dimGuard)
         : albedo;
     const float vmFillScale = max(1.0 - cb.alBump.y, 1.0) * 1.45;
     const float vmAmbFrac = clamp(luma(vmEffAlbedo * cb.alScene.rgb) * vmFillScale / linLum, 0.0, 1.0);
@@ -246,7 +248,7 @@ vec3 ApplyInteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
         // UNOFFICIAL 2026-12-16: Never apply a fake minimum albedo floor onto metallic/black viewmodel surfaces;
         // NVR_ALAlbedo already encodes baseAlbedo * (1 - metal), so metals stay free of flat yellow diffuse GI haze.
         vec3 vmBounceAlb = (vmAlb4.a > 0.5)
-            ? clamp(vmAlb4.rgb, vec3(0.0), vec3(0.85))
+            ? AlbedoDiffuse(vmAlb4, t_material, ruv)
             : SurfaceColourCap(lin, FallbackCap());
         float hemiWrap = 1.0;
         if (cb.alBump.x > 0.5) {
@@ -305,7 +307,7 @@ vec3 ApplyExteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
             const vec3 tapLin = linearize(pointLod(t_source, tapRuv).rgb);
             const vec4 tapAlb = cb.alFlags.z > 0.5 ? pointLod(t_albedo, tapRuv) : vec4(0.0);
             const float tapAlbLum = (tapAlb.a > 0.5)
-                ? max(luma(clamp(tapAlb.rgb, vec3(0.0), vec3(0.85))), 0.04)
+                ? max(luma(AlbedoDiffuse(tapAlb, t_material, tapRuv)), 0.04)
                 : max(luma(SurfaceColourCap(tapLin, FallbackCap())), 0.04);
             const float tapIrrad = clamp(luma(tapLin) / tapAlbLum, 0.0, extAmbLum * 6.0);
 
@@ -330,7 +332,7 @@ vec3 ApplyExteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
     const vec4 vmAlb4 = cb.alFlags.z > 0.5 ? pointLod(t_albedo, ruv) : vec4(0.0);
     const float dimGuard = 1.0 - smoothstep(1.8 * extAmbLum, 4.0 * extAmbLum, linLum);
     const vec3 vmEffAlbedo = (vmAlb4.a > 0.5)
-        ? max(clamp(vmAlb4.rgb, vec3(0.0), vec3(0.85)), vec3(0.14) * dimGuard)
+        ? max(AlbedoDiffuse(vmAlb4, t_material, ruv), vec3(0.14) * dimGuard)
         : albedo;
     const float vmAmbFrac = clamp(luma(vmEffAlbedo * extAmbRgb) * 1.65 / linLum, 0.0, 1.0);
 
@@ -355,7 +357,7 @@ vec3 ApplyExteriorViewModelLighting(vec3 lin, vec3 albedo, vec2 ruv, vec2 scale,
 #ifdef NVR_GI_APPLY
     if (dot(localGI, vec3(1.0)) > 1.0e-5) {
         vec3 vmBounceAlb = (vmAlb4.a > 0.5)
-            ? clamp(vmAlb4.rgb, vec3(0.0), vec3(0.85))
+            ? AlbedoDiffuse(vmAlb4, t_material, ruv)
             : SurfaceColourCap(lin, FallbackCap());
         float hemiWrap = 1.0;
         if (cb.alBump.x > 0.5) {
@@ -401,6 +403,7 @@ vec4 Apply(vec2 uv, bool sky) {
     const bool nearVm = depth < 160.0;
     bool fastBilinear = false;
     vec4 ambient;
+    vec3 bentWorld = vec3(0.0, 0.0, 1.0);
     {
         vec2 uv00 = clamp((base + 0.5) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
         vec2 uv10 = clamp((base + vec2(1.5, 0.5)) * cb.alLayout.zw, 0.5 * cb.alLayout.zw, maxHalfUV);
@@ -416,10 +419,14 @@ vec4 Apply(vec2 uv, bool sky) {
         if (fastBilinear) {
             vec2 linUV = clamp(position + 0.5, vec2(0.5), scale / cb.alLayout.zw - 0.5) * cb.alLayout.zw;
             ambient = vec4(0.0, 0.0, 0.0, linearLod(t_occlusionHistory, linUV).r);
+            // Point-sample octahedral bent normal (already spatially+temporally smoothed in Accumulate) to avoid z<0 oct wrap seams.
+            bentWorld = OctDecode(clamp(pointLod(t_occlusionHistory, linUV).ba, 0.0, 1.0));
 #ifdef NVR_GI_APPLY
             ambient.rgb = linearLod(t_gi, linUV).rgb;
 #endif
         } else {
+            vec3 bentSum = vec3(0.0);
+            vec3 nearestBent = vec3(0.0, 0.0, 1.0);
             for (int y = 0; y < 2; y++) {
                 for (int x = 0; x < 2; x++) {
                     vec2 tapUV = (y == 0) ? ((x == 0) ? uv00 : uv10) : ((x == 0) ? uv01 : uv11);
@@ -429,17 +436,24 @@ vec4 Apply(vec2 uv, bool sky) {
                     float weight = (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
                     float closeness = abs(tapDepth - depth) / tolerance;
                     weight *= mix(1.0 / (1.0 + closeness), saturate(1.0 - closeness), edgeReject);
-                    vec4 value = vec4(0.0, 0.0, 0.0, pointLod(t_occlusionHistory, tapUV).r);
+                    vec4 occTap = pointLod(t_occlusionHistory, tapUV);
+                    vec4 value = vec4(0.0, 0.0, 0.0, occTap.r);
 #ifdef NVR_GI_APPLY
                     value.rgb = pointLod(t_gi, tapUV).rgb;
 #endif
+                    vec3 tapBent = OctDecode(clamp(occTap.ba, 0.0, 1.0));
                     sum += value * weight;
+                    bentSum += tapBent * weight;
                     weights += weight;
-                    if (closeness < nearestCloseness) { nearestCloseness = closeness; nearestValue = value; }
+                    if (closeness < nearestCloseness) { nearestCloseness = closeness; nearestValue = value; nearestBent = tapBent; }
                 }
             }
             ambient = sum / weights;
-            if (edgeReject > 0.5 && weights < 0.01) ambient = nearestCloseness < 1.0e8 ? nearestValue : vec4(0.0, 0.0, 0.0, 1.0);
+            bentWorld = safeNormalize(bentSum, nearestBent);
+            if (edgeReject > 0.5 && weights < 0.01) {
+                ambient = nearestCloseness < 1.0e8 ? nearestValue : vec4(0.0, 0.0, 0.0, 1.0);
+                bentWorld = nearestCloseness < 1.0e8 ? nearestBent : vec3(0.0, 0.0, 1.0);
+            }
         }
     }
 
@@ -476,15 +490,16 @@ vec4 Apply(vec2 uv, bool sky) {
     // Preserve GTAO contact shadows at close-up grass clump bases (<=180u) while damping mid/far swaying blade shimmer
     const float busyKeep = mix(0.62, 0.25, smoothstep(180.0, 650.0, depth));
     ao = viewModel ? 1.0 : mix(ao, mix(1.0, ao, busyKeep), busy);
-    // Fetch t_albedo once and reuse across SurfaceAlbedo and NVR_GI_APPLY (saves 1 full-res RGBA16F fetch/px).
-    const bool needAlbedo = viewModel || (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
+    // Fetch t_albedo once and reuse across SurfaceAlbedo, MultiBounceAO, and NVR_GI_APPLY.
+    const bool needAlbedo = viewModel || (cb.alBump.z > 0.5) || (cb.gridData.x > 0.0) || (AL_INTERIOR_X > 0.5) || (cb.alInterior.w > 0.0) || (AL_DEBUG_VIEW > 0.5);
 #ifdef NVR_GI_APPLY
     const bool needAlbTex = (needAlbedo || !viewModel) && (cb.alFlags.z > 0.5);
 #else
     const bool needAlbTex = needAlbedo && (cb.alFlags.z > 0.5);
 #endif
     const vec4 albTex4 = needAlbTex ? pointLod(t_albedo, ruv) : vec4(0.0);
-    vec3 albedo = needAlbedo ? (albTex4.a > 0.5 ? clamp(albTex4.rgb, vec3(0.0), vec3(0.85)) : SurfaceColourCap(lin, FallbackCap())) : vec3(0.0);
+    vec3 albedo = needAlbedo ? (albTex4.a > 0.5 ? AlbedoDiffuse(albTex4, t_material, ruv) : SurfaceColourCap(lin, FallbackCap())) : vec3(0.0);
+    vec3 aoRgb = (cb.alBump.z > 0.5) ? MultiBounceAO(ao, albedo) : vec3(ao);
     vec3 gridBounce = vec3(0.0);
     bool giReliefComputed = false;
     float giReliefCached = 1.0;
@@ -492,10 +507,11 @@ vec4 Apply(vec2 uv, bool sky) {
     bool hasCenterN = false;
     vec3 centerSmooth = vec3(0.0), centerRawBumped = vec3(0.0);
     float centerBLen2 = 0.0;
+    const bool needSmoothN = (cb.gridData.x > 0.0) || (!viewModel && AL_INTERIOR_X <= 0.5);
+    vec3 smoothNormal = needSmoothN ? normalize(GetWorldNormalLod(t_normals, ruv)) : vec3(0.0, 0.0, 1.0);
     if (cb.gridData.x > 0.0) {
         vec3 cameraRelative = viewModel ? vec3(0.0) : toWorld(uv) * depth;
-        vec3 smoothNormal = normalize(GetWorldNormalLod(t_normals, ruv));
-        vec3 normal = smoothNormal;
+        vec3 normal = viewModel ? smoothNormal : normalize(mix(smoothNormal, bentWorld, 0.45));
         if (cb.alBump.x > 0.5) {
             vec3 rawBumped = GetWorldNormalLod(t_shadingNormals, ruv);
             float bLen2 = dot(rawBumped, rawBumped);
@@ -505,7 +521,7 @@ vec4 Apply(vec2 uv, bool sky) {
             centerBLen2 = bLen2;
             if (bLen2 > 0.25) {
                 vec3 bumpedNormal = rawBumped * inversesqrt(bLen2);
-                normal = normalize(mix(smoothNormal, bumpedNormal, 0.70));
+                normal = normalize(mix(normal, bumpedNormal, 0.65));
             }
         }
         gridBounce = GridBounce(t_gridAccum, t_gridAccumColor, cameraRelative, normal) * (cb.gridData.x * ao);
@@ -520,6 +536,12 @@ vec4 Apply(vec2 uv, bool sky) {
     }
     if (AL_DEBUG_VIEW > 8.5) return delinearize(vec4(AL_DEBUG_VIEW < 9.5 ? gridBounce : albedo, 1.0));
     if (AL_INTERIOR_X > 0.5 && cb.gridData.x > 0.0) gridBounce *= pointLod(t_balance, vec2(0.5, 0.5)).x;
+#ifdef NVR_GI_APPLY
+    // Hybrid GI energy conservation: where SSGI/RTGI provides local bounce, smoothly dial LightGrid back to off-screen fill.
+    if (!viewModel && cb.gridData.x > 0.0 && cb.data.z > 0.0) {
+        gridBounce *= mix(1.0, 0.35, saturate(luma(giLight) * 2.5));
+    }
+#endif
     if (AL_DEBUG_VIEW > 7.5) {
         vec3 cameraRelative = toWorld(uv) * depth;
         vec3 c = floor((cameraRelative - cb.gridOrigin.xyz) / cb.gridOrigin.w);
@@ -558,17 +580,19 @@ vec4 Apply(vec2 uv, bool sky) {
             }
         }
         const float q = max(AL_INTERIOR_X - 1.0, 0.0);
-        lin = lin * (1.0 - ((1.0 - ao) + ao * q) * ambFrac) + gridBounce * albedo;
+        lin = lin * (vec3(1.0) - ((vec3(1.0) - aoRgb) + aoRgb * q) * ambFrac) + gridBounce * albedo;
     } else {
-        // UNOFFICIAL 2026-11-11 (sungi) ExteriorBalance + AmbientReplace (AmbientLight.fx.hlsl Apply, line for line)
+        // ExteriorBalance + AmbientReplace + MultiBounce Colored GTAO + Occlusion-Attenuated Bent-Normal Sky Bias
+        const float bentSkyScale = mix(1.0, clamp(1.0 + (bentWorld.z - smoothNormal.z) * 0.30, 0.75, 1.12), saturate((1.0 - ao) * 2.0));
+        const vec3 aoExt = clamp(aoRgb * bentSkyScale, vec3(DarkestAO), vec3(1.0));
         vec3 lit;
         if (cb.alInterior.w > 0.0) {
             const float linLum = max(luma(lin), 1.0e-5);
             const float ambFrac = clamp(luma(albedo * cb.alScene.rgb * cb.alInterior.w) / linLum, 0.0, 1.0);
             const float keepShare = 1.0 - cb.alInterior.y * (1.0 - cb.alInterior.z);
-            lit = lin * (1.0 - ambFrac + keepShare * ambFrac * ao);
+            lit = lin * (vec3(1.0) - vec3(ambFrac) + keepShare * ambFrac * aoExt);
         } else {
-            lit = lin * ao;
+            lit = lin * aoExt;
         }
         if (sky) lit = SkyTake(lit, max(skyFactor.x, DarkestAO), skyFactor.y, cb.aoSky5.x, cb.aoSky5.w);
         lin = lit + gridBounce * albedo;
@@ -577,7 +601,7 @@ vec4 Apply(vec2 uv, bool sky) {
     if (!viewModel) {
         vec3 bounceAlbedo;
         if (albTex4.a > 0.5) {
-            bounceAlbedo = clamp(albTex4.rgb, vec3(0.0), vec3(0.85));
+            bounceAlbedo = AlbedoDiffuse(albTex4, t_material, ruv);
         } else {
             vec3 c0 = linearize(pointLod(t_source, ruv).rgb);
             vec3 localSum = c0;

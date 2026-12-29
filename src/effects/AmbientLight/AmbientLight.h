@@ -23,6 +23,9 @@ public:
 	IDirect3DSurface9*	prepSurface = nullptr;
 	IDirect3DTexture9*	bufferTexture[2] = {};		// rgb bounce, a visibility (A16B16G16R16F), ping-pong for the blur
 	IDirect3DSurface9*	bufferSurface[2] = {};
+	IDirect3DTexture9*	bentTexture = nullptr;		// rg oct-encoded world bent normal from Estimate MRT1 (A16B16G16R16F)
+	IDirect3DSurface9*	bentSurface = nullptr;
+	bool				multiBounceAO = true;		// Jimenez 2016 analytical colored multi-bounce GTAO
 	bool				buffersTried = false;
 	D3DXVECTOR4			sceneLight = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 1.0f);	// the light every surface gets (linear; Render)
 	// UNOFFICIAL 2026-10-14 Temporal: the bounce kept from frame to frame (rgb bounce, a view depth; A16B16G16R16F), one read
