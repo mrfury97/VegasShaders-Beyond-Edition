@@ -10,6 +10,7 @@ class AmbientLightEffect : public EffectRecord
 public:
 	// UNOFFICIAL 2026-11-12 (memleak) idle targets (core/TextureManager.h, EffectRecord::TargetParkable): the half-size buffers (prep, the two results, both histories, stats, balance, the GI light). NOT the light grid's (NVR_Grid*): Reflections keeps their pointers in its own slots (GridLightSlot / GridColorSlot)
 	bool	TargetParkable(const char* SamplerName) override { return strncmp(SamplerName, "NVR_AmbientLight", 16) == 0; }
+	bool	VulkanOnly() const override { return true; }
 	AmbientLightEffect() : EffectRecord("AmbientLight") {};
 
 	struct ConstantsStruct {
@@ -23,13 +24,6 @@ public:
 	IDirect3DTexture9*	bufferTexture[2] = {};		// rgb bounce, a visibility (A16B16G16R16F), ping-pong for the blur
 	IDirect3DSurface9*	bufferSurface[2] = {};
 	bool				buffersTried = false;
-	CachedHandle		paramLayout, paramFlags, paramTemporal, paramReproject, paramReach;
-	CachedHandle		paramSunFarFlags;	// UNOFFICIAL 2026-10-19 SunFar (NVR_SunFarFlags)
-	CachedHandle		paramGI;			// UNOFFICIAL 2026-11-03 NVR_ALGI: the RT bounce light in the D3D9 passes (Render)
-	CachedHandle		paramRT;			// UNOFFICIAL 2026-11-13 NVR_ALRT: the RT occlusion in the D3D9 Estimate (Render)
-	CachedHandle		paramBump;			// NVR_ALBump: DeferredBumpedNormals shading normals bound for GI Apply
-	CachedHandle		paramScene;					// UNOFFICIAL 2026-10-18 (ambfix): NVR_ALScene, the scene's own light
-	CachedHandle		techSky;					// UNOFFICIAL 2026-10-20 (skyamb) Skylighting: technique AmbientLightSky
 	D3DXVECTOR4			sceneLight = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 1.0f);	// the light every surface gets (linear; Render)
 	// UNOFFICIAL 2026-10-14 Temporal: the bounce kept from frame to frame (rgb bounce, a view depth; A16B16G16R16F), one read
 	// while the other is written, and last frame's camera to find each spot in it.
@@ -67,7 +61,6 @@ public:
 	float				ambientReplaceInterior = 0.0f, ambientReplaceInteriorKey = 0.0f, ambientFloorInterior = 0.3f;
 	int					roomGiState = 0;
 	bool				roomShareSet = false;	// NVR_ALRoom was set last frame (Render sets it back to 0 once after)
-	CachedHandle		paramRoom;
 	void				RoomGIApply(bool room);
 	void				RoomGIFrame(bool outdoors, bool rt);
 	bool				AmbientReplaceActive() const;	// UNOFFICIAL 2026-11-11 (sungi p2) outdoors and AmbientReplace > 0 (AmbientOcclusion forces the sky-miss weight)
@@ -86,7 +79,6 @@ public:
 	double				gridPendingOrigin1[3] = {};	// the fine level's corner for the grid being made (absolute world)
 	double				gridOrigin1[3] = {};		// ... and for the finished grid
 	bool				gridFineValid = false;		// the finished grid has a fine level
-	CachedHandle		paramGridOrigin1;
 	float				gridBounce = 0.0f;		// strength (0: off, nothing made or drawn)
 	float				gridCell = 200.0f;		// cell size, world units
 	int					gridSteps = 8;			// spreading steps
@@ -94,7 +86,6 @@ public:
 	float				gridBlocking = 1.0f;	// how much the surfaces in a cell stop light crossing it
 	IDirect3DTexture9*	gridGeometry = nullptr;	// per cell: the surfaces' average normal and cover (blocking; A16B16G16R16F)
 	IDirect3DSurface9*	gridGeometrySurface = nullptr;
-	CachedHandle		paramGridStep, paramGridShift, paramGridScreen;
 	float				gridScreenStrength = 6.0f;	// GridScreenStrength
 	float				gridColour = 0.25f;			// UNOFFICIAL 2026-10-18 (ambfix) GridColour: share of the grid light's own colour kept
 	// UNOFFICIAL 2026-10-18 (ambfix2) indoor balance (InteriorBalance, InteriorBounceShare; passes 5-6 of AmbientLight.fx.hlsl).
@@ -125,22 +116,9 @@ public:
 	// where a character's triangles are 100-300 pixels across and the pixel reach covered only a band at each edge). NVR_ALEdges.z, 0 off.
 	float				normalSmoothingWorld = 0.0f;
 	float				horizonBias = 0.0f;
-	CachedHandle		paramEdges, techSmooth;
 	bool				prepared = false;			// RenderPrepare drew Prepare + the smoothing this frame (Render skips its Prepare)
-	bool	RenderPrepare(IDirect3DDevice9* Device);	// ShaderManager, before the AO's sky pass: Prepare, then technique AmbientLightSmooth
+	bool	RenderPrepare(IDirect3DDevice9* Device);	// ShaderManager, before the AO's sky pass: Prepare, then smoothing
 	IDirect3DTexture9* SmoothedNormals() const { return prepared ? prepTexture : nullptr; }
-	// UNOFFICIAL 2026-10-25 (NVR DXVK) [Main.Main.Performance] AmbientLightSmoothCompute: technique AmbientLightSmooth's two passes as
-	// one compute dispatch (src\hlsl\NewVegas\Compute\AmbientLightSmooth.comp) into smoothResult, copied into the prep. False = not
-	// done (off, no extension, reach above SmoothComputeMaxReach, or failed: logged once, the D3D9 passes for the session).
-	static const int	SmoothComputeMaxReach = 64;	// the shader's shared memory holds pass X for 256 rows = a tile + 2 x the reach
-	ID3D9NvrExtPipeline*	smoothPipeline = nullptr;
-	ID3D9NvrExtBuffer*		smoothResult = nullptr;	// width x height RGBA32F (the prep's format)
-	UINT				smoothWidth = 0, smoothHeight = 0;
-	bool				smoothComputeFailed = false;
-	bool				smoothComputeReachLogged = false;
-	UINT				smoothComputeFrames = 0;
-	bool	SmoothCompute(IDirect3DDevice9* Device, IDirect3DSurface9* Target, UINT Width, UINT Height);
-	void	SmoothComputeRelease();
 	void	OnDeviceLost(bool shutdown = false);
 	IDirect3DTexture9*	statsTexture = nullptr;			// per sample: light, the occlusion's darkening, the bounce (luma)
 	IDirect3DSurface9*	statsSurface = nullptr;
@@ -148,7 +126,6 @@ public:
 	IDirect3DSurface9*	balanceSurface[2] = {};
 	int					balanceIndex = 0;			// the one holding last frame's
 	bool				balanceValid = false;
-	CachedHandle		paramInterior;
 	// UNOFFICIAL 2026-10-14 screen memory (indoors, at night): per cell the light its surfaces showed on screen (ScreenInject).
 	IDirect3DTexture9*	gridScreen[2] = {};			// harmonics (A16B16G16R16F, the atlas), ping-pong
 	IDirect3DSurface9*	gridScreenSurface[2] = {};
@@ -160,12 +137,9 @@ public:
 	IDirect3DTexture9*	gridScreenWalls[2] = {};	// A16B16G16R16F, the atlas
 	IDirect3DSurface9*	gridScreenWallsSurface[2] = {};
 	bool				gridWallsValid = false;		// the memory at gridScreenIndex holds walls
-	CachedHandle		paramGridWalls;
 	// UNOFFICIAL 2026-10-22 (lightgrid2) GridLamps: the game's lamps light the grid's surfaces (indoors and at night).
-	static const int	GridLampsMax = 32;			// AmbientLight.fx.hlsl GridLampsMax
+	static const int	GridLampsMax = 32;			// AmbientLight.glsl GridLampsMax
 	float				gridLamps = 4.0f;			// strength (0: off)
-	CachedHandle		paramGridLamps, paramGridLampColors, paramGridLampInfo;
-	int		SetGridLamps();						// fills NVR_GridLamps*; returns how many
 	int					gridScreenIndex = 0;
 	bool				gridScreenValid = false;
 	double				gridScreenOrigin[3] = {};	// the grid corner the memory was stored for
@@ -205,7 +179,6 @@ public:
 	float				gridSunTexel = 1.0f;		// world units per sun map texel
 	D3DXMATRIX			gridSunToGrid, gridToSun;
 	ShadowsExteriorEffect::ShadowMapSettings gridSunMap = {};
-	CachedHandle		paramGridOrigin, paramGridData, paramGridLight, paramGridSunToGrid, paramGridToSun;
 
 	int		FillGridLamps(D3DXVECTOR4* outPos, D3DXVECTOR4* outColor);	// collects nearest GridLampsMax lamps in relative space
 	bool	RenderGridExt(bool sun, bool screen, bool fine, bool walls, bool colour, const D3DXVECTOR4& origin, const D3DXVECTOR4& data,
@@ -220,30 +193,17 @@ public:
 	bool				foldShadow = false;
 	bool				shadowApplied = false;
 
-	// UNOFFICIAL 2026-10-25 (NVR DXVK, core\DxvkCompute.h) [Main.Main.Performance] AmbientLightBlurCompute: passes BlurX and BlurY as
-	// one compute dispatch (src\hlsl\NewVegas\Compute\AmbientLightBlur.comp), the same result, written into bufferTexture[1] (the
-	// D3D9 BlurY writes bufferTexture[0], which the dispatch reads); the passes after it read it there. False = not done (off, no
-	// extension, or a failure: logged once, then the D3D9 passes for the session).
-	bool	RenderBlurCompute(const D3DXVECTOR4& layout, UINT width, UINT height);
-	ID3D9NvrExtPipeline*	blurPipeline = nullptr;
-	bool				blurComputeTried = false;
-	bool				blurComputeOk = false;
-	UINT				blurComputeFrames = 0;
-
-	// UNOFFICIAL 2026-10-25 (NVR DXVK, core\DxvkCompute.h) [Main.Main.Performance] NvrDxvkPasses: every pass of techniques AmbientLight /
-	// AmbientLightSky, AmbientLightGrid and AmbientLightSmooth as a Vulkan pass (src\hlsl\NewVegas\Compute\AmbientLight*.frag, AmbientLight.glsl),
-	// drawn where Render / RenderGrid / RenderPrepare draw the D3D9 pass, into the same targets with the same textures; the constants are
-	// the effect's own parameter values, read back right before each draw. ExtDraw false (off, no extension, a texture missing, a failure:
-	// ExtFailed, logged once) = that pass's D3D9 draw. AmbientLightBlurCompute / AmbientLightSmoothCompute keep their passes when on.
+	// Pure-Vulkan AmbientLight passes (src\hlsl\NewVegas\Compute\AmbientLight*.frag, AmbientLight.glsl),
+	// driven by a single direct C++-packed std140 UBO (zero ID3DXEffect or D3DX handle readbacks).
 	enum ExtShader { ExtPrepare, ExtSmooth, ExtEstimate, ExtBlur, ExtAccumulate, ExtStats, ExtReduce, ExtApply, ExtScreen, ExtInject, ExtPropagate,
 		ExtGILight, ExtGIEstimate0, ExtGIEstimate1, ExtGIEstimate2, ExtGIAccumulate, ExtGIApply, ExtGIApplyFast,
-		ExtEstimateRT, ExtShaderCount };	// ExtGI*: ComputeGI (below); ExtEstimateRT: UNOFFICIAL 2026-10-28 (fork RT) [Shaders.AmbientOcclusion.RT]
+		ExtEstimateRT, ExtShaderCount };
 	ExtPass				extPasses[ExtShaderCount][NVR_EXT_MAX_TARGETS];	// per target count
 	ExtUniformBuffer	extUniforms;
-	CachedHandle		extHandles[41];
 	bool	ExtOn() const;
-	bool	ExtSupportsRenderRect() const override { return true; }	// UNOFFICIAL 2026-11-27: all AmbientLight Vulkan passes support RenderScale rect frames
-	bool	ExtDraw(ExtShader Shader, IDirect3DSurface9* const* Targets, UINT TargetCount, IDirect3DBaseTexture9* const* Textures, UINT Variant, const D3DVIEWPORT9& Viewport);
+	bool	ExtSupportsRenderRect() const override { return true; }
+	bool	ExtDrawUbo(ExtShader Shader, IDirect3DSurface9* const* Targets, UINT TargetCount, IDirect3DBaseTexture9* const* Textures, UINT Variant, const D3DVIEWPORT9& Viewport, ID3D9NvrExtBuffer* Uniforms);
+	IDirect3DBaseTexture9* BlueNoiseTexture();
 
 	// UNOFFICIAL 2026-10-27 (NVR DXVK, deep/fork2-ssgi) [Shaders.AmbientLight.Main] ComputeGI: needs NVR DXVK with NvrDxvkPasses on (does
 	// nothing on native D3D9 or stock DXVK; off = exactly the old passes). Before Estimate, Compute\AmbientLightGILight.frag writes the

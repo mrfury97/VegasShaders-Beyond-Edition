@@ -201,10 +201,10 @@ void InteriorFoldSelfCheck(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTa
 ChainContext::ChainGuard::~ChainGuard() { if (armed) TheShaderManager->Chain.End(); }
 ChainContext::EnabledGuard::~EnabledGuard() { if (effect) effect->Enabled = was; }
 
-// Was the lambda wouldRender in RenderEffectsPreTonemapping (same body).
-static bool wouldRender(EffectRecord* effect) { return effect && effect->Enabled && effect->Effect && effect->ShouldRender(); }
-// Was the lambda renders in RenderEffects (same body).
-static bool renders(EffectRecord* effect) { return effect && effect->Enabled && effect->Effect && effect->ShouldRender(); }
+// Was the lambda wouldRender in RenderEffectsPreTonemapping (same body; IsLoaded supports VulkanOnly effects).
+static bool wouldRender(EffectRecord* effect) { return effect && effect->Enabled && effect->IsLoaded() && effect->ShouldRender(); }
+// Was the lambda renders in RenderEffects (same body; IsLoaded supports VulkanOnly effects).
+static bool renders(EffectRecord* effect) { return effect && effect->Enabled && effect->IsLoaded() && effect->ShouldRender(); }
 
 // The interior darkening pass on its own (was the lambda interiorApply in RenderEffectsPreTonemapping; body unchanged): the
 // separate pass, as it ran before (and still runs when the fold cannot).

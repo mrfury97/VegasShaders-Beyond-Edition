@@ -3195,14 +3195,14 @@ void ShaderManager::RenderEffectToRT(IDirect3DSurface9* renderTarget, EffectReco
 // UNOFFICIAL 2026-10-27 RenderScale v2: the chain's first step on its own, so TAAEffect::UpscaleAfterEffects can redraw both at full
 // size after its upscale. In a rect frame (RenderRect::On) both draw into the rect (EffectRecord / ApplyViewport).
 bool ShaderManager::PostTonemapNeedsNormals() {
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Debug)) return true;
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
 }
 
 bool ShaderManager::PostTonemapNeedsViewModelDepth() {
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
 }
@@ -3214,7 +3214,7 @@ bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 		TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 ||
 		(TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0 &&
 		 TheSettingManager->GetSettingI("Shaders.Puddles.Main", "Quality") > 0))) return true;
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Rain) || renders(Effects.Snow) || GpuParticles::Wanted() ||
 		renders(Effects.HeatHaze) || renders(Effects.DepthOfField) ||
 		renders(Effects.Bodycam))

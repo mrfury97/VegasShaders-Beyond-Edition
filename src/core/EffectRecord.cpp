@@ -66,6 +66,14 @@ void EffectRecord::DisposeEffect() {
  */
 bool EffectRecord::LoadEffect() {
 	PendingLazyLoad = false;
+	if (VulkanOnly()) {
+		usesSourceBuffer = true;
+		needsPrefill = false;
+		const bool ok = DxvkCompute::Available();
+		Enabled = ok && TheSettingManager->GetMenuShaderEnabled(Name);
+		if (ok) Logger::Log("Effect loaded (VulkanOnly): %s", Name);
+		return ok;
+	}
 	TimeLogger loadClock;
 	bool usable = false;	// what the call returns: a cache or compile result was there
 
@@ -243,8 +251,8 @@ int EffectRecord::BuildMacros(D3DXMACRO* EffectMacros) {
 /*
 * True once the effect's compiled shader is in place.
 */
-bool EffectRecord::IsLoaded() {
-	return static_cast<bool>(Effect);
+bool EffectRecord::IsLoaded() const {
+	return VulkanOnly() ? DxvkCompute::Available() : static_cast<bool>(Effect);
 }
 
 /**
@@ -851,6 +859,10 @@ IDirect3DBaseTexture9* EffectRecord::ExtFileTexture(const char* SamplerName) {
 	for (UInt32 i = 0; i < TextureShaderValuesCount; i++) {
 		const ShaderTextureValue& entry = TextureShaderValues[i];
 		if (!entry.Name.empty() && entry.Texture && entry.Name == SamplerName) return entry.Texture->Texture;
+	}
+	if (SamplerName && TheTextureManager) {
+		auto it = TheTextureManager->TextureNames.find(SamplerName);
+		if (it != TheTextureManager->TextureNames.end() && it->second) return *it->second;
 	}
 	return nullptr;
 }

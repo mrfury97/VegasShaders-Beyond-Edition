@@ -3227,7 +3227,7 @@ namespace DeepProbe {
 			Sweep.reopenMenu = PendingSweepReopen;
 			for (const auto& kv : TheShaderManager->EffectsNames) {
 				EffectRecord* e = (kv.second && *kv.second) ? *kv.second : nullptr;
-				if (!e || !e->Enabled || !e->Effect || SkipSweepEffectName(e->Name)) continue;
+				if (!e || !e->Enabled || !e->IsLoaded() || SkipSweepEffectName(e->Name)) continue;
 				if (!e->ShouldRender()) continue;
 				Sweep.items.push_back({ e, kv.first });
 			}

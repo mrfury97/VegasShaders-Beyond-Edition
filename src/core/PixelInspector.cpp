@@ -325,7 +325,7 @@ void AfterFrame(EffectRecord* Effect) {
 		if (chain.LastWriteKind() != 1) image = chain.FinalSurface();
 	}
 	else {
-		if (!Effect->Enabled || !Effect->Effect) return;
+		if (!Effect->Enabled || !Effect->IsLoaded()) return;
 		if (Effect == LastFrameEffect && LastFrameStage + 1 == Current.count) return;
 	}
 	char label[64];
