@@ -1,12 +1,8 @@
 #pragma once
 
-// UNOFFICIAL (BounceLight: Temporal, MultiBounce): the matrix that takes a point from this frame's view space to last
-// frame's clip space (BounceLight.fx.hlsl's NVR_BounceReproject), for finding last frame's bounce at the same spot.
-// From the two frames' view matrices and their inverses (NVR's: world -> view, the camera's world position in the
-// translation; TESR_ViewTransform, TESR_InvViewTransform) and last frame's projection (TESR_ProjectionTransform).
-// Worked out in double precision round the two camera positions: far from the world's origin (the Mojave's coordinates
-// run past 100 000 units) the few units the camera moves between two frames would otherwise be lost to float rounding.
-// Header only, no game types, so the bench (work\bench\bounce-gi) uses the same code.
+// UNOFFICIAL: View-space to previous-frame clip-space reprojection matrix computed in double precision
+// around camera positions so far-from-origin Mojave coordinates (>100,000 u) keep full sub-pixel accuracy.
+// Header-only, no game types (shared by AmbientLight and offline preview tests).
 inline void BounceLightReprojection(const D3DXMATRIX& viewNow, const D3DXVECTOR4& camPosNow,
 	const D3DXMATRIX& viewLast, const D3DXVECTOR4& camPosLast, const D3DXMATRIX& projLast, D3DXMATRIX* result) {
 	double rotation[3][3];

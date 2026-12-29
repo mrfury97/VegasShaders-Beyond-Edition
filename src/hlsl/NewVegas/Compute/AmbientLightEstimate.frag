@@ -33,6 +33,7 @@ layout(set = 1, binding = 2) uniform texture2D t_rtgi;       // optional NVR_RTG
 #endif
 
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_bent;
 
 float FastAcos(float x) {
     float a = abs(x);
@@ -41,9 +42,10 @@ float FastAcos(float x) {
     return x >= 0.0 ? r : 3.14159265 - r;
 }
 
-float SliceArc(float horizonCos0, float horizonCos1, float n, float cosNormal, float sinN) {
+float SliceArc(float horizonCos0, float horizonCos1, float n, float cosNormal, float sinN, out float outBentAngle) {
     float h0 = n + clamp(-FastAcos(clamp(horizonCos1, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
     float h1 = n + clamp(FastAcos(clamp(horizonCos0, -1.0, 1.0)) - n, -1.5707963, 1.5707963);
+    outBentAngle = 0.5 * (h0 + h1);
     return (cosNormal + 2.0 * h0 * sinN - cos(2.0 * h0 - n)) * 0.25 + (cosNormal + 2.0 * h1 * sinN - cos(2.0 * h1 - n)) * 0.25;
 }
 
@@ -70,13 +72,15 @@ float SliceSin(float c, float side, float cosN, float sinN) {
 }
 #endif
 
-vec4 Estimate(vec2 uv) {
+vec4 Estimate(vec2 uv, out vec4 outBent) {
     vec4 center = pointLod(t_prep, uv);
     vec3 origin = PositionFromViewZ(uv, center.x);
+    vec3 normal = OctDecode(Unpack2(center.y));
+    vec3 worldGeom = safeNormalize((vec4(normal, 0.0) * cb.viewTransform).xyz, vec3(0.0, 0.0, 1.0));
+    outBent = vec4(OctEncode(worldGeom), 0.0, 1.0);
     float fade = smoothstep(NearFade, NearFade * 2.0, origin.z) * (1.0 - smoothstep(DrawDistance * 0.7, DrawDistance, origin.z));
     if (fade <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
 
-    vec3 normal = OctDecode(Unpack2(center.y));
     vec3 viewVec = normalize(-origin);
     vec3 noise = textureLod(sampler2D(t_blueNoise, NVR_SAMPLER(pc.pointWrap)), uv / (256.0 * cb.alLayout.zw), 0.0).xyz;
     noise.xy = fract(noise.xy + (cb.alTemporal.x > 0.0 ? cb.alTemporal.z : 0.0) * vec2(0.618034, 0.754878));
@@ -100,6 +104,7 @@ vec4 Estimate(vec2 uv) {
     if (DebugView > 3.5 && DebugView < 4.5) return vec4(origin.z / 2000.0, fract(origin.z / 100.0), 0.0, 1.0);
     if (DebugView > 4.5 && DebugView < 5.5) return vec4(screenRadius * 10.0, Radius / 1000.0, 1.0);
     float visibility = 0.0, weightSum = 0.0;
+    vec3 bentNormalSum = vec3(0.0);
     vec3 bounce = vec3(0.0);
     float firstCos = 0.0, firstLow = 0.0;
     [[unroll]] for (int slice = 0; slice < AL_SLICES; slice++) {   // (2026-10-26: [unroll] as the .fx; glslang keeps loops)
@@ -107,6 +112,7 @@ vec4 Estimate(vec2 uv) {
         vec2 omega = vec2(cos(phi), -sin(phi));
         vec3 direction = vec3(cos(phi), sin(phi), 0.0);
         vec3 orthoDirection = direction - dot(direction, viewVec) * viewVec;
+        vec3 sliceTangent = safeNormalize(orthoDirection, direction);
         vec3 axis = normalize(cross(orthoDirection, viewVec));
         vec3 projectedNormal = normal - axis * dot(normal, axis);
         float projectedLength = length(projectedNormal) + 1e-5;
@@ -170,8 +176,13 @@ vec4 Estimate(vec2 uv) {
 #else
         float sinN = sin(n);
 #endif
-        visibility += projectedLength * SliceArc(horizonCos0, horizonCos1, n, cosNormal, sinN);
-        float full = projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN);
+        float hBent = n, unusedBent = n;
+        float sliceVis = projectedLength * SliceArc(horizonCos0, horizonCos1, n, cosNormal, sinN, hBent);
+        visibility += sliceVis;
+        // Include out-of-slice axis component so unoccluded surfaces reconstruct `normal` with 0-degree bias.
+        vec3 bentSlice3D = (sin(hBent) * sliceTangent + cos(hBent) * viewVec) * projectedLength + axis * dot(normal, axis);
+        bentNormalSum += bentSlice3D * max(sliceVis, 1.0e-4);
+        float full = projectedLength * SliceArc(lowCos0, lowCos1, n, cosNormal, sinN, unusedBent);
         weightSum += full;
 #ifdef NVR_GI
         // The bitmask's shares, each slice weighed as GTAO weighs it (its whole hemisphere's arc).
@@ -179,6 +190,10 @@ vec4 Estimate(vec2 uv) {
         light += full * sliceLight * (1.0 / 32.0);
 #endif
     }
+    vec3 bentView = safeNormalize(bentNormalSum, normal);
+    bentView = safeNormalize(mix(normal, bentView, fade), normal);
+    vec3 bentWorld = safeNormalize((vec4(bentView, 0.0) * cb.viewTransform).xyz, worldGeom);
+    outBent = vec4(OctEncode(bentWorld), 0.0, 1.0);
 #ifdef NVR_GI
     if (pc.gi.w > 0.5) visibility = openSum;   // ComputeGIThinOcclusion: the open sectors (both / weightSum below)
     bounce = light / max(weightSum, 1e-4);
@@ -201,4 +216,4 @@ vec4 Estimate(vec2 uv) {
 #endif
 }
 
-void main() { o_color = Estimate(frameRectUV()); }
+void main() { o_color = Estimate(frameRectUV(), o_bent); }

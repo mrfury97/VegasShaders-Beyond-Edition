@@ -373,7 +373,9 @@ namespace CapturedNormals {
 	// the G-buffer would never be made). Logged once.
 	inline bool AlbedoWanted() {
 		const bool rr = TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "RayReconstruction") != 0 && TheSettingManager->GetSettingI("Shaders.TAA.DLSS", "RRAlbedo") == 2;
-		const bool al = TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AlbedoBuffer") != 0 || SunGIWantsAlbedo;
+		const bool al = SunGIWantsAlbedo || (TheSettingManager->GetMenuShaderEnabled("AmbientLight") &&
+			(TheSettingManager->GetSettingI("Shaders.AmbientLight.AO", "MultiBounce") != 0 ||
+			 TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") > 0));
 		if (!AlbedoCompiledIn()) {
 			// UNOFFICIAL 2026-10-31 (round 1's AlbedoBuffer-off twin run: the AmbientLight switch went on and off without a word): a reader
 			// switched on without the capture gets its one line, so the silence is explained.
@@ -2074,7 +2076,7 @@ namespace CapturedNormals {
 			bool forGI = false, beam = false;
 			if (GrassKey && !traced && AlbedoCompiledIn() && !GrassWriters.empty()) {
 				// (2026-11-15 RT master switches: the RT AO + GI keys count as off while RtCore::Gated; SunGI's switch keeps its own fallback rule)
-				forGI = SunGIWantsAlbedo || (!RtCore::Gated() && TheSettingManager->GetSettingI("Shaders.AmbientOcclusion.RT", "Enabled") != 0 && TheSettingManager->GetSettingI("Shaders.AmbientOcclusion.RT", "GI") != 0);
+				forGI = SunGIWantsAlbedo || (!RtCore::Gated() && TheSettingManager->GetSettingI("Shaders.AmbientLight.Status", "Enabled") != 0 && TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4);
 				if (forGI && GrassOwnBeam) { forGI = false; beam = true; GrassBeamFrames++; }
 			}
 			// UNOFFICIAL 2026-11-13 PTAlbedoCoverage ([Main.Main.RayTracing], a missing key: on; RtPathTrace.comp gAlbedoCover has the capture's

@@ -196,8 +196,6 @@ static bool HiddenFromSidebar(const std::string& path, const std::string& name) 
 	// 2026-11-05: SleepingMode hidden
 	if (path == "Main.SleepingMode") return true;
 	if (path == "Shaders.Debug" && !DevOptionsShown()) return true;
-	// While Ambient Light is on in Simple mode, standalone AmbientOcclusion and BounceLight are superseded; switch modes on AO & Bounce Light or toggle Advanced
-	if (!AdvancedShown() && EffectOn("AmbientLight") && (path == "Shaders.AmbientOcclusion" || path == "Shaders.BounceLight")) return true;
 	// (user: camera mode and fly camera under Main > Misc; frame rate options under Performance "if they do anything at all": they do
 	// not: FrameRateManager::PerformSync is never called and the Stuttering pair is read by nothing)
 	if (path == "Main.CameraMode" || path == "Main.FlyCam" || path == "Main.Transitions" || path == "Main.FrameRate") return true;
@@ -229,7 +227,7 @@ static void RenderSectionNode(const std::string& path, const std::string& name, 
 // (MenuLayout.h; right-click a row); with no arrangement of their own the list is exactly this table.
 struct EffectGroup { const char* Name; const char* Entries; };
 static const EffectGroup kEffectGroups[] = {
-	{ "Lighting", "@IndirectLighting, AmbientLight, AmbientOcclusion, BounceLight, Specular, PBR, Reflections, Flashlight" },
+	{ "Lighting", "@IndirectLighting, AmbientLight, Specular, PBR, Reflections, Flashlight" },
 	{ "Shadows", "ShadowsExteriors, ShadowsInteriors" },
 	{ "Ray tracing", nullptr },
 	{ "Sky and atmosphere", "Sky, Aurora, VolumetricClouds, VolumetricFog, VolumetricLight, GodRays, SunGlare, Sandstorm, HeatHaze" },
@@ -347,12 +345,15 @@ static void LayoutDeleteFolder(const std::string& name) {
 
 static void RtSwitchCount(int& on, int& switches) {
 	static const char* const kOnKeys[][2] = { { "Shaders.ShadowsExteriors.RT", "Enabled" }, { "Shaders.ShadowsInteriors.RT", "Enabled" },
-		{ "Shaders.AmbientOcclusion.RT", "Enabled" }, { "Shaders.AmbientOcclusion.RT", "GI" },
 		{ "Shaders.Reflections.RT", "Enabled" }, { "Main.Main.RayTracing", "PTRealtime" } };
 	for (const auto& k : kOnKeys) if (RtOn(k[0], k[1]) || (!strcmp(k[1], "PTRealtime") && RtPathTrace::ReferenceOn())) on++;
 	switches += (int)_countof(kOnKeys);
-	if (RtOn("Shaders.AmbientOcclusion.Skylighting", "Enabled") && RtOn("Shaders.AmbientOcclusion.RT", "Sky")) on++;
-	switches++;
+	if (EffectOn("AmbientLight")) {
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "AOMode") == 2) on++;
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "SkyMode") == 2) on++;
+		if (TheSettingManager->GetSettingI("Shaders.AmbientLight.Main", "GIMode") == 4) on++;
+	}
+	switches += 3;
 }
 
 // One folder's row: its name and how many of its effects are on; open while a test shot shows one of its pages.
@@ -615,9 +616,8 @@ static void LayoutMenu() {
 // The Graphics categories of Simple mode (RenderCat*): their mode pickers and their cards (each card's effect switch and its sections).
 struct CategoryScope { const char* Id; const char* Scope; };
 static const CategoryScope kCategoryScopes[] = {
-	{ "@Cat.Lighting", "@AmbientLight, @AmbientOcclusion, @BounceLight, @PBR, @Specular, @Reflections, @Flashlight, Shaders.AmbientLight.Main, "
-		"Shaders.AmbientOcclusion.Exteriors, Shaders.AmbientOcclusion.Interiors, Shaders.AmbientOcclusion.GTAO, Shaders.AmbientOcclusion.RT, "
-		"Shaders.AmbientOcclusion.Skylighting, Shaders.BounceLight.Main, Shaders.PBR.Main, Shaders.PBR.Metal, Shaders.PBR.Rmaos, Shaders.PBR.Linear, "
+	{ "@Cat.Lighting", "@AmbientLight, @PBR, @Specular, @Reflections, @Flashlight, Shaders.AmbientLight.Main, "
+		"Shaders.AmbientLight.AO, Shaders.AmbientLight.Sky, Shaders.AmbientLight.GI, Shaders.PBR.Main, Shaders.PBR.Metal, Shaders.PBR.Rmaos, Shaders.PBR.Linear, "
 		"Shaders.Specular.Exterior, Shaders.Specular.Rain, Shaders.Reflections.Main, Shaders.Reflections.RT, Shaders.Flashlight.Main, "
 		"Shaders.Flashlight.Deferred" },
 	{ "@Cat.Shadows", "@ShadowsExteriors, @ContactHardening, @CloudShadows, @ShadowsInteriors, @VolumetricClouds, Shaders.VolumetricClouds.Main:Shadows, "
@@ -662,16 +662,10 @@ static const char* const kScopeQuickPageRt = "Main.Main.RayTracing:RTInteriors, 
 
 // AO & bounce light: its tuning blocks, all modes together (each mode shows its own).
 static const std::vector<VisualItem> kAoPageItems = {
-	{ "Shaders.AmbientLight.Main", "OcclusionStrength, Radius, DrawDistance, DarkestOcclusion, BrightnessFade, ComputeGIStrength, ComputeGIQuality, "
-		"ComputeGIThickness, ComputeGIThinOcclusion, SunGI, RoomGI, AmbientReplace, AmbientFloor, AmbientReplaceInterior, AmbientFloorInterior, "
-		"GridBounce, GridLamps, GridSpread, GridColour", nullptr },
-	{ "Shaders.AmbientOcclusion.Exteriors", "Enabled, StrengthMultiplier, Range, ClampStrength, LumThreshold", nullptr },
-	{ "Shaders.AmbientOcclusion.Interiors", "Enabled, StrengthMultiplier, Range, ClampStrength, LumThreshold", nullptr },
-	{ "Shaders.AmbientOcclusion.GTAO", "Enabled, MaxRadius", nullptr },
-	{ "Shaders.AmbientOcclusion.RT", "RayCount, Distance, OcclusionOnD3D9, SkyRays, SkyDistance, GIStrength, GIDistance, GISky, SkyMissSH, GIAmbient, "
-		"RadianceCache, CacheExteriors, GIStrengthNight, GIStrengthInterior, GlowGI, GlowDirect", nullptr },
-	{ "Shaders.AmbientOcclusion.Skylighting", "Strength, Distance, Reflections", nullptr },
-	{ "Shaders.BounceLight.Main", "Strength, Radius, BlurRadius, QuarterResolution, Temporal", nullptr },
+	{ "Shaders.AmbientLight.Main", "Quality, RTMultiBounce", nullptr },
+	{ "Shaders.AmbientLight.AO", nullptr, nullptr },
+	{ "Shaders.AmbientLight.Sky", nullptr, nullptr },
+	{ "Shaders.AmbientLight.GI", nullptr, nullptr },
 };
 
 // Deferred renderer: the deferred sun pass's keys it shows with Developer options (its Main.Main.Quality keys: IsDeferredQualityKey).
@@ -684,7 +678,6 @@ static const std::vector<VisualItem> kDebugPageExtras = {
 	{ "Main.Develop.Main", "DebugMode, GpuDebugLabels, DebugVar1, DebugVar2, DebugVar3, DebugVar4", nullptr },
 	{ "Main.Develop.PixelInspector", "Enabled, X, Y, LogEvery", nullptr },
 	{ "Shaders.GunFX.Main", "DebugView", nullptr },
-	{ "Shaders.AmbientLight.Main", "DebugGIExposure", nullptr },
 	{ "Shaders.WetnessEffects.Debug", "WetnessOverride, PuddleOverride, RainOverride", nullptr },
 };
 

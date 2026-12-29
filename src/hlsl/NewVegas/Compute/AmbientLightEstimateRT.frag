@@ -13,9 +13,13 @@ layout(set = 1, binding = 1) uniform texture2D t_rt;         // NVR_RTAORaw (the
 layout(set = 1, binding = 2) uniform texture2D t_gi;         // NVR_RTGIRaw (2026-10-29, rt-ao-gi: the bounce light, rgb; read with variant bit 8)
 
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_bent;
 
-vec4 EstimateRT(vec2 uv) {
+vec4 EstimateRT(vec2 uv, out vec4 outBent) {
     vec4 center = pointLod(t_prep, uv);
+    vec3 normal = OctDecode(Unpack2(center.y));
+    vec3 worldGeom = safeNormalize((vec4(normal, 0.0) * cb.viewTransform).xyz, vec3(0.0, 0.0, 1.0));
+    outBent = vec4(OctEncode(worldGeom), 0.0, 1.0);
     vec3 origin = PositionFromViewZ(uv, center.x);
     float fade = smoothstep(NearFade, NearFade * 2.0, origin.z) * (1.0 - smoothstep(DrawDistance * 0.7, DrawDistance, origin.z));
     // UNOFFICIAL 2026-11-08 (alsky; tester: RT GI strength + AmbientLight DrawDistance 12000 drew a hard line across the ground) RtFarFade
@@ -28,9 +32,8 @@ vec4 EstimateRT(vec2 uv) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec4 rt = linearLod(t_rt, uv);
-    // (rt-ao-gi) variant bit 8: the RT bounce light into rgb, as ComputeGI's GI pass writes it (linear, x the fade); AmbientLight's GI
-    // accumulate and apply take it from there. Point read: each texel's own ray (the blurs and the history average them).
-    vec3 bounce = (pc.variant & 0x100u) != 0u ? pointLod(t_gi, uv).rgb * fade : vec3(0.0);
+    // variant bit 8 (0x100): read bounce light from t_gi (RT GI or SSGI); bit 9 (0x200): t_gi already has near/far fade applied (SSGI).
+    vec3 bounce = (pc.variant & 0x100u) != 0u ? pointLod(t_gi, uv).rgb * ((pc.variant & 0x200u) != 0u ? 1.0 : fade) : vec3(0.0);
     uint view = pc.variant & 0xFFu;
     if (view == 1u || view == 4u || view == 5u || view == 8u) return vec4(bounce, rt.x);   // the raw RT visibility (AmbientLight's view 1 shows it); 4, 5: the input checks
     if (view == 3u) return vec4(bounce, rt.w);    // black: rays began inside something; grey: mean hit / Distance
@@ -38,4 +41,4 @@ vec4 EstimateRT(vec2 uv) {
     return vec4(bounce, saturate(mix(1.0, visibility, fade)));
 }
 
-void main() { o_color = EstimateRT(frameRectUV()); }
+void main() { o_color = EstimateRT(frameRectUV(), o_bent); }

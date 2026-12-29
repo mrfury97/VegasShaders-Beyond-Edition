@@ -99,7 +99,8 @@ public:
 	class Sm6Pass*			Sm6For(UINT techniqueIndex, UINT pass);
 	bool					Sm6Covers(UINT techniqueIndex);
 
-	bool					IsLoaded();	// an ID3DXEffect is there
+	bool					IsLoaded() const;	// an ID3DXEffect is there (or VulkanOnly() with DXVK compute available)
+	virtual bool			VulkanOnly() const { return false; }	// skips .fx.hlsl compile; draws exclusively via Vulkan ExtDrawTo
 	bool					PendingLazyLoad = false;	// UNOFFICIAL 2026-11-23 Lazy legacy shader compilation: deferred until first enable
 	bool					LazyLoadQueued = false;		// UNOFFICIAL 2026-11-23: load queued for end-of-frame outside BeginScene/ImGui
 	static bool IsLazyEligibleName(const char* name) {
@@ -107,7 +108,7 @@ public:
 		static const char* const kEligible[] = {
 			"BloomLegacy", "Coloring", "LUT", "Cinema", "DepthOfField", "Debug", "GodRays",
 			"ImageAdjust", "Lens", "SunGlare", "LowHF", "MotionBlur", "Precipitations",
-			"Sharpening", "BounceLight", "PointShadows2", "Specular", "Snow", "WaterLens",
+			"Sharpening", "PointShadows2", "Specular", "Snow", "WaterLens",
 			"HeatHaze", "Sandstorm", "VolumetricLight", "SkyDither", "Aurora", "Bodycam", "Dream",
 			"DitherBuster", "SMAA", "FXAA", "DustMotes"
 		};
@@ -153,6 +154,6 @@ public:
 	const char*				Name;	// file name without .fx.hlsl, also the settings name
 	int					StatusSlot = -1;	// UNOFFICIAL 2026-11-01: its slot in core/EffectStatus.h (Render notes each call)
 	// UNOFFICIAL 2026-11-01: a Render override's early return notes why (off / not loaded / ShouldRender false, or why when given)
-	void					NoteSkip(const char* why = nullptr) { EffectStatus::Note(StatusSlot, Name, !Enabled ? EffectStatus::Disabled : !Effect ?
+	void					NoteSkip(const char* why = nullptr) { EffectStatus::Note(StatusSlot, Name, !Enabled ? EffectStatus::Disabled : !IsLoaded() ?
 								EffectStatus::NotLoaded : why ? EffectStatus::Skipped : EffectStatus::ShouldRenderFalse, why); }
 };

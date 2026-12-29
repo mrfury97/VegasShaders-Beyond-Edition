@@ -851,7 +851,7 @@ void ReflectionsEffect::GridStep() {
 	const AmbientLightEffect* ambient = TheShaderManager->Effects.AmbientLight;
 	const UINT now = TheFrameRateManager->FrameNumber;
 	// Indoors only (user 2026-10-19: outdoors it measured ~nothing, rays there go to the sky and the cube).
-	bool use = Settings.GridFallback && !TheShaderManager->GameState.isExterior && ambient && ambient->Enabled && ambient->Effect && ambient->gridBounce > 0.0f &&
+	bool use = Settings.GridFallback && !TheShaderManager->GameState.isExterior && ambient && ambient->Enabled && ambient->IsLoaded() && ambient->gridBounce > 0.0f &&
 		ambient->gridValid && now - ambient->gridRenderedFrame <= 120 && !TheShaderManager->GameState.isCameraCut;
 	IDirect3DTexture9* light = use ? ambient->gridAccum[ambient->gridAccumIndex] : nullptr;
 	IDirect3DTexture9* colour = use && ambient->gridColorValid ? ambient->gridAccumColor[ambient->gridAccumIndex] : nullptr;
@@ -1242,11 +1242,11 @@ void ReflectionsEffect::RenderBuffers(IDirect3DDevice9* Device) {
 	};
 	// UNOFFICIAL 2026-10-19 Skylighting v3 phase 1 ([Shaders.AmbientOcclusion.Skylighting] Reflections; after Community Shaders' Skylighting
 	// MixSpecular): the sky visibility on stage 14 for the trace (11 is TESR_OrthoMapBuffer, 12-13 the GridFallback grid), whose sky fallback fades where the sky is hidden.
-	AmbientOcclusionEffect* ao = TheShaderManager->Effects.AmbientOcclusion;
-	IDirect3DTexture9* skyVis = ao ? ao->SkyReflectionTexture() : nullptr;
+	AmbientLightEffect* al = TheShaderManager->Effects.AmbientLight;
+	IDirect3DTexture9* skyVis = al ? al->SkyReflectionTexture() : nullptr;
 	static CachedHandle skyHandle;
 	if (D3DXHANDLE handle = ParameterHandle(skyHandle, "NVR_ReflectionsSky")) {
-		D3DXVECTOR4 sky(skyVis ? 1.0f : 0.0f, ao ? ao->SkyMinReflection : 0.1f, 0.0f, 0.0f);
+		D3DXVECTOR4 sky(skyVis ? 1.0f : 0.0f, al ? al->SkyMinReflection : 0.1f, 0.0f, 0.0f);
 		Effect->SetVector(handle, &sky);
 		extSky = sky;	// UNOFFICIAL 2026-10-25 (NVR DXVK): the Vulkan trace reads the same
 	}

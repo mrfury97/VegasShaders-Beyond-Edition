@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../core/GpuProfiler.h"
-#include "AmbientOcclusion/AmbientOcclusion.h"
 #include "ShadowsExteriors/ShadowsExterior.h"
 #include "AvgLuma/AvgLuma.h"
 #include "SkyView/SkyView.h"
@@ -25,7 +24,6 @@
 #include "Normals/Normals.h"
 #include "Precipitations/Rain.h"
 #include "Sharpening/Sharpening.h"
-#include "BounceLight/BounceLight.h"
 #include "Specular/Specular.h"
 #include "SunShadows/SunShadows.h"
 #include "SunFar/SunFar.h"	// UNOFFICIAL 2026-10-19 terrain + cloud shadows

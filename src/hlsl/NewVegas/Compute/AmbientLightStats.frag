@@ -11,6 +11,8 @@ layout(set = 1, binding = 3) uniform texture2D t_occlusionHistory;  // NVR_ALOcc
 layout(set = 1, binding = 4) uniform texture2D t_normals;           // TESR_NormalsBuffer
 layout(set = 1, binding = 5) uniform texture2D t_gridAccum;         // NVR_GridAccum (LINEAR)
 layout(set = 1, binding = 6) uniform texture2D t_gridAccumColor;    // NVR_GridAccumColor (LINEAR)
+layout(set = 1, binding = 7) uniform texture2D t_albedo;            // CapturedNormals::AlbedoTexture (optional; cb.alFlags.z)
+layout(set = 1, binding = 8) uniform texture2D t_material;          // CapturedNormals::MaterialTexture (optional; cb.alBump.w)
 
 layout(location = 0) out vec4 o_color;
 
@@ -23,7 +25,7 @@ vec3 StatsAt(vec2 s01) {
     if (depth < NearFade || depth > DrawDistance || IsViewModel(t_viewModel, uv)) return vec3(luma(lin), 0.0, 0.0);
     float ao = mix(DarkestAO, 1.0, pointLod(t_occlusionHistory, uv).r);
     ao = mix(ao, 1.0, saturate((luma(lin) - BrightFade) * 3.0));
-    vec3 albedo = SurfaceColour(lin);
+    vec3 albedo = SurfaceAlbedoMat(t_albedo, t_material, uv, lin);
     vec3 normal = normalize(GetWorldNormalLod(t_normals, uv));
     vec3 bounce = GridBounce(t_gridAccum, t_gridAccumColor, toWorld(s01) * depth, normal) * (cb.gridData.x * ao) * albedo;
     vec3 taken = (1.0 - ao) * min(lin, albedo * cb.alScene.rgb);

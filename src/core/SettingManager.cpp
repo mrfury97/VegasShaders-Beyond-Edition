@@ -121,10 +121,39 @@ static bool RetiredSetting(const std::string& Name) {
 		"Main.Main.Misc.LinearSceneCensus",
 		"Main.Main.Misc.ForwardLightKill",
 		"Shaders.TAA.FSR.Version",
+		// (2026-12-29 v120: unified pure-Vulkan AmbientLight 23-key schema)
+		"Main.Main.Performance.NvrDxvkAmbientLight",
+		"Main.Main.Performance.AmbientLightSmoothCompute",
+		"Main.Main.Performance.AmbientLightBlurCompute",
+		"Shaders.AmbientLight.Main.Radius", "Shaders.AmbientLight.Main.OcclusionStrength",
+		"Shaders.AmbientLight.Main.DrawDistance", "Shaders.AmbientLight.Main.DarkestOcclusion",
+		"Shaders.AmbientLight.Main.BrightnessFade", "Shaders.AmbientLight.Main.BlurRadius",
+		"Shaders.AmbientLight.Main.GridBounce", "Shaders.AmbientLight.Main.GridCellSize",
+		"Shaders.AmbientLight.Main.GridSteps", "Shaders.AmbientLight.Main.GridSpread",
+		"Shaders.AmbientLight.Main.GridScreenStrength", "Shaders.AmbientLight.Main.GridBlocking",
+		"Shaders.AmbientLight.Main.GridWallMemory", "Shaders.AmbientLight.Main.GridLamps",
+		"Shaders.AmbientLight.Main.GridFine", "Shaders.AmbientLight.Main.GridColour",
+		"Shaders.AmbientLight.Main.InteriorBalance", "Shaders.AmbientLight.Main.AlbedoBuffer",
+		"Shaders.AmbientLight.Main.AlbedoFallbackCap", "Shaders.AmbientLight.Main.InteriorBounceShare",
+		"Shaders.AmbientLight.Main.ExteriorBalance", "Shaders.AmbientLight.Main.GISingleHistory",
+		"Shaders.AmbientLight.Main.GIGrassBlur", "Shaders.AmbientLight.Main.AmbientReplace",
+		"Shaders.AmbientLight.Main.AmbientFloor", "Shaders.AmbientLight.Main.AmbientReplaceNight",
+		"Shaders.AmbientLight.Main.AmbientFloorNight", "Shaders.AmbientLight.Main.SunGI",
+		"Shaders.AmbientLight.Main.AmbientReplaceInterior", "Shaders.AmbientLight.Main.AmbientFloorInterior",
+		"Shaders.AmbientLight.Main.RoomGI", "Shaders.AmbientLight.Main.NoEdgeOutline",
+		"Shaders.AmbientLight.Main.EdgeReject", "Shaders.AmbientLight.Main.TemporalJitterFix",
+		"Shaders.AmbientLight.Main.MinReach", "Shaders.AmbientLight.Main.MinReachTexels",
+		"Shaders.AmbientLight.Main.LowScaleFullRes", "Shaders.AmbientLight.Main.SlimPrep",
+		"Shaders.AmbientLight.Main.NormalSmoothing", "Shaders.AmbientLight.Main.NormalSmoothingWorld",
+		"Shaders.AmbientLight.Main.HorizonBias", "Shaders.AmbientLight.Main.Temporal",
+		"Shaders.AmbientLight.Main.ComputeGI", "Shaders.AmbientLight.Main.ComputeGIStrength",
+		"Shaders.AmbientLight.Main.ComputeGIThickness", "Shaders.AmbientLight.Main.ComputeGIThinOcclusion",
+		"Shaders.AmbientLight.Main.ComputeGIQuality", "Shaders.AmbientLight.Main.ComputeGITest",
+		"Shaders.AmbientLight.Main.DebugView", "Shaders.AmbientLight.Main.DebugGIExposure",
 	};
 	for (const char* k : kKeys) if (Name == k) return true;
-	// (2026-11-19: BloodFlow, BloodLens, and dead Blood stub removed; keep old user configs quiet)
-	static const char* const kPrefixes[] = { "Shaders.WetWorld", "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood" };
+	// (2026-11-19: BloodFlow, BloodLens, dead Blood; 2026-12-29: standalone AmbientOcclusion & BounceLight retired into AmbientLight)
+	static const char* const kPrefixes[] = { "Shaders.WetWorld", "Shaders.BloodFlow", "Shaders.BloodLens", "Shaders.Blood", "Shaders.AmbientOcclusion", "Shaders.BounceLight" };
 	for (const char* p : kPrefixes) {
 		const size_t n = strlen(p);
 		if (Name.compare(0, n, p) == 0 && (Name.size() == n || Name[n] == '.')) return true;
@@ -1191,7 +1220,6 @@ void SettingManager::LoadSettings() {
 	SettingsMain.Main.AvgLumaCompute = boolSetting(performance, "AvgLumaCompute", true);
 	SettingsMain.Main.NvrDxvkPasses = boolSetting(performance, "NvrDxvkPasses", true);
 	SettingsMain.Main.NvrDxvkVariants = boolSetting(performance, "NvrDxvkVariants", true);	// UNOFFICIAL 2026-10-26 (DxvkCompute::VariantsOn)
-	SettingsMain.Main.NvrDxvkAmbientLight = boolSetting(performance, "NvrDxvkAmbientLight", true);	// UNOFFICIAL 2026-11-01 (AmbientLightEffect::ExtOn; default true since 2026-11-27)
 	SettingsMain.Main.NvrDxvkClouds = boolSetting(performance, "NvrDxvkClouds", true);	// UNOFFICIAL 2026-11-01 (VolumetricCloudsEffect::ExtRender; default true since 2026-11-27)
 	SettingsMain.Main.NvrDxvkStencil = boolSetting(performance, "NvrDxvkStencil", true);	// UNOFFICIAL 2026-10-26 (DxvkCompute::StencilOn)
 	{	// UNOFFICIAL 2026-10-26 (DxvkCompute::KeptOnD3D9; a String setting keeps its whole text in LongValue)
@@ -1201,9 +1229,7 @@ void SettingManager::LoadSettings() {
 		const std::string test = Config.FillNode(&node, performance, "NvrDxvkTestSuffix") ? node.LongValue : std::string();
 		strncpy_s(SettingsMain.Main.NvrDxvkTestSuffix, test.c_str(), _TRUNCATE);
 	}
-	SettingsMain.Main.AmbientLightSmoothCompute = boolSetting(performance, "AmbientLightSmoothCompute", false);	// UNOFFICIAL 2026-10-25 (AmbientLight.cpp SmoothCompute)
 	SettingsMain.Main.NvrDxvkReplacements = boolSetting(performance, "NvrDxvkReplacements", false);
-	SettingsMain.Main.AmbientLightBlurCompute = boolSetting(performance, "AmbientLightBlurCompute", false);	// UNOFFICIAL 2026-10-25
 	SettingsMain.Main.NvrSm6Shaders = boolSetting(performance, "NvrSm6Shaders", false);	// UNOFFICIAL 2026-10-26 (core\Sm6Pass.h)
 	{
 		Configuration::ConfigNode node;
@@ -1247,10 +1273,7 @@ void SettingManager::LoadSettings() {
 	SettingsMain.Main.SkyOnWorker = boolSetting(performance, "SkyOnWorker", false);	// UNOFFICIAL 2026-11-03 cpu-workers
 	SettingsMain.Main.CasterListCache = boolSetting(performance, "CasterListCache", false);	// UNOFFICIAL 2026-10-30 ROOTPLAN round 7 step 18
 	SettingsMain.Main.TrimLampPasses = boolSetting(performance, "TrimLampPasses", true);
-	{
-		Configuration::ConfigNode node;
-		SettingsMain.Main.NeonSpillSelfTest = Config.FillNode(&node, "Shaders.BounceLight.Main", "NeonSpillSelfTest") ? node.BoolValue : false;
-	}
+	SettingsMain.Main.NeonSpillSelfTest = false;
 	SettingsMain.Main.LampScissor = boolSetting(performance, "LampScissor", true);
 	SettingsMain.Main.LampScissorExact = boolSetting(performance, "LampScissorExact", true);
 	SettingsMain.Main.ReShadeDepthCompat = boolSetting(performance, "ReShadeDepthCompat", false);
@@ -2419,14 +2442,6 @@ bool SettingManager::GetMenuShaderEnabled(const char* name) {
 	if (!strcmp(name, "HudRaindrops")) return GetSettingI("Shaders.WetnessEffects.HudRaindrops", "Enabled") != 0;
 	// UNOFFICIAL 2026-11-20 one Rain wetness switch: Puddles is on exactly when Wetness Effects is (ApplyRainWetnessSwitch keeps the setting so)
 	if (!strcmp(name, "Puddles") && RainWetnessOneSwitch()) return GetMenuShaderEnabled("WetnessEffects");
-	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI ([Shaders.AmbientLight.Main] SunGI, the one switch for the exterior sun bounce) implies AmbientLight's
-	// Status Enabled: it is on at load and after a revert (the runtime flag; AmbientLight::UpdateSettings follows a live change). The toml is not written;
-	// AmbientLight::ShouldRender keeps it off indoors while only SunGI has it on, so interiors stay as the user set them.
-	if (!strcmp(name, "AmbientLight")) {
-		Configuration::ConfigNode sunGi;
-		if (Config.FillNode(&sunGi, "Shaders.AmbientLight.Main", "SunGI") && sunGi.BoolValue) return true;
-		if (Config.FillNode(&sunGi, "Shaders.AmbientLight.Main", "RoomGI") && sunGi.BoolValue) return true;
-	}
 
 	char section[256];
 
@@ -2467,14 +2482,6 @@ void SettingManager::SetMenuShaderEnabled(const char* name, bool enabled) {
 	if (RainWetnessOneSwitch()) {
 		if (!strcmp(name, "Puddles")) return;
 		if (!strcmp(name, "WetnessEffects")) SetSetting("Shaders.Puddles.Status", "Enabled", enabled);
-	}
-	if (!strcmp(name, "AmbientLight") && !enabled) {
-		// SunGI / RoomGI force AmbientLight on in GetMenuShaderEnabled() and UpdateSettings(), so clear both when turning AmbientLight off.
-		Configuration::ConfigNode node;
-		if (Config.FillNode(&node, "Shaders.AmbientLight.Main", "SunGI") && node.BoolValue)
-			SetSetting("Shaders.AmbientLight.Main", "SunGI", false);
-		if (Config.FillNode(&node, "Shaders.AmbientLight.Main", "RoomGI") && node.BoolValue)
-			SetSetting("Shaders.AmbientLight.Main", "RoomGI", false);
 	}
 	const MenuSwitch kind = GetMenuShaderSwitch(name);
 	if (kind == MenuSwitch::None) return;

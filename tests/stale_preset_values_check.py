@@ -28,6 +28,9 @@ GONE = {
     ('shaders.shadowsinteriors.deferred', 'enabled'),
     ('main.main.quality', 'deferredrenderer'),
     ('shaders.taa.fsr', 'version'),
+    ('shaders.ambientocclusion.rt', 'gioffscreen'),
+    ('shaders.ambientlight.main', 'albedobuffer'),
+    ('main.main.performance', 'nvrdxvkambientlight'),
 }
 
 LOOK_OR_CHOICE = {

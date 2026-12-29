@@ -55,11 +55,11 @@ bool SpecularEffect::ShouldRender() {
 // Skylighting] Reflections, after Community Shaders' Skylighting MixSpecular), and the sun's highlight where the land or the clouds
 // block the sun (SunFar).
 void SpecularEffect::BindExtras(IDirect3DDevice9* Device, bool on) {
-	AmbientOcclusionEffect* ao = TheShaderManager->Effects.AmbientOcclusion;
-	IDirect3DTexture9* sky = on && ao ? ao->SkyReflectionTexture() : nullptr;
+	AmbientLightEffect* al = TheShaderManager->Effects.AmbientLight;
+	IDirect3DTexture9* sky = on && al ? al->SkyReflectionTexture() : nullptr;
 	IDirect3DTexture9* sunFar = on && TheShaderManager->Effects.SunFar ? TheShaderManager->Effects.SunFar->FactorTexture() : nullptr;
 	if (D3DXHANDLE handle = Effect ? ParameterHandle(paramExtra, "NVR_SpecularExtra") : NULL) {
-		D3DXVECTOR4 extra(sky ? 1.0f : 0.0f, ao ? ao->SkyMinReflection : 0.1f, sunFar ? 1.0f : 0.0f, 0.0f);
+		D3DXVECTOR4 extra(sky ? 1.0f : 0.0f, al ? al->SkyMinReflection : 0.1f, sunFar ? 1.0f : 0.0f, 0.0f);
 		Effect->SetVector(handle, &extra);
 		extraValues = extra;	// UNOFFICIAL 2026-10-25: the same values for the Vulkan light pass (ExtRender technique 2)
 	}
@@ -74,67 +74,6 @@ void SpecularEffect::BindExtras(IDirect3DDevice9* Device, bool on) {
 	SetPassTexture(10, sunFar);
 	if (sky) for (const auto& s : linear) TheRenderManager->SetSamplerState(9, (D3DSAMPLERSTATETYPE)s[0], s[1]);
 	if (sunFar) for (const auto& s : linear) TheRenderManager->SetSamplerState(10, (D3DSAMPLERSTATETYPE)s[0], s[1]);
-}
-
-bool SpecularEffect::CanTakeBounce() {
-	return Enabled && Effect && TechniqueHandle(techBounce, "SpecularBounce") && ParameterHandle(paramBounceData, "NVR_BounceData") &&
-		ParameterHandle(paramBounceLayout, "NVR_BounceLayout");
-}
-
-/*
-* BounceLight's combine and this effect's in one full-resolution pass (technique SpecularBounce), into the frame chain's
-* next image (only through the chain).
-*/
-bool SpecularEffect::RenderWithBounce(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface,
-	IDirect3DTexture9* bounce, const D3DXVECTOR4& data, const D3DXVECTOR4& layout) {
-	if (!Enabled || !Effect || !ShouldRender() || !bounce) return false;
-	FrameChain& chain = TheShaderManager->Chain;
-	auto timer = TimeLogger();
-	// UNOFFICIAL 2026-10-25 (NVR DXVK): as one Vulkan pass when the passes are on; false (nothing drawn) runs the D3D9 technique below.
-	if (!ExtFailed && DxvkCompute::PassesOnRect() && chain.Owns(RenderTarget, RenderedSurface) &&
-		ExtRenderBounce(Device, RenderTarget, RenderedSurface, bounce, data, layout)) {
-		Device->SetRenderTarget(0, RenderTarget);
-		renderTime = timer.LogTime("EffectRecord::ExtRender Specular (with bounce light)");
-		static bool reportedExt = false;
-		if (!reportedExt) {
-			Logger::Log("UNOFFICIAL merged combine active: bounce light and specular in one pass.");
-			reportedExt = true;
-		}
-		return true;
-	}
-	D3DXHANDLE technique = TechniqueHandle(techBounce, "SpecularBounce");
-	D3DXHANDLE dataHandle = ParameterHandle(paramBounceData, "NVR_BounceData");
-	D3DXHANDLE layoutHandle = ParameterHandle(paramBounceLayout, "NVR_BounceLayout");
-	if (!technique || !dataHandle || !layoutHandle || !chain.Owns(RenderTarget, RenderedSurface)) return false;
-	Effect->SetTechnique(technique);
-	SetCT();
-	Effect->SetVector(dataHandle, &data);
-	Effect->SetVector(layoutHandle, &layout);
-	UINT passes = 0;
-	HRESULT result = Device->SetRenderTarget(0, chain.Output());
-	if (SUCCEEDED(result)) result = Effect->Begin(&passes, 0);
-	if (SUCCEEDED(result)) {
-		result = Effect->BeginPass(0);
-		if (SUCCEEDED(result)) {
-			RebindSlotTextures();
-			Device->SetTexture(8, bounce); // NVR_BounceBuffer
-			RenderRect::ApplyViewport(Device);	// UNOFFICIAL 2026-10-27 RenderScale v2: the drawn part in rect frames
-			result = Device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
-			Effect->EndPass();
-		}
-		Effect->End();
-	}
-	Device->SetTexture(8, nullptr);
-	Device->SetRenderTarget(0, RenderTarget);
-	renderTime = timer.LogTime("EffectRecord::Render Specular (with bounce light)");
-	if (FAILED(result)) return false;
-	chain.Commit();
-	static bool reported = false;
-	if (!reported) {
-		Logger::Log("UNOFFICIAL merged combine active: bounce light and specular in one pass.");
-		reported = true;
-	}
-	return true;
 }
 
 // ---- UNOFFICIAL 2026-10-25 (NVR DXVK): the passes as Vulkan passes (Compute\Specular*.spv, see Specular.h) ----
@@ -313,25 +252,4 @@ bool SpecularEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Rend
 	if (!constants || !pipeline || !SpecularResources(resources, textures, count, constants)) return false;
 	RECT rectVp = {};
 	return ExtDrawTo(pipeline, &target, 1, resources, count + 3, &push, sizeof(push), rectViewport(target, rectVp), ExtUv::ScreenQuad);	// FrameVS into a smaller target
-}
-
-// SpecularBounce.frag: BounceLight's combine and the specular in one pass, through the frame chain (RenderWithBounce's pass).
-bool SpecularEffect::ExtRenderBounce(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface,
-	IDirect3DBaseTexture9* bounce, const D3DXVECTOR4& data, const D3DXVECTOR4& layout) {
-	if (!DxvkCompute::Available() || !bounce) return false;
-	SpecularUniforms uniforms;
-	if (!FillUniforms(uniforms)) return false;
-	memcpy(uniforms.bounceData, &data, sizeof(uniforms.bounceData));
-	memcpy(uniforms.bounceLayout, &layout, sizeof(uniforms.bounceLayout));
-	IDirect3DBaseTexture9* textures[] = { TheTextureManager->RenderedTexture, TextureOf("TESR_DepthBuffer"), bounce, TextureOf("TESR_NormalsBuffer"),
-		TextureOf("TESR_DepthBufferViewModel"), TextureOf("TESR_SpecularBuffer"), TextureOf("TESR_PointShadowBuffer") };
-	const UINT count = _countof(textures);
-	if (!AllSet(textures, count)) return false;
-	ID3D9NvrExtBuffer* constants = ExtUniforms(extUniforms, &uniforms, sizeof(uniforms));
-	ID3D9NvrExtPipeline* pipeline = SpecularPipeline(extBounce, "SpecularBounce", count);
-	NVR_EXT_RESOURCE_BINDING resources[count + 3] = {};
-	SpecularPush push = {};
-	if (!constants || !pipeline || !SpecularResources(resources, textures, count, constants)) return false;
-	// Not the effect's last pass: the result goes on through the chain, as RenderWithBounce's D3D9 pass does.
-	return ExtFullScreen(Device, RenderTarget, RenderedSurface, nullptr, pipeline, resources, count + 3, &push, sizeof(push), false);
 }

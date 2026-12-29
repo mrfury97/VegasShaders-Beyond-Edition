@@ -32,14 +32,14 @@ vec3 SkyOctDecode(vec2 e) {
 }
 
 void main() {
-    // FrameVS's uv in this viewport (as AmbientOcclusionSky.frag): texel i at i / size + the quad's 0.5 / full resolution.
-    vec2 inUV = uv + 0.5 * (cb.reciprocalResolution.xy - cb.skyLayout.xy);
-    vec2 uv = (floor(inUV / cb.reciprocalResolution.xy) + 0.5) * cb.reciprocalResolution.xy;
-    float depth = LINEAR_LOD(t_depth, uv).x * farZ;
-    vec3 viewNormal = POINT_LOD(t_normals, uv).xyz * 2.0 - 1.0;
+    // FrameVS's uv in this viewport (as AmbientOcclusionSky.frag): scale into RenderRect when FSR/DLSS LowResEffects is active.
+    vec2 inUV = (uv + 0.5 * (cb.reciprocalResolution.xy - cb.skyLayout.xy)) * aoRectScale();
+    vec2 suv = (floor(inUV / cb.reciprocalResolution.xy) + 0.5) * cb.reciprocalResolution.xy;
+    float depth = LINEAR_LOD(t_depth, suv).x * farZ;
+    vec3 viewNormal = POINT_LOD(t_normals, suv).xyz * 2.0 - 1.0;
     if (cb.skyLayout.z > 0.5) viewNormal = SkyOctDecode(SkyUnpack2(POINT_LOD(t_skyPrep, inUV).y));
     float result = 1.0, skyVisibility = 1.0;
-    float sunMask = cb.sky4.z > 0.5 ? mix(cb.shadowFade.x, 1.0, POINT_LOD(t_sunMask, uv).r) : 1.0;
+    float sunMask = cb.sky4.z > 0.5 ? mix(cb.shadowFade.x, 1.0, POINT_LOD(t_sunMask, suv).r) : 1.0;
     if (depth < endFade) {
         vec3 n = normalize((cb.invViewTransform * vec4(viewNormal, 0.0)).xyz);
         ivec2 size = textureSize(t_rt, 0);

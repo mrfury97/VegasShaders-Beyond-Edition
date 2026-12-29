@@ -1806,9 +1806,9 @@ namespace {
 		// RT denoiser's), shown through this same pass (x PTExposure, gamma): the same units and encoding as PTDebugView 5, the
 		// reference's arriving one-bounce light, so the two compare pixel for pixel. Nothing shown while RT GI is not traced.
 		if (S.debugView == 6 || S.debugView == 7) {
-			AmbientOcclusionEffect* ao = TheShaderManager->Effects.AmbientOcclusion;
-			IDirect3DTexture9* gi = ao ? (S.debugView == 7 ? ao->RtDenoisedGI(Device) : nullptr) : nullptr;
-			if (!gi && ao) gi = ao->RtGI();
+			AmbientLightEffect* al = TheShaderManager->Effects.AmbientLight;
+			IDirect3DTexture9* gi = al ? (S.debugView == 7 ? al->RtDenoisedGI(Device) : nullptr) : nullptr;
+			if (!gi && al) gi = al->RtGI();
 			if (!gi) return;
 			shown = gi;
 		}

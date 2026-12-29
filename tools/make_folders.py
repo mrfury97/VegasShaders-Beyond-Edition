@@ -13,7 +13,7 @@ SPECS = r'specs'
 STAY = {'Effects.h', 'Animator.cpp', 'Animator.h'}
 # helper files that belong to another effect's folder; folder names follow the [Shaders.<Name>] settings section where they differ
 FOLDER_OF = {
-    'BloodFlowBoxes': 'BloodFlow', 'BloodFluid': 'BloodFlow', 'BodycamAudio': 'Bodycam', 'BounceLightMath': 'BounceLight',
+    'BloodFlowBoxes': 'BloodFlow', 'BloodFluid': 'BloodFlow', 'BodycamAudio': 'Bodycam',
     'LUTFile': 'LUT', 'LUTIdentity': 'LUT', 'TAAFSR': 'TAA', 'TAAUpscale': 'TAA', 'VolumetricSmokeQuads': 'VolumetricSmoke',
     'GpuGrass': 'Grass', 'GrassCollision': 'Grass', 'PhysSkyModel': 'Sky', 'LandHeights': 'Terrain',
     'Rain': 'Precipitations', 'ShadowsExterior': 'ShadowsExteriors',

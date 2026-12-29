@@ -313,7 +313,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<AvgLumaEffect>(sm, sm->Effects.AvgLuma);
 	EnrollEffect<SkyViewEffect>(sm, sm->Effects.SkyView);
 	EnrollEffect<AmbientLightEffect>(sm, sm->Effects.AmbientLight);
-	EnrollEffect<AmbientOcclusionEffect>(sm, sm->Effects.AmbientOcclusion);
 	EnrollEffect<SkinScatteringEffect>(sm, sm->Effects.SkinScattering);	// UNOFFICIAL Conor's skin shader
 	EnrollEffect<BloomEffect>(sm, sm->Effects.Bloom);
 	EnrollEffect<BloomLegacyEffect>(sm, sm->Effects.BloomLegacy);
@@ -334,7 +333,6 @@ void ShaderManager::Initialize() {
 	EnrollEffect<NormalsEffect>(sm, sm->Effects.Normals);
 	EnrollEffect<RainEffect>(sm, sm->Effects.Rain);
 	EnrollEffect<SharpeningEffect>(sm, sm->Effects.Sharpening);
-	EnrollEffect<BounceLightEffect>(sm, sm->Effects.BounceLight);
 	EnrollEffect<ShadowsExteriorEffect>(sm, sm->Effects.ShadowsExteriors);
 	EnrollEffect<ShadowsInteriorsEffect>(sm, sm->Effects.ShadowsInteriors);
 	EnrollEffect<PointShadowsEffect>(sm, sm->Effects.PointShadows);
@@ -1485,9 +1483,7 @@ void ShaderManager::UpdateConstants() {
 		record->UpdateConstants();
 		record->constantUpdateTime = updateClock.LogTime(record->Name);
 	}
-	// UNOFFICIAL 2026-10-20 (skyamb): Skylighting's constants while AmbientOcclusion is off too: AmbientLight hosts the sky test then
-	// (AmbientOcclusion.h UpdateSkyConstants; with AmbientLight off as well the sky stays off, as before).
-	if (!Effects.AmbientOcclusion->Enabled) Effects.AmbientOcclusion->UpdateSkyConstants();
+	if (Effects.AmbientLight && !Effects.AmbientLight->Enabled) Effects.AmbientLight->UpdateSkyConstants();
 	// UNOFFICIAL 2026-10-31 RT water: the water shaders' TESR_RTWaterData, the effect on or off (off: 0, the planar map).
 	if (Effects.Reflections) Effects.Reflections->UpdateWaterConstants();
 
@@ -3195,14 +3191,14 @@ void ShaderManager::RenderEffectToRT(IDirect3DSurface9* renderTarget, EffectReco
 // UNOFFICIAL 2026-10-27 RenderScale v2: the chain's first step on its own, so TAAEffect::UpscaleAfterEffects can redraw both at full
 // size after its upscale. In a rect frame (RenderRect::On) both draw into the rect (EffectRecord / ApplyViewport).
 bool ShaderManager::PostTonemapNeedsNormals() {
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Debug)) return true;
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
 }
 
 bool ShaderManager::PostTonemapNeedsViewModelDepth() {
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Snow) && Effects.Snow->Technique() == 2) return true;
 	return false;
 }
@@ -3214,7 +3210,7 @@ bool ShaderManager::PostUpscaleNeedsDepth(bool beforeLuma) {
 		TheSettingManager->GetSettingI("Shaders.BloodFluid.Status", "Enabled") != 0 ||
 		(TheSettingManager->GetSettingI("Shaders.Puddles.Status", "Enabled") != 0 &&
 		 TheSettingManager->GetSettingI("Shaders.Puddles.Main", "Quality") > 0))) return true;
-	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->Effect && e->ShouldRender(); };
+	auto renders = [](EffectRecord* e) { return e && e->Enabled && e->IsLoaded() && e->ShouldRender(); };
 	if (renders(Effects.Rain) || renders(Effects.Snow) || GpuParticles::Wanted() ||
 		renders(Effects.HeatHaze) || renders(Effects.DepthOfField) ||
 		renders(Effects.Bodycam))
@@ -3365,7 +3361,6 @@ static void LogActiveSwitches(bool force) {
 	static std::string lastLine;
 	static const char* sections[][2] = { { "Main.Main.Performance", "performance" }, { "Main.Main.ReducedQuality", "reduced quality" },
 		{ "Shaders.Terrain.Parallax", "terrain parallax" }, { "Shaders.ShadowsExteriors.SunSmoothing", "sun smoothing" },
-		{ "Shaders.BounceLight.Status", "bounce light" }, { "Shaders.BounceLight.Main", "bounce light" },
 		{ "Shaders.ContactHardening.Status", "contact hardening" }, { "Shaders.ContactHardening.Main", "contact hardening" },
 		{ "Shaders.Particles.Status", "lit particles" }, { "Shaders.Particles.Main", "lit particles" } };
 	typedef SettingManager::Configuration Config;

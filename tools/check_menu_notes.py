@@ -12,8 +12,7 @@ MENU_PAGES = os.path.join(ROOT, "src", "core", "imgui", "ImGuiPages.inl")
 MENU_SETTINGS = os.path.join(ROOT, "src", "core", "imgui", "ImGuiSettingsUI.inl")
 DEFAULTS = os.path.join(ROOT, "resource", "VegasShaders.defaults.toml")
 NOT_VIEWS = {("Main.Develop.Main", "DebugMode"), ("Main.Develop.Main", "GpuDebugLabels"), ("Main.Develop.Main", "DebugVar1"),
-             ("Main.Develop.Main", "DebugVar2"), ("Main.Develop.Main", "DebugVar3"), ("Main.Develop.Main", "DebugVar4"),
-             ("Shaders.AmbientLight.Main", "DebugGIExposure")}
+             ("Main.Develop.Main", "DebugVar2"), ("Main.Develop.Main", "DebugVar3"), ("Main.Develop.Main", "DebugVar4")}
 
 
 def defaults():

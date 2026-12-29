@@ -12,17 +12,12 @@
 class ShaderManager;
 class EffectRecord;
 class GpuTimer;
-class AmbientOcclusionEffect;
 class VolumetricFogEffect;
 
 struct ChainContext {
-	// The scope guards (they were locals of the two functions). Declared first, so they are destroyed last, in this order:
-	// bounceGuard, aoGuard, chainGuard -- as the locals were (chainGuard was declared before aoGuard and bounceGuard).
-	struct ChainGuard { bool armed = false; ~ChainGuard(); };	// Chain.End() once ChainBegin ran (was: struct ChainGuard chainGuard)
-	struct EnabledGuard { EffectRecord* effect = nullptr; bool was = false; ~EnabledGuard(); };	// effect->Enabled = was (if effect)
+	struct ChainGuard { bool armed = false; ~ChainGuard(); };
+	struct EnabledGuard { EffectRecord* effect = nullptr; bool was = false; ~EnabledGuard(); };
 	ChainGuard				chainGuard;
-	EnabledGuard			aoGuard;		// pre: AmbientLightTakeover (AmbientLight replaces the AO for the rest of the call)
-	EnabledGuard			bounceGuard;	// pre: AmbientLightTakeover (... and the bounce light)
 
 	ShaderManager*			Manager = nullptr;			// the manager running the chain (this in the two functions)
 	bool					stop = false;				// a step sets it to end the whole chain (as a return from the old function did); none does today
@@ -34,21 +29,17 @@ struct ChainContext {
 	IDirect3DSurface9*		RenderedSurface = nullptr;	// TheTextureManager->RenderedSurface at the start of the call (ChainBegin's legacy copy)
 
 	// pre-tonemap: flags one step computes and later steps read
-	bool					forwardInterior = false;	// ShadowPlan -> ShadowPasses, CompositePlan, InteriorApplyPass
-	bool					keepDarkening = false;		// ShadowPlan -> ShadowPasses, CompositePlan, ShadowApply
-	bool					ambientLight = false;		// AmbientLightTakeover -> HiZ, CompositePlan, AmbientLight
-	AmbientOcclusionEffect*	AO = nullptr;				// CompositePlan (Effects.AmbientOcclusion) -> AmbientOcclusion, AmbientLight, VolumetricFog
-	VolumetricFogEffect*	Fog = nullptr;				// CompositePlan (Effects.VolumetricFog) -> AmbientOcclusion, VolumetricLightGrid, VolumetricFog, VolumetricLight
-	bool					shadowApplies = false;		// CompositePlan -> AmbientOcclusion, VolumetricFog, ShadowApply
-	bool					aoApplies = false;			// CompositePlan -> AmbientOcclusion, VolumetricFog
-	bool					foldCheckFrame = false;		// CompositePlan -> ShadowApply, VolumetricFog (InteriorShadowFoldCheck, test builds)
-	bool					interiorApplies = false;	// CompositePlan -> ShadowApply, AmbientOcclusion, VolumetricFog
-	bool					composite = false;			// CompositePlan; AmbientOcclusion clears it when the AO cannot defer -> VolumetricFog
-	bool					pairApply = false;			// CompositePlan -> ShadowApply, AmbientOcclusion
-	bool					shadowIntoAmbientLight = false;	// CompositePlan -> ShadowApply, AmbientLight
-	bool					specularRenders = false;	// SpecularBouncePlan -> WetFlashlightSpecularUnderwater
-	bool					bounceIntoSpecular = false;	// SpecularBouncePlan -> BounceLight
-	bool					lightGrid = false;			// VolumetricLightGrid -> VolumetricFog, VolumetricLight
+	bool					forwardInterior = false;
+	bool					keepDarkening = false;
+	bool					ambientLight = false;
+	VolumetricFogEffect*	Fog = nullptr;
+	bool					shadowApplies = false;
+	bool					foldCheckFrame = false;
+	bool					interiorApplies = false;
+	bool					composite = false;
+	bool					shadowIntoAmbientLight = false;
+	bool					specularRenders = false;
+	bool					lightGrid = false;
 
 	// post-tonemap
 	bool					menuSafe = false;			// UNOFFICIAL 2026-12-27: paused menu / MenuSceneGuard — run only color/UI-safe post passes (plus PipBoyBlur DoF when Pip-Boy is open)

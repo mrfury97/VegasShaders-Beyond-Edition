@@ -26,14 +26,11 @@ struct SettingsMainStruct
         int     AvgLumaComputeCheck; // [Main.Main.Performance] AvgLumaComputeCheck (test tool: every N frames both paths run and are logged side by side; 0 off), live
         bool    NvrDxvkPasses; // [Main.Main.Performance] NvrDxvkPasses (UNOFFICIAL 2026-10-23: the ported full-screen effects as Vulkan passes; needs NVR DXVK), live
         bool    NvrDxvkVariants; // [Main.Main.Performance] NvrDxvkVariants (UNOFFICIAL 2026-10-26: Vulkan passes use their compile-time variants; DxvkCompute::VariantsOn), live
-        bool    NvrDxvkAmbientLight; // [Main.Main.Performance] NvrDxvkAmbientLight (UNOFFICIAL 2026-11-01: AmbientLight's passes as Vulkan passes too; off = D3D9, AmbientLightEffect::ExtOn), live
         bool    NvrDxvkClouds; // [Main.Main.Performance] NvrDxvkClouds (UNOFFICIAL 2026-11-01: VolumetricClouds' passes as Vulkan passes too; off = D3D9, VolumetricCloudsEffect::ExtRender), live
         bool    NvrDxvkStencil; // [Main.Main.Performance] NvrDxvkStencil (UNOFFICIAL 2026-10-26: Vulkan passes test a stencil where their D3D9 technique does; needs NVR DXVK 1.6; DxvkCompute::StencilOn), live
         char    NvrDxvkTestSuffix[16]; // [Main.Main.Performance] NvrDxvkTestSuffix (UNOFFICIAL 2026-10-26, test: Vulkan passes use Compute\<name>-<variant><this>.spv where it exists; EffectRecord::ExtVariant), live
         char    NvrDxvkKeepD3D9[128]; // [Main.Main.Performance] NvrDxvkKeepD3D9 (UNOFFICIAL 2026-10-26, test: effect names that keep their D3D9 passes while NvrDxvkPasses is on; DxvkCompute::KeptOnD3D9), live
-        bool    AmbientLightSmoothCompute; // [Main.Main.Performance] AmbientLightSmoothCompute (UNOFFICIAL 2026-10-25: AmbientLight's NormalSmoothing as one compute dispatch; needs NVR DXVK, otherwise the two D3D9 passes run as before), live
         bool    NvrDxvkReplacements; // [Main.Main.Performance] NvrDxvkReplacements (UNOFFICIAL 2026-10-24: pixel shaders with a Compute\Replace\<name>.spv run as that SPIR-V through the NVR DXVK extension; needs NVR DXVK 1.2), at load
-        bool    AmbientLightBlurCompute; // [Main.Main.Performance] AmbientLightBlurCompute (UNOFFICIAL 2026-10-25: AmbientLight's BlurX + BlurY as one compute dispatch; needs NVR DXVK), live
         bool    NvrSm6Shaders; // [Main.Main.Performance] NvrSm6Shaders (UNOFFICIAL 2026-10-26: NVR's own effect passes with an SM6 build in Compute\Sm6 run from that SPIR-V, compiled from the same .hlsl without ps_3_0's limits; needs NVR DXVK; core\Sm6Pass.h), live
         bool    MsaaEdgeFix; // [Main.Main.Quality] MsaaEdgeFix (UNOFFICIAL 2026-11-05: with the game's MSAA the clouds and the volumetric light take each pixel's exact sky share, sky-by-depth pixels and the Vulkan passes too; TESR_GameMultisample.z), live
         int     MsaaEdgeDebugView; // [Main.Main.Quality] MsaaEdgeDebugView (UNOFFICIAL 2026-11-05, test: 1 = the composites show red where their depth says sky, green the exact sky share; TESR_GameMultisample.w), live
@@ -329,7 +326,7 @@ public:
 		static void		StorageKeys(const char* section, StringList* steps);
 		void			UpdateOldDefaults();	// one-time moves of saved old defaults ([_Unofficial] SettingsVersion)
 		void			ApplyRainWetnessSwitch();	// UNOFFICIAL 2026-11-20 deferred wetness step 3: one Rain wetness switch (Wetness Effects' drives Puddles')
-		static constexpr int UnofficialSettingsVersion = 119;	// user config [_Unofficial] SettingsVersion this build brings it up to (fork v1.1.7-test2 rebase continuity)
+		static constexpr int UnofficialSettingsVersion = 120;	// user config [_Unofficial] SettingsVersion (120: unified pure-Vulkan AmbientLight 23-key schema)
 
 		tomlValue		TomlConfig;		// the user's settings
 		tomlValue		DefaultConfig;	// the defaults (with their comments)
