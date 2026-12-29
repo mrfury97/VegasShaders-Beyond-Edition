@@ -96,7 +96,7 @@ void AmbientLightEffect::UpdateSettings() {
 	giGrassBlur = true;
 
 	UpdateSkySettings();
-	CapturedNormals::SunGIWantsAlbedo = Enabled && (giMode == 4);
+	CapturedNormals::SunGIWantsAlbedo = Enabled && (multiBounceAO || giMode > 0);
 }
 
 // Half resolution, made the first time it runs (about 29 MB at 1440p: one A32B32G32R32F, four A16B16G16R16F).
@@ -154,7 +154,12 @@ void AmbientLightEffect::EnsureBuffers() {
 
 // UNOFFICIAL 2026-10-14 light grid: the sun map (256^2 R32F + depth) and the atlas pairs (128^2 A16B16G16R16F), about 0.9 MB.
 void AmbientLightEffect::EnsureGridBuffers() {
-	if (gridBuffersTried) return;
+	if (gridBuffersTried) {
+		if (!gridSunDepth)
+			TheRenderManager->device->CreateDepthStencilSurface(GridSunMapSize, GridSunMapSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, true, &gridSunDepth, NULL);
+		gridColorReady = gridSunColorSurface && gridWaveColorSurface[0] && gridWaveColorSurface[1] && gridAccumColorSurface[0] && gridAccumColorSurface[1];
+		return;
+	}
 	gridBuffersTried = true;
 	TheTextureManager->InitTexture("NVR_GridSunDepth", &gridSunTexture, &gridSunSurface, GridSunMapSize, GridSunMapSize, D3DFMT_R32F);
 	TheRenderManager->device->CreateDepthStencilSurface(GridSunMapSize, GridSunMapSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, true, &gridSunDepth, NULL);
@@ -407,6 +412,7 @@ bool AmbientLightEffect::ShouldRender() {
 
 void AmbientLightEffect::OnDeviceLost(bool /*shutdown*/) {
 	if (gridSunDepth) { gridSunDepth->Release(); gridSunDepth = nullptr; }
+	ReleaseRtDynamicTextures();
 	gridValid = false;
 	gridFineValid = false;
 	gridScreenValid = false;
@@ -1084,20 +1090,21 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 	bool giDenoised = false;
 	bool giNoBlur = false;
 
-	auto estimateRT = [&](IDirect3DSurface9* const* targets) -> bool {
+	auto estimateRT = [&](IDirect3DSurface9* const* targets, IDirect3DTexture9* ssgiOverride) -> bool {
 		bool drawn = false;
 		static bool rtChecked = false, rtFile = false;
 		if (!rtChecked) { rtChecked = true; rtFile = DxvkCompute::HasSpirv("AmbientLightEstimateRT"); }
-		IDirect3DTexture9* rtRaw = !giLightReady && rtFile && RtAmbient::AOReady() ? RtRaw() : nullptr;
+		IDirect3DTexture9* rtRaw = rtFile && RtAmbient::AOReady() ? RtRaw() : nullptr;
 		if (rtRaw) {
 			static GpuTimer rtTimer("  Ambient light RT estimate (half)");
 			GpuProfileScope rtGpu(rtTimer, Device);
 			IDirect3DTexture9* rtVis = RtDenoised(Device);
-			IDirect3DTexture9* rtGIClean = rtGI ? RtDenoisedGI(Device) : nullptr;
-			IDirect3DTexture9* rtGIUsed = rtGIClean ? rtGIClean : rtGI;
-			IDirect3DBaseTexture9* rtTextures[] = { prepTexture, rtVis ? rtVis : rtRaw, rtGIUsed ? (IDirect3DBaseTexture9*)rtGIUsed : (IDirect3DBaseTexture9*)rtRaw };
-			drawn = ExtDrawUbo(ExtEstimateRT, targets, 2, rtTextures, (UINT)RtAmbient::Current.DebugView | (rtGI ? 0x100u : 0u), reducedRect, uniforms);
-			if (drawn && rtGI) giDrawn = true;
+			IDirect3DTexture9* rtGIClean = (!ssgiOverride && rtGI) ? RtDenoisedGI(Device) : nullptr;
+			IDirect3DTexture9* giSource = ssgiOverride ? ssgiOverride : (rtGIClean ? rtGIClean : rtGI);
+			const UINT giFlag = ssgiOverride ? 0x300u : (rtGI ? 0x100u : 0u);
+			IDirect3DBaseTexture9* rtTextures[] = { prepTexture, rtVis ? rtVis : rtRaw, giSource ? (IDirect3DBaseTexture9*)giSource : (IDirect3DBaseTexture9*)rtRaw };
+			drawn = ExtDrawUbo(ExtEstimateRT, targets, 2, rtTextures, (UINT)RtAmbient::Current.DebugView | giFlag, reducedRect, uniforms);
+			if (drawn && giSource) giDrawn = true;
 			giDenoised = drawn && rtGIClean && giSingleHistory;
 			giNoBlur = drawn && rtGIClean;
 			if (drawn && Upscaler::RayReconstructionWantsRaw()) {
@@ -1145,7 +1152,13 @@ void AmbientLightEffect::Render(IDirect3DDevice9* Device, IDirect3DSurface9* Ren
 		else if (p == 1) {
 			IDirect3DSurface9* estTargets[2] = { bufferSurface[0], bentSurface };
 			IDirect3DBaseTexture9* textures[] = { prepTexture, BlueNoiseTexture(), giLightTexture };
-			drawn = estimateRT(estTargets);
+			if (giLightReady && RtAmbient::AOReady() && bufferSurface[1] && bufferTexture[1]) {
+				// Orthogonal RT AO (AOMode=2) + SSGI/Hybrid (GIMode=1/3): compute SSGI into buffer[1], then composite RT AO + SSGI into buffer[0].
+				IDirect3DSurface9* ssgiTargets[2] = { bufferSurface[1], bentSurface };
+				if (ExtDrawUbo((ExtShader)(ExtGIEstimate0 + giQuality), ssgiTargets, 2, textures, 0, reducedRect, uniforms))
+					drawn = estimateRT(estTargets, bufferTexture[1]);
+			}
+			if (!drawn && !giLightReady) drawn = estimateRT(estTargets, nullptr);
 			if (!drawn && giLightReady) drawn = giDrawn = ExtDrawUbo((ExtShader)(ExtGIEstimate0 + giQuality), estTargets, 2, textures, 0, reducedRect, uniforms);
 			if (!drawn) {
 				IDirect3DTexture9* rtGIClean = rtGI ? RtDenoisedGI(Device) : nullptr;

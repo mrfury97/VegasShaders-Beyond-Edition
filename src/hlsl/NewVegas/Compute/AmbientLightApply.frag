@@ -550,7 +550,11 @@ vec4 Apply(vec2 uv, bool sky) {
     }
     if (AL_DEBUG_VIEW > 6.5) return delinearize(vec4(gridBounce * albedo, 1.0));
     if (AL_DEBUG_VIEW > 2.5) return vec4(pointLod(t_buffer, ruv).rgb, 1.0);
+#ifdef NVR_GI_APPLY
+    if (AL_DEBUG_VIEW > 0.5) return delinearize(vec4(AL_DEBUG_VIEW < 1.5 ? vec3(ao) : (giLight + gridBounce) * albedo, 1.0));
+#else
     if (AL_DEBUG_VIEW > 0.5) return delinearize(vec4(AL_DEBUG_VIEW < 1.5 ? vec3(ao) : gridBounce * albedo, 1.0));
+#endif
     // UNOFFICIAL 2026-11-12 AmbientReplaceInterior (RoomGI; AmbientLight.fx.hlsl Apply, line for line; cb.alBump.y mirrors NVR_ALRoom.x)
     if (viewModel) {
 #ifndef AL_FAST_PATH

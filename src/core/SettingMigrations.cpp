@@ -908,18 +908,25 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 		const tomlValue* oldAl = UserSection("Shaders.AmbientLight.Main");
 		const tomlValue* oldRt = UserSection("Shaders.AmbientOcclusion.RT");
 		const tomlValue* oldSky = UserSection("Shaders.AmbientOcclusion.Skylighting");
-		if (oldAl || oldRt || oldSky) {
+		const bool oldAoEnabled = getBool("Shaders.AmbientOcclusion.Status", "Enabled", false);
+		const bool oldBlEnabled = getBool("Shaders.BounceLight.Status", "Enabled", false);
+		if (oldAl || oldRt || oldSky || oldAoEnabled || oldBlEnabled) {
 			const bool rtAo = getBool("Shaders.AmbientOcclusion.RT", "Enabled", false);
 			const bool rtSky = getBool("Shaders.AmbientOcclusion.RT", "Sky", false);
-			const bool rtGi = getBool("Shaders.AmbientOcclusion.RT", "GI", false)
-				|| getBool("Shaders.AmbientLight.Main", "SunGI", false)
+			const bool oldSunOrRoom = getBool("Shaders.AmbientLight.Main", "SunGI", false)
 				|| getBool("Shaders.AmbientLight.Main", "RoomGI", false);
+			const bool rtGi = getBool("Shaders.AmbientOcclusion.RT", "GI", false) || oldSunOrRoom;
 			const bool skyOn = getBool("Shaders.AmbientOcclusion.Skylighting", "Enabled", true);
 			const bool ssgi = getBool("Shaders.AmbientLight.Main", "ComputeGI", true);
 			const double grid = getNum("Shaders.AmbientLight.Main", "GridBounce", 0.0);
 			const int aoMode = rtAo ? 2 : 1;
 			const int skyMode = !skyOn ? 0 : (rtSky ? 2 : 1);
-			const int giMode = rtGi ? 4 : (ssgi && grid > 0.0 ? 3 : ssgi ? 1 : grid > 0.0 ? 2 : 0);
+			const int giMode = rtGi ? 4 : (ssgi && grid > 0.0 ? 3 : ssgi ? 1 : grid > 0.0 ? 2 : (oldBlEnabled ? 1 : 0));
+
+			if (oldSunOrRoom || oldAoEnabled || oldBlEnabled) {
+				tomlValue& statusSec = ensureSec("Shaders.AmbientLight.Status");
+				statusSec["Enabled"] = true;
+			}
 
 			tomlValue& mainSec = ensureSec("Shaders.AmbientLight.Main");
 			mainSec["AOMode"] = aoMode;
@@ -953,7 +960,8 @@ void SettingManager::Configuration::UpdateOldDefaults() {
 			giSec["AmbientReplaceExterior"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientReplace", 0.0), 0.0, 1.0);
 			giSec["AmbientReplaceInterior"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientReplaceInterior", 0.0), 0.0, 1.0);
 			giSec["AmbientFloor"] = std::clamp(getNum("Shaders.AmbientLight.Main", "AmbientFloor", 0.20), 0.0, 1.0);
-			giSec["GlowStrength"] = std::clamp(getNum("Shaders.AmbientOcclusion.RT", "GlowGI", 1.0), 0.0, 10.0);
+			const double oldGlow = getNum("Shaders.AmbientOcclusion.RT", "GlowGI", 0.0);
+			giSec["GlowStrength"] = std::clamp(oldGlow > 0.0 ? oldGlow : 1.0, 0.0, 10.0);
 
 			changed += std::string(changed.empty() ? "" : ", ") + "AmbientLight migrated to unified 23-key schema (AmbientOcclusion & BounceLight retired)";
 		}

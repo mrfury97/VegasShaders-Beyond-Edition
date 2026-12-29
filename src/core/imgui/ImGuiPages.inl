@@ -1309,9 +1309,15 @@ static void DrawRtMasterSwitch() {
 		else {
 			for (size_t i = 0; i < _countof(kRtMasterKeys); i++)
 				TheSettingManager->SetSetting(kRtMasterKeys[i].Section, kRtMasterKeys[i].Key, s_rtRemembered ? s_rtMemory[i] : kRtMasterKeys[i].Default);
-			if (s_rtRemembered ? s_rtAlAo : true) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "AOMode", 2);
-			if (s_rtRemembered && s_rtAlSky) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "SkyMode", 2);
-			if (s_rtRemembered && s_rtAlGi) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GIMode", 4);
+			const bool wantAlAo = s_rtRemembered ? s_rtAlAo : true;
+			const bool wantAlSky = s_rtRemembered && s_rtAlSky;
+			const bool wantAlGi = s_rtRemembered && s_rtAlGi;
+			if (wantAlAo || wantAlSky || wantAlGi) {
+				if (!TheSettingManager->GetMenuShaderEnabled("AmbientLight")) TheShaderManager->SwitchShaderStatus("AmbientLight");
+			}
+			if (wantAlAo) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "AOMode", 2);
+			if (wantAlSky) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "SkyMode", 2);
+			if (wantAlGi) TheSettingManager->SetSetting("Shaders.AmbientLight.Main", "GIMode", 4);
 		}
 		TheSettingManager->LoadSettings();
 	}

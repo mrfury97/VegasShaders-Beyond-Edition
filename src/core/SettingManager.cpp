@@ -2442,14 +2442,6 @@ bool SettingManager::GetMenuShaderEnabled(const char* name) {
 	if (!strcmp(name, "HudRaindrops")) return GetSettingI("Shaders.WetnessEffects.HudRaindrops", "Enabled") != 0;
 	// UNOFFICIAL 2026-11-20 one Rain wetness switch: Puddles is on exactly when Wetness Effects is (ApplyRainWetnessSwitch keeps the setting so)
 	if (!strcmp(name, "Puddles") && RainWetnessOneSwitch()) return GetMenuShaderEnabled("WetnessEffects");
-	// UNOFFICIAL 2026-11-12 (sungi p4) SunGI ([Shaders.AmbientLight.Main] SunGI, the one switch for the exterior sun bounce) implies AmbientLight's
-	// Status Enabled: it is on at load and after a revert (the runtime flag; AmbientLight::UpdateSettings follows a live change). The toml is not written;
-	// AmbientLight::ShouldRender keeps it off indoors while only SunGI has it on, so interiors stay as the user set them.
-	if (!strcmp(name, "AmbientLight")) {
-		Configuration::ConfigNode sunGi;
-		if (Config.FillNode(&sunGi, "Shaders.AmbientLight.Main", "SunGI") && sunGi.BoolValue) return true;
-		if (Config.FillNode(&sunGi, "Shaders.AmbientLight.Main", "RoomGI") && sunGi.BoolValue) return true;
-	}
 
 	char section[256];
 
@@ -2490,14 +2482,6 @@ void SettingManager::SetMenuShaderEnabled(const char* name, bool enabled) {
 	if (RainWetnessOneSwitch()) {
 		if (!strcmp(name, "Puddles")) return;
 		if (!strcmp(name, "WetnessEffects")) SetSetting("Shaders.Puddles.Status", "Enabled", enabled);
-	}
-	if (!strcmp(name, "AmbientLight") && !enabled) {
-		// SunGI / RoomGI force AmbientLight on in GetMenuShaderEnabled() and UpdateSettings(), so clear both when turning AmbientLight off.
-		Configuration::ConfigNode node;
-		if (Config.FillNode(&node, "Shaders.AmbientLight.Main", "SunGI") && node.BoolValue)
-			SetSetting("Shaders.AmbientLight.Main", "SunGI", false);
-		if (Config.FillNode(&node, "Shaders.AmbientLight.Main", "RoomGI") && node.BoolValue)
-			SetSetting("Shaders.AmbientLight.Main", "RoomGI", false);
 	}
 	const MenuSwitch kind = GetMenuShaderSwitch(name);
 	if (kind == MenuSwitch::None) return;

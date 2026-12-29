@@ -309,6 +309,11 @@ namespace {
 	}
 }
 
+void AmbientLightEffect::ReleaseRtDynamicTextures() {
+	if (RtGlowTexture) { RtGlowTexture->Release(); RtGlowTexture = nullptr; }
+	if (RtLampTexture) { RtLampTexture->Release(); RtLampTexture = nullptr; }
+}
+
 void AmbientLightEffect::RegisterSkyConstants() {
 	TheShaderManager->ConstantsTable["TESR_AmbientOcclusionAOData"] = &CompatAOData;
 	TheShaderManager->ConstantsTable["TESR_AmbientOcclusionData"] = &CompatData;
@@ -435,8 +440,15 @@ bool AmbientLightEffect::ExtSkyVisibilityRT(IDirect3DSurface9* Target, IDirect3D
 	NVR_EXT_RESOURCE_BINDING resources[10] = {};
 	UINT count = 0;
 	SkyPush push = {};
+	RECT skyVp = {};
+	const RECT* pSkyVp = nullptr;
+	if (RenderRect::Active()) {
+		skyVp.right = (LONG)RenderRect::Width(desc.Width);
+		skyVp.bottom = (LONG)RenderRect::Height(desc.Height);
+		pSkyVp = &skyVp;
+	}
 	const bool wasFailed = ExtFailed;
-	if (SkyResources(resources, count, inputs, 6, extSkyUniforms.Buffer) && ExtDrawTo(extSkyRT.Pipeline, &Target, 1, resources, count, &push, sizeof(push))) return true;
+	if (SkyResources(resources, count, inputs, 6, extSkyUniforms.Buffer) && ExtDrawTo(extSkyRT.Pipeline, &Target, 1, resources, count, &push, sizeof(push), pSkyVp)) return true;
 	ExtFailed = wasFailed;
 	rtFailed.Set("the RT sky pass failed to draw: Skylighting's heightmap pass runs");
 	return false;

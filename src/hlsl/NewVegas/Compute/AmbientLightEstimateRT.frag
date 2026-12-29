@@ -32,9 +32,8 @@ vec4 EstimateRT(vec2 uv, out vec4 outBent) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     vec4 rt = linearLod(t_rt, uv);
-    // (rt-ao-gi) variant bit 8: the RT bounce light into rgb, as ComputeGI's GI pass writes it (linear, x the fade); AmbientLight's GI
-    // accumulate and apply take it from there. Point read: each texel's own ray (the blurs and the history average them).
-    vec3 bounce = (pc.variant & 0x100u) != 0u ? pointLod(t_gi, uv).rgb * fade : vec3(0.0);
+    // variant bit 8 (0x100): read bounce light from t_gi (RT GI or SSGI); bit 9 (0x200): t_gi already has near/far fade applied (SSGI).
+    vec3 bounce = (pc.variant & 0x100u) != 0u ? pointLod(t_gi, uv).rgb * ((pc.variant & 0x200u) != 0u ? 1.0 : fade) : vec3(0.0);
     uint view = pc.variant & 0xFFu;
     if (view == 1u || view == 4u || view == 5u || view == 8u) return vec4(bounce, rt.x);   // the raw RT visibility (AmbientLight's view 1 shows it); 4, 5: the input checks
     if (view == 3u) return vec4(bounce, rt.w);    // black: rays began inside something; grey: mean hit / Distance

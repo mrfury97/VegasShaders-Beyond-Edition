@@ -258,6 +258,7 @@ public:
 	bool				GIActive();
 
 	void	EnsureBuffers();
+	void	ReleaseRtDynamicTextures();
 	void	UpdateConstants() { UpdateSkyConstants(); }
 	void	RegisterConstants();
 	void	UpdateSettings();
