@@ -473,7 +473,9 @@ static void ReleaseDeviceResources(bool shutdown) {
 	LinearScene::ReleaseResources();
 	FdIndirect::ReleaseResources();
 	HdrOutput::ReleaseResources();
+#if NVR_TEST_TOOLS
 	OrthoProbe::ReleaseResources();
+#endif
 	MergeCopies::ReleaseResources();
 	GunFX::ReleaseResources();
 	GpuParticles::ReleaseResources();
