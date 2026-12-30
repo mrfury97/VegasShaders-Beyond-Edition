@@ -645,6 +645,8 @@ float GetFogShadowVisibility(float4 positionWS, float3 normal) {
 	float biasV = (TESR_ShadowFormatData.x == 0.0f ? 0.00001f : 0.01f) * (1.0f + offK);
 	const float blendK = 0.9f;
 
+	// Note: Vulkan VolumetricFog.glsl implements F6-08 distance-first cascade branching; keep the D3D9 ps_3_0
+	// fallback at 4 single-site calls so d3dcompiler_47 stays under the 224 constant-register limit (X4507).
 	float4 shV = {
 		GetFogShadowValue(TESR_ShadowCameraToLightTransformNear,   float4(positionWS.xyz + offDst.x * normal, 1.0f), 0.0, 0.0, biasV),
 		GetFogShadowValue(TESR_ShadowCameraToLightTransformMiddle, float4(positionWS.xyz + offDst.y * normal, 1.0f), 0.5, 0.0, biasV),

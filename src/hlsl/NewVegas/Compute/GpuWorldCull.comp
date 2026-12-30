@@ -5,6 +5,8 @@
 //   glslangValidator -V --target-env vulkan1.2 -DPASS2 -o GpuWorldCullPass2.spv GpuWorldCull.comp
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "GpuWorldCommon.glsl"
 
 layout(local_size_x = 64) in;
@@ -69,11 +71,33 @@ void BuildHizCorners(in vec3 corners[8], out vec3 hizCorners[8], out float world
     }
 }
 
+// GDW-09: Coalesce per-thread global atomicAdd into one atomic per subgroup for a uniform countSlot.
+uint SubgroupAtomicAddConst(uint countSlot) {
+    const uvec4 mask = subgroupBallot(true);
+    const uint cnt   = subgroupBallotBitCount(mask);
+    const uint rank  = subgroupBallotExclusiveBitCount(mask);
+    uint base = 0u;
+    if (subgroupElect()) {
+        base = atomicAdd(counts[countSlot], cnt);
+    }
+    return subgroupBroadcastFirst(base) + rank;
+}
+
 void EmitCmd(uint instIdx, uint slotOffset, uint countSlot, uint cap) {
     const GpuWorldInstance inst = instances[instIdx];
-    const uint local = atomicAdd(counts[countSlot], 1u);
+#ifdef PASS2
+    const uint kBuckets[4] = uint[4](3u, 4u, 10u, 11u);
+#else
+    const uint kBuckets[4] = uint[4](0u, 1u, 8u, 9u);
+#endif
+    uint local = 0u;
+    for (int b = 0; b < 4; b++) {
+        if (countSlot == kBuckets[b]) {
+            local = SubgroupAtomicAddConst(kBuckets[b]);
+        }
+    }
     if (local >= cap) {
-        atomicAdd(counts[7], 1u);
+        SubgroupAtomicAddConst(7u);
         return;
     }
     DrawIndexedIndirectCmd cmd;
@@ -192,13 +216,13 @@ void main() {
         } else if (isOuterGrass || isOuterBush) {
             needsDiscard = true;
             if (f.outerGrassFade.w <= 0.0) {
-                atomicAdd(counts[5], 1u);
+                SubgroupAtomicAddConst(5u);
                 return;
             }
             // UNOFFICIAL 2026-12-11 (12-10 off-work audit): a grass batch wholly inside the inner fade start is discarded pixel by
             // pixel (GpuWorld.frag gIn = 0); skip it here instead. (Bushes have no inner fade.)
             if (isOuterGrass && f.outerGrassFade.y > f.outerGrassFade.x && maxDistXY < f.outerGrassFade.x - 64.0) {
-                atomicAdd(counts[5], 1u);
+                SubgroupAtomicAddConst(5u);
                 return;
             }
             clipRad  = f.outerGrassFade.w;
@@ -209,7 +233,7 @@ void main() {
         }
         if (clipRad > 0.0) {
             if (minDistXY > clipRad + 64.0) {
-                atomicAdd(counts[5], 1u);
+                SubgroupAtomicAddConst(5u);
                 return;
             }
             const float feathWidth = 1.0 / max(invFeath, 1.0e-6);
@@ -227,7 +251,7 @@ void main() {
             if (dot(pl.xyz, corners[k]) + pl.w >= -1.0) { allOut = false; break; }
         }
         if (allOut) {
-            atomicAdd(counts[5], 1u);
+            SubgroupAtomicAddConst(5u);
             return;
         }
     }
@@ -272,9 +296,9 @@ void main() {
     }
 
     if (occluded) {
-        atomicAdd(counts[6], 1u);
+        SubgroupAtomicAddConst(6u);
         if (f.misc2.z > 0.5) {
-            const uint r = atomicAdd(counts[2], 1u);
+            const uint r = SubgroupAtomicAddConst(2u);
             if (r < cap) rejected[r] = gid;
         }
         return;

@@ -1517,9 +1517,13 @@ namespace NvrVkSwapProxy {
 		detail::sOutputFence = outputFence;
 		detail::sOutputFence->AddRef();
 
+		// P7-09: Import only the active frames per bundle slot (2 for 2x/FSR31, up to 4 for 4x MFG).
+		const uint32_t bundleFrames = (shared->fgBundleFrameCount >= 2u && shared->fgBundleFrameCount <= NVR_DLSS_FG_MAX_BUNDLE_FRAMES)
+			? shared->fgBundleFrameCount
+			: NVR_DLSS_FG_MAX_BUNDLE_FRAMES;
 		bool ok = true;
 		for (uint32_t b = 0; b < NVR_DLSS_FG_BUNDLE_SLOTS && ok; ++b) {
-			for (uint32_t f = 0; f < NVR_DLSS_FG_MAX_BUNDLE_FRAMES && ok; ++f) {
+			for (uint32_t f = 0; f < bundleFrames && ok; ++f) {
 				ok = detail::ImportBundleImage(shared->fgVkBundleImgs[b][f], detail::sBundleImgs[b][f]);
 			}
 		}
@@ -1531,7 +1535,7 @@ namespace NvrVkSwapProxy {
 					if (rem) CloseHandle((HANDLE)(uintptr_t)(uint64_t)rem);
 				}
 			}
-			Logger::Log("UNOFFICIAL VkSwapProxy: failed to import 5x4 bundle images into DXVK VkDevice.");
+			Logger::Log("UNOFFICIAL VkSwapProxy: failed to import %ux%u bundle images into DXVK VkDevice.", NVR_DLSS_FG_BUNDLE_SLOTS, bundleFrames);
 			detail::ReleaseBundleImages();
 			if (detail::sOutputFence) { detail::sOutputFence->Release(); detail::sOutputFence = nullptr; }
 			detail::sShared = nullptr;

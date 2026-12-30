@@ -683,7 +683,8 @@ float EvalMicroCavity(ivec2 px, vec3 N, vec3 Nw, float camDist, float strength, 
     const vec3 P0 = N - Nw;
 
     const float div1 = SampleCavityRing(px, 1, P0, Nw, camDist, tol, vpMin, vpMax);
-    const float w3 = 0.40 * (1.0 - smoothstep(700.0, 1100.0, camDist));
+    // P3-08: Tighten radius-3 cavity ring cutoff (350..650u) to cut 8 RGBA16F fetches/pixel at medium+ distance.
+    const float w3 = 0.40 * (1.0 - smoothstep(350.0, 650.0, camDist));
     float divRaw = div1;
     if (w3 > 0.001) {
         const float div3 = SampleCavityRing(px, 3, P0, Nw, camDist, tol, vpMin, vpMax);
@@ -1227,20 +1228,25 @@ float GetSunShadow(vec3 P, vec3 Nw, bool skinPx, bool actorPx, ivec2 px) {
     if (actorPx) {
         return GetSunShadowMaps(P, Nw, skinPx);
     }
+    // P3-08: Cache RtSunForwardLookup so blended pixels (0 < weight < 1) never run the disocclusion lookup twice.
+    bool hasRtLookup = false;
+    float rtTracedVis = 1.0, rtWeight = 0.0;
+    bool rtRawSeen = false;
     if (HasFlag(kFlagRtSunLookup) && HasFlag(kFlagRtSunFirst)) {
         if (cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0 && cb.rtSunData.y >= 0.0) {
-            float tracedVis, weight; bool rawSeen;
-            RtSunForwardLookup(P, px, tracedVis, weight, rawSeen);
-            if (weight >= 1.0) return mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
+            RtSunForwardLookup(P, px, rtTracedVis, rtWeight, rtRawSeen);
+            hasRtLookup = true;
+            if (rtWeight >= 1.0) return mix(rtTracedVis, 1.0, saturate(cb.shadowFade.x));
         }
     }
     float sh = GetSunShadowMaps(P, Nw, skinPx);
     if (HasFlag(kFlagRtSunLookup) && cb.rtSunData.x > 0.0 && cb.shadowForwardData.x == 0.0) {
-        float tracedVis, weight; bool rawSeen;
-        RtSunForwardLookup(P, px, tracedVis, weight, rawSeen);
-        float traced = mix(tracedVis, 1.0, saturate(cb.shadowFade.x));
-        sh = mix(sh, traced, weight);
-        if (cb.rtSunData.y < 0.0) sh = rawSeen ? saturate((cb.rtSunData.x - dot(vec4(P, 1.0), cb.rtSunRowW)) / (0.15 * cb.rtSunData.x)) : 0.0;
+        if (!hasRtLookup) {
+            RtSunForwardLookup(P, px, rtTracedVis, rtWeight, rtRawSeen);
+        }
+        float traced = mix(rtTracedVis, 1.0, saturate(cb.shadowFade.x));
+        sh = mix(sh, traced, rtWeight);
+        if (cb.rtSunData.y < 0.0) sh = rtRawSeen ? saturate((cb.rtSunData.x - dot(vec4(P, 1.0), cb.rtSunRowW)) / (0.15 * cb.rtSunData.x)) : 0.0;
     }
     return sh;
 }
@@ -1441,7 +1447,10 @@ void main() {
         const vec3 effSunDir = land ? Lland : L;
         const bool hasBacklitSss = mSssActive && isExt && L.z > 0.02 &&
             (metal < 0.35 || abs(model - 3.0) < 0.5 || abs(model - 5.0) < 0.5 || abs(model - 7.0) < 0.5 || (model > 10.5 && model < 14.5));
-        wantsSun = (dot(N, effSunDir) > -0.02) || (dot(Nw, effSunDir) > 0.0) || hasBacklitSss || (filmGloss > 0.001) || hasVmFlake || IsDebugView();
+        // P3-08: Only evaluate shadows for back-facing normal-map pixels (dot(N, effSunDir) <= -0.02) when
+        // geometric-normal relief/SSS/film/flake paths actually consume sunlight on that pixel.
+        const bool needsNwSun = land && cb.terrainParallaxIso.z > 0.0 && FDFarLand(m.r) < 0.5;
+        wantsSun = (dot(N, effSunDir) > -0.02) || (needsNwSun && dot(Nw, effSunDir) > 0.0) || hasBacklitSss || (filmGloss > 0.001) || hasVmFlake || IsDebugView();
     }
 
     float shadow = 1.0;
@@ -1476,26 +1485,86 @@ void main() {
         imageStore(i_terrainMark, px, vec4(1.0, HasFlag(kFlagViewModel) ? -1.0 : min(viewZ * 0.015625, 65000.0), 0.0, 1.0));
     }
 
+    // P3-08: Hoist PbrV2Setup once per sunlit pixel so direct sun and IBL reuse the same DFG LUT / ess setup.
+    PbrV2Pixel cachedV2;
+    bool hasCachedV2 = false;
     if (!(skinPx || foliage) && wantsSun && (shadow * sunVis > 1.0e-5 || IsDebugView())) {
             if (land) {
-                light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
+                if (pbrV2On && cb.terrainExtraData.x != 0.0) {
+                    const vec3 gradedLand = mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.terrainExtraData.y);
+                    const float landMetal = clamp(cb.terrainData.x, 0.0, 1.0);
+                    const vec3 landSunCol = sunLand * LinScale(cb.terrainData.z);
+                    const bool pbrV3Land = HasFlag2(kFlag2PbrV3);
+                    const float highSunLand = pbrV3Land ? smoothstep(0.14, 0.30, Lland.z) : 0.0;
+                    if (pbrV3Land && highSunLand >= 0.999) {
+                        light = max(vec3(0.0), PBRSun(landMetal, r, gradedLand, N, V, Lland, landSunCol, 0.04, false, 0.0, 0.0));
+                    } else {
+                        const float f0Land = pbrV3Land ? kPbrV2MatteF0 : 0.04;
+                        cachedV2 = PbrV2Setup(gradedLand, landMetal, r, f0Land, N, V, 0.0, 0.0);
+                        hasCachedV2 = (rawR >= 0.0);
+                        const vec3 nrm = normalize(N);
+                        const vec3 vDir = normalize(V);
+                        const vec3 lDir = normalize(Lland);
+                        const vec3 v2Land = PbrV2Light(cachedV2, nrm, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(cachedV2.s.alpha, kSunRadius)) * landSunCol;
+                        if (!pbrV3Land || highSunLand <= 0.001) {
+                            light = v2Land;
+                        } else {
+                            const vec3 v1Land = max(vec3(0.0), PBRSun(landMetal, r, gradedLand, N, V, Lland, landSunCol, 0.04, false, 0.0, 0.0));
+                            light = mix(v2Land, v1Land, highSunLand);
+                        }
+                    }
+                } else {
+                    light = LandSun(Lland, sunLand, V, N, albedo.rgb, r);
+                }
                 if (cb.dsSheen.x > 0.0001) {
                     const float sheenKeep = (HasFlag(kFlagSheenPuddleGate) ? smoothstep(0.08, 0.25, r) : 1.0) * filmSheenKeep;
                     ApplySunSheen(light, N, V, Lland, albedo.rgb, sunLand * (cb.terrainExtraData.x != 0.0 ? LinScale(cb.terrainData.z) : 1.0), r, clamp(cb.terrainData.x, 0.0, 1.0), 4.0, cb.dsSheen.x, cb.dsSheen.y, sheenKeep, !HasFlag(kFlagPbrV2));
                 }
             } else {
                 const float isSpec = FDSunSpecular(albedo.a, m.r);
-                if (pbrV2On && hasVmCoat && isSpec > 0.5) {
-                    const float coatEff = max(clamp(cb.dsSheen.z, 0.0, 1.0), vmCoat.r);
-                    const float pearlEff = max(clamp(cb.dsSheen.w, 0.0, 1.0), vmCoat.b);
+                if (pbrV2On) {
+                    const bool hasSpecObj = isSpec > 0.5;
                     const vec3 scaledSun = sunLin * LinScale(cb.pbrData.z);
                     const vec3 gradedSun = mix(vec3(luma(albedo.rgb)), albedo.rgb, cb.pbrExtraData.x);
                     const vec3 nrm = normalize(N);
                     const vec3 vDir = normalize(V);
                     const vec3 lDir = normalize(L);
-                    const float rSpec = PbrV2MicroRough(clamp(rawR * roughScale, 0.04, 1.0), cavityMul, luma(albedo.rgb), metal, true);
-                    const PbrV2Pixel pCoat = PbrV2SetupCoat(gradedSun, metal, rSpec, dsSpecF0, nrm, vDir, coatEff, pearlEff, true);
-                    light = PbrV2LightDualCoat(pCoat, nrm, Nw, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(pCoat.s.alpha, kSunRadius), true) * scaledSun;
+                    const float baseRObj = clamp((hasSpecObj ? rawR : PbrV2MatteRough(rawR)) * roughScale, 0.04, 1.0);
+                    const float rObj = PbrV2MicroRough(baseRObj, cavityMul, luma(albedo.rgb), metal, hasSpecObj);
+                    if (hasSpecObj) {
+                        const float coatEff = max(clamp(cb.dsSheen.z, 0.0, 1.0), hasVmCoat ? vmCoat.r : 0.0);
+                        const float pearlEff = max(clamp(cb.dsSheen.w, 0.0, 1.0), hasVmCoat ? vmCoat.b : 0.0);
+                        if (hasVmCoat) {
+                            cachedV2 = PbrV2SetupCoat(gradedSun, metal, rObj, dsSpecF0, nrm, vDir, coatEff, pearlEff, true);
+                            hasCachedV2 = true;
+                            light = PbrV2LightDualCoat(cachedV2, nrm, Nw, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(cachedV2.s.alpha, kSunRadius), true) * scaledSun;
+                        } else {
+                            cachedV2 = PbrV2Setup(gradedSun, metal, rObj, dsSpecF0, nrm, vDir, coatEff, pearlEff);
+                            hasCachedV2 = true;
+                            light = PbrV2Light(cachedV2, nrm, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(cachedV2.s.alpha, kSunRadius)) * scaledSun;
+                            if (dsSpecFade < 0.9999) {
+                                const float rMatte = PbrV2MicroRough(clamp(PbrV2MatteRough(rawR) * roughScale, 0.04, 1.0), cavityMul, luma(albedo.rgb), metal, false);
+                                const vec3 matteLit = PbrV2Sun(metal, rMatte, gradedSun, nrm, vDir, lDir, scaledSun, kPbrV2MatteF0, 0.0, 0.0);
+                                light = mix(matteLit, light, dsSpecFade);
+                            }
+                        }
+                    } else {
+                        const bool pbrV3Obj = HasFlag2(kFlag2PbrV3);
+                        const float highSunObj = pbrV3Obj ? smoothstep(0.14, 0.30, L.z) : 0.0;
+                        if (pbrV3Obj && highSunObj >= 0.999) {
+                            light = (1.0 - metal) * gradedSun * (shades(nrm, lDir) * scaledSun);
+                        } else {
+                            cachedV2 = PbrV2Setup(gradedSun, metal, rObj, kPbrV2MatteF0, nrm, vDir, 0.0, 0.0);
+                            hasCachedV2 = true;
+                            const vec3 v2Matte = PbrV2Light(cachedV2, nrm, vDir, lDir, PbrSphereSpecDir(nrm, vDir, lDir, kSunRadius), PbrAreaNorm(cachedV2.s.alpha, kSunRadius)) * scaledSun;
+                            if (!pbrV3Obj || highSunObj <= 0.001) {
+                                light = v2Matte;
+                            } else {
+                                const vec3 v1Matte = (1.0 - metal) * gradedSun * (shades(nrm, lDir) * scaledSun);
+                                light = mix(v2Matte, v1Matte, highSunObj);
+                            }
+                        }
+                    }
                 } else {
                     light = GetSunLightingModel(isSpec, L, sunLin, V, N, albedo.rgb, rawR, roughScale, metal, dsSpecF0, dsSpecFade, cavityMul);
                 }
@@ -1681,9 +1750,11 @@ void main() {
             const float f0V2 = land ? (pbrV3On ? kPbrV2MatteF0 : 0.04) : (hasSpec ? dsSpecF0 : kPbrV2MatteF0);
             const float coatV2 = (!land && hasSpec) ? max(clamp(cb.dsSheen.z, 0.0, 1.0), hasVmCoat ? vmCoat.r : 0.0) : 0.0;
             const float pearlV2 = (!land && hasSpec) ? max(clamp(cb.dsSheen.w, 0.0, 1.0), hasVmCoat ? vmCoat.b : 0.0) : 0.0;
-            const PbrV2Pixel v2Ibl = (hasVmCoat && !land && hasSpec)
-                ? PbrV2SetupCoat(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2, true)
-                : PbrV2Setup(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2);
+            const PbrV2Pixel v2Ibl = hasCachedV2
+                ? cachedV2
+                : ((hasVmCoat && !land && hasSpec)
+                    ? PbrV2SetupCoat(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2, true)
+                    : PbrV2Setup(graded, effMetal, rV2, f0V2, N, V, coatV2, pearlV2));
             const vec3 R = PbrV2DominantDir(N, V, rV2);
             vec3 envRad;
             float localLum;

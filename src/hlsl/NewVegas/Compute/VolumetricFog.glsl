@@ -634,12 +634,7 @@ float GetFogShadowVisibility(vec4 positionWS, vec3 normal) {
     float bias = (cb.shadowFormatData.x == 0.0 ? 0.00001 : 0.01) * (1.0 + offsetScale);
     const float blend = 0.9;
 
-    vec4 shadows = vec4(
-        GetFogShadowValue(cb.shadowNear,   vec4(positionWS.xyz + offsetDistance.x * normal, 1.0), 0.0, 0.0, bias),
-        GetFogShadowValue(cb.shadowMiddle, vec4(positionWS.xyz + offsetDistance.y * normal, 1.0), 0.5, 0.0, bias),
-        GetFogShadowValue(cb.shadowFar,    vec4(positionWS.xyz + offsetDistance.z * normal, 1.0), 0.0, 0.5, bias),
-        GetFogShadowValue(cb.shadowLod,    vec4(positionWS.xyz + offsetDistance.w * normal, 1.0), 0.5, 0.5, bias));
-
+    // F6-08: Compute cascade distances first so only the 1-2 active cascades sample the shadow atlas.
     vec4 distances = vec4(
         length(positionWS.xyz - cb.shadowNearCenter.xyz),
         length(positionWS.xyz - cb.shadowMiddleCenter.xyz),
@@ -647,20 +642,27 @@ float GetFogShadowVisibility(vec4 positionWS, vec3 normal) {
         length(positionWS.xyz - cb.shadowLodCenter.xyz));
 
     if (distances.x < cb.shadowNearCenter.w) {
-        if (distances.x < cb.shadowNearCenter.w * blend) return shadows.x;
-        return mix(shadows.x, shadows.y, hlslSmoothstep(cb.shadowNearCenter.w * blend, cb.shadowNearCenter.w, distances.x));
+        float s0 = GetFogShadowValue(cb.shadowNear, vec4(positionWS.xyz + offsetDistance.x * normal, 1.0), 0.0, 0.0, bias);
+        if (distances.x < cb.shadowNearCenter.w * blend) return s0;
+        float s1 = GetFogShadowValue(cb.shadowMiddle, vec4(positionWS.xyz + offsetDistance.y * normal, 1.0), 0.5, 0.0, bias);
+        return mix(s0, s1, hlslSmoothstep(cb.shadowNearCenter.w * blend, cb.shadowNearCenter.w, distances.x));
     }
     else if (distances.y < cb.shadowMiddleCenter.w) {
-        if (distances.y < cb.shadowMiddleCenter.w * blend) return shadows.y;
-        return mix(shadows.y, shadows.z, hlslSmoothstep(cb.shadowMiddleCenter.w * blend, cb.shadowMiddleCenter.w, distances.y));
+        float s1 = GetFogShadowValue(cb.shadowMiddle, vec4(positionWS.xyz + offsetDistance.y * normal, 1.0), 0.5, 0.0, bias);
+        if (distances.y < cb.shadowMiddleCenter.w * blend) return s1;
+        float s2 = GetFogShadowValue(cb.shadowFar, vec4(positionWS.xyz + offsetDistance.z * normal, 1.0), 0.0, 0.5, bias);
+        return mix(s1, s2, hlslSmoothstep(cb.shadowMiddleCenter.w * blend, cb.shadowMiddleCenter.w, distances.y));
     }
     else if (distances.z < cb.shadowFarCenter.w) {
-        if (distances.z < cb.shadowFarCenter.w * blend) return shadows.z;
-        return mix(shadows.z, shadows.w, hlslSmoothstep(cb.shadowFarCenter.w * blend, cb.shadowFarCenter.w, distances.z));
+        float s2 = GetFogShadowValue(cb.shadowFar, vec4(positionWS.xyz + offsetDistance.z * normal, 1.0), 0.0, 0.5, bias);
+        if (distances.z < cb.shadowFarCenter.w * blend) return s2;
+        float s3 = GetFogShadowValue(cb.shadowLod, vec4(positionWS.xyz + offsetDistance.w * normal, 1.0), 0.5, 0.5, bias);
+        return mix(s2, s3, hlslSmoothstep(cb.shadowFarCenter.w * blend, cb.shadowFarCenter.w, distances.z));
     }
     else if (distances.w < cb.shadowLodCenter.w) {
-        if (distances.w < cb.shadowLodCenter.w * blend) return shadows.w;
-        return mix(shadows.w, 1.0, hlslSmoothstep(cb.shadowLodCenter.w * blend, cb.shadowLodCenter.w, distances.w));
+        float s3 = GetFogShadowValue(cb.shadowLod, vec4(positionWS.xyz + offsetDistance.w * normal, 1.0), 0.5, 0.5, bias);
+        if (distances.w < cb.shadowLodCenter.w * blend) return s3;
+        return mix(s3, 1.0, hlslSmoothstep(cb.shadowLodCenter.w * blend, cb.shadowLodCenter.w, distances.w));
     }
     return 1.0;
 }

@@ -745,8 +745,12 @@ void main() {
         const float rawEnvScale = uintBitsToFloat(mat.env.z);
         vec3 refl = cubeCol * (envMaskVal * rawEnvScale);
         if ((mat.env.y & 2u) != 0u) refl *= v_color.rgb;
-        const vec3 skyRefl = skyAmbientRadiance(reflDir);
-        const vec3 surr = f.ambientColor.rgb * f.misc2.x + skyRefl * f.sunDir.w;
+        // GDW-05: Match EnvTemplate.hlsl:193-195,286 in stored curve (ambientColor & sunDir.w are linear when gamma > 1.0)
+        // and guard skyRefl with isExterior so exterior sky SH never leaks onto interior envmaps.
+        const vec3 ambStored = (gamma > 1.0) ? pow(max(f.ambientColor.rgb, vec3(0.0)), vec3(invGamma)) : f.ambientColor.rgb;
+        const float skyScaleStored = (gamma > 1.0) ? pow(max(f.sunDir.w, 0.0), invGamma) : f.sunDir.w;
+        const vec3 skyRefl = (isExterior && f.sunDir.w > 0.0) ? skyAmbientRadiance(reflDir) : vec3(0.0);
+        const vec3 surr = ambStored * f.misc2.x + skyRefl * skyScaleStored;
         refl *= min(mix(vec3(1.0), surr * f.legacyEnvParams.y, f.legacyEnvParams.x), vec3(1.0));
         refl *= mix(1.0, f.legacyEnvParams.z, clamp(f.pbrMetal.x, 0.0, 1.0));
         refl *= f.legacyEnvParams.w;

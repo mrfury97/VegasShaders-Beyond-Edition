@@ -734,7 +734,8 @@ void main() {
                 poolContinuity = SurfaceStanding * smoothstep(0.15, 0.60, avgStand) * smoothstep(0.05, 0.35, minPair);
             }
             float standingGate = smoothstep(0.12, 0.45, poolContinuity);
-            float ssrGate = standingGate;
+            // P5-09: Skip redundant 28-step full-res puddle SSR when RT Reflections already resolved puddles (bit 1 = !rtResolved).
+            float ssrGate = ((pc.pass & 2u) != 0u) ? standingGate : 0.0;
             float ssConf = 0.0;
             vec3 ssCol = vec3(0.0);
             if (ssrGate > 0.01) {

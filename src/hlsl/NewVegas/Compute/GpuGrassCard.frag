@@ -211,9 +211,10 @@ void main() {
     }
 
     // Pre-grass terrain albedo & slope-normal root blend (depth-aware bilateral 2x2 over 240x135 terrain snapshot)
+    // F6-09: Skip sub-blade root grounding on far-LOD grass or beyond 2000u where root pixels are sub-pixel.
     float rootBlendMask = 0.0;
     vec3 terrainAlbSample = vec3(0.0);
-    if (f.thinRingParams.w > 0.5 && hFrac < 0.45 && f.hizDim.z > 0.5 && f.hizDim.w > 0.5) {
+    if (!isFarLod && grassDist < 2000.0 && f.thinRingParams.w > 0.5 && hFrac < 0.45 && f.hizDim.z > 0.5 && f.hizDim.w > 0.5) {
         const vec2 vpOrig = vec2(float(f.limits.w & 0xFFFFu), float((f.limits.w >> 16u) & 0xFFFFu));
         const vec2 uvScr = clamp((gl_FragCoord.xy - vpOrig) / f.hizDim.zw, vec2(0.0), vec2(0.9999));
         const vec2 gridPos = uvScr * vec2(240.0, 135.0) - vec2(0.5);

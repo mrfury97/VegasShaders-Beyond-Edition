@@ -429,7 +429,7 @@ static void LogReflShaderFiles() {
 	// (2026-11-24) written by tools\nvr-dxvk\refl-hashes.py, which compile-compute.sh runs after every build: by hand it went stale (1.1.3 and
 	// 1.1.4 shipped 10 of these 11 old, so every log called the build's own files OLD and Install check showed 1 to fix). Edit the names only.
 	static const Want wants[] = {
-		{ "ReflectionsComposite", 0xB909655Bu }, { "ReflectionsRTResolve", 0xCFAC3665u }, { "ReflectionsRayGen", 0x76199846u }, { "ReflectionsTemporal", 0x2EC65A3Du },
+		{ "ReflectionsComposite", 0x073CA700u }, { "ReflectionsRTResolve", 0xCFAC3665u }, { "ReflectionsRayGen", 0x76199846u }, { "ReflectionsTemporal", 0x2EC65A3Du },
 		{ "ReflectionsCapture", 0x3DE108C4u }, { "ReflectionsFilter", 0x04815CEEu },
 		{ "RtReflDenoiseOursReproject", 0x1819F43Bu }, { "Rt\\ReflectionsRT", 0xB6E52AFEu },
 		{ "Rt\\ReflectionsRTAlpha", 0x4A741ADAu }, { "Rt\\ReflectionsRTTex", 0x71F08972u }, { "Rt\\ReflectionsRTTexGlow", 0x496CF938u },
@@ -2608,8 +2608,8 @@ bool ReflectionsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* R
 	GpuTimer* subTimer = subTimers[techniqueIndex];
 
 	// Full-res Puddle SSR reads unmodified full-res scene color at arbitrary hitUVs (cannot alias in-place i_scene in compute);
-	// PuddleBounce-only (TracedReflections == 0) runs in compute composite at parity via t_puddleBounce (binding 38).
-	const bool puddleSsrActive = uniforms.puddleTrace.x > 0.001f;
+	// PuddleBounce-only (TracedReflections == 0) and RT Reflections (rtResolved: puddles already ray-traced) run in compute composite.
+	const bool puddleSsrActive = !rtResolved && uniforms.puddleTrace.x > 0.001f;
 	if (techniqueIndex == 0 && Settings.DebugView == 0 && !puddleSsrActive && !extCompCompositeFailed && uniforms.mirrorLamp.x <= 0.0f && DxvkCompute::PassesOnRect()) {
 		FrameChain& chain = TheShaderManager->Chain;
 		const bool inChain = chain.Owns(RenderTarget, RenderedSurface);

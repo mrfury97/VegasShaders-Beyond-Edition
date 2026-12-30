@@ -2016,9 +2016,9 @@ void SettingManager::SetSettingS(const char* section, const char* key, const cha
 }
 
 /*
-* Sets a setting from a number, whatever its type.
+* VS-P9-03: Sets a setting from a number without triggering LoadSettings(), for batch writers like PresetManager::PushPreset.
 */
-void SettingManager::SetSettingF(const char* section, const char* key, float value) {
+void SettingManager::SetSettingFNoReload(const char* section, const char* key, float value) {
 
 	using Kind = Configuration::NodeType;
 	SettingNode node;
@@ -2044,6 +2044,13 @@ void SettingManager::SetSettingF(const char* section, const char* key, float val
 	}
 
 	SetSetting(&node);
+}
+
+/*
+* Sets a setting from a number, whatever its type.
+*/
+void SettingManager::SetSettingF(const char* section, const char* key, float value) {
+	SetSettingFNoReload(section, key, value);
 	LoadSettings(); // the settings structs read again
 }
 

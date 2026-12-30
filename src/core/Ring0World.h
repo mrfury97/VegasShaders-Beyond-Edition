@@ -24,7 +24,7 @@ namespace Ring0World {
 	constexpr uint32_t kMaxRing0Instances = 32768u; // 32768 * 144 B = 4.5 MiB persistent SSBO
 	constexpr uint32_t kMaxRefsPerFrame   = 64u;
 	constexpr double   kIngestBudgetMs    = 1.5;
-	constexpr uint32_t kPollRefsPerFrame  = 32u;
+	constexpr uint32_t kPollRefsPerFrame  = 64u;
 	constexpr double   kReanchorDist      = 8192.0;
 	constexpr uint32_t kFlagCastsShadow   = 0x00100000u; // matches GW_FLAG_CASTS_SHADOW in GpuWorldCommon.glsl
 
@@ -60,6 +60,12 @@ namespace Ring0World {
 		uint32_t refFid  = 0u;
 		const NiGeometryData*       gd = nullptr;
 		const NiGeometryBufferData* bd = nullptr;
+		const void*                 shadeProp = nullptr;
+		const void*                 shader    = nullptr;
+		uint32_t                    ulFlags0  = 0u;
+		uint32_t                    ulFlags1  = 0u;
+		float                       fDepthBias = 0.0f;
+		const void*                 alphaPtr  = nullptr;
 		Ring0Classifier::TransformSnapshot snap = {};
 		bool isSpecular = false;
 		bool hasRmaos   = false;
@@ -934,6 +940,14 @@ namespace Ring0World {
 					oi.refFid  = refr->refID;
 					oi.gd      = ge.gd;
 					oi.bd      = ge.bd;
+					oi.shadeProp = ge.shadeProp;
+					oi.shader    = ge.shader;
+					if (const BSShaderProperty* sp = (const BSShaderProperty*)ge.shadeProp) {
+						oi.ulFlags0   = sp->ulFlags[0];
+						oi.ulFlags1   = sp->ulFlags[1];
+						oi.fDepthBias = sp->fDepthBias;
+					}
+					oi.alphaPtr   = g->propertyState.m_spAlphaProperty;
 					oi.snap    = ge.snap;
 					oi.isSpecular = isSpec;
 					oi.hasRmaos   = hasRmaos;
@@ -983,6 +997,38 @@ namespace Ring0World {
 		}
 
 		// Round-robin live escape-hatch poll (enable/disable/XESP, SetPos/SetAngle/SetScale, node swap, delete)
+		// GDW-02: Wrap all raw ref/node/XESP dereferences in SEH (matching TryBypassFadeNode) and validate par >= 0x10000.
+		auto pollRefStateSafe = [](const Ring0RefEntry& r, bool& outDemote, bool& outWantVis) {
+			outDemote = false;
+			outWantVis = !r.disabledCached;
+			__try {
+				TESObjectREFR* refr = r.refFid ? detail::ResolveLiveRefSafe(r.refFid) : nullptr;
+				if (!refr || (uintptr_t)refr < 0x10000u || refr != r.refr || (refr->flags & Ring0Classifier::kFlagDeleted) != 0u) {
+					outDemote = true;
+					return;
+				}
+				NiNode* curNode = detail::GetNodeSafe(refr);
+				if (!curNode || (uintptr_t)curNode < 0x10000u || curNode != r.node) {
+					outDemote = true;
+					return;
+				}
+				if (Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap) ||
+					Ring0Classifier::HasTransformChanged(detail::SnapshotNodeWorld(curNode), r.nodeWorldSnap)) {
+					outDemote = true;
+					return;
+				}
+				bool hasPar = false;
+				uint32_t parFlags = 0u;
+				if (r.xespParentFid) {
+					TESForm* par = CdeclCall<TESForm*>(0x004839C0u, r.xespParentFid);
+					if (par && (uintptr_t)par >= 0x10000u) { hasPar = true; parFlags = par->flags; }
+				}
+				const bool nodeCulled = (curNode->m_flags & NiAVObject::APP_CULLED) != 0u;
+				outWantVis = !nodeCulled && Ring0Classifier::EvalEnableState(refr->flags, hasPar, parFlags, r.xespFlags);
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				outDemote = true;
+			}
+		};
 		if (!detail::sCells.empty()) {
 			uint32_t polled = 0u;
 			const uint32_t nCells = (uint32_t)detail::sCells.size();
@@ -996,29 +1042,13 @@ namespace Ring0World {
 					polled++;
 					Ring0RefEntry& r = c.refs[ri];
 					if (r.demoted) continue;
-					TESObjectREFR* refr = r.refFid ? detail::ResolveLiveRefSafe(r.refFid) : nullptr;
-					if (!refr || refr != r.refr || (refr->flags & Ring0Classifier::kFlagDeleted) != 0u) {
+					bool needDemote = false;
+					bool wantVis = !r.disabledCached;
+					pollRefStateSafe(r, needDemote, wantVis);
+					if (needDemote) {
 						detail::DemoteRefInternal(c, ri);
 						continue;
 					}
-					NiNode* curNode = detail::GetNodeSafe(refr);
-					if (!curNode || curNode != r.node) {
-						detail::DemoteRefInternal(c, ri);
-						continue;
-					}
-					if (Ring0Classifier::HasTransformChanged(detail::SnapshotRef(refr), r.snap) ||
-						Ring0Classifier::HasTransformChanged(detail::SnapshotNodeWorld(curNode), r.nodeWorldSnap)) {
-						detail::DemoteRefInternal(c, ri);
-						continue;
-					}
-					bool hasPar = false;
-					uint32_t parFlags = 0u;
-					if (r.xespParentFid) {
-						TESForm* par = CdeclCall<TESForm*>(0x004839C0u, r.xespParentFid);
-						if (par) { hasPar = true; parFlags = par->flags; }
-					}
-					const bool nodeCulled = (curNode->m_flags & NiAVObject::APP_CULLED) != 0u;
-					const bool wantVis = !nodeCulled && Ring0Classifier::EvalEnableState(refr->flags, hasPar, parFlags, r.xespFlags);
 					if (wantVis != !r.disabledCached) {
 						r.disabledCached = !wantVis;
 						detail::SetRefVisibleInternal(c, ri, wantVis);

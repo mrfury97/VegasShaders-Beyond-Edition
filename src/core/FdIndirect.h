@@ -200,7 +200,7 @@ namespace FdIndirect {
 		if (!view || !proj || !camera || !TextureDesc(normals, desc) || !Normals.Ensure(d, desc.Width, desc.Height, desc.Format, "DeferredReflections / DeferredRRGuides / DeferredBumpedNormals shading normals")) return normals;
 		static GpuTimer timer("FD shading normals");
 		IDirect3DBaseTexture9* vmDepth = CapturedNormals::VmCapturedThisFrame(frame) ? CapturedNormals::ViewModelDepthTexture() : nullptr;
-		if (false) {
+		if (true) {
 			GpuProfileScope gpu(timer, d);
 			if (TryShadingNormalsCompute(d, normals, depth, vmDepth, desc, view, proj, camera, scale)) {
 				NormalsMade = true;
@@ -251,46 +251,37 @@ namespace FdIndirect {
 	inline Target ALAlbedoTarget;
 	inline IDirect3DPixelShader9* ALPS = nullptr;  inline bool ALPSFailed = false;  inline float ALLoggedGain = -1.0f;
 	inline UInt32 ALFrame = 0xFFFFFFFFu;  inline bool ALMade = false;
-	// Returns the texture AmbientLight binds as NVR_ALAlbedo this frame: depth-validated against TESR_DepthBuffer (and metal-split
-	// when ALAlbedoOn() is true), or CapturedNormals::AlbedoTexture if depth validation & ALAlbedoOn are unavailable.
+	// Returns the texture AmbientLight binds as NVR_ALAlbedo this frame (metal-split when ALAlbedoOn() is true, else plain COLOR1).
 	inline IDirect3DBaseTexture9* ALAlbedo(IDirect3DDevice9* d, IDirect3DBaseTexture9* depth = nullptr) {
 		IDirect3DBaseTexture9* plain = CapturedNormals::AlbedoTexture;
 		const bool metalSplit = ALAlbedoOn();
-		const bool depthValidate = false;
-		if (!d || !plain || ALPSFailed || (!metalSplit && !depthValidate)) return plain;
+		if (!d || !plain || ALPSFailed || !metalSplit) return plain;
 		const UInt32 frame = TheFrameRateManager->FrameNumber;
 		if (frame == ALFrame) return ALMade ? (IDirect3DBaseTexture9*)ALAlbedoTarget.Texture : plain;
 		ALFrame = frame; ALMade = false;
 		D3DSURFACE_DESC desc = {};
 		if (!TextureDesc(plain, desc) || !ALAlbedoTarget.Ensure(d, desc.Width, desc.Height, D3DFMT_A16B16G16R16F, "DeferredALAlbedo")) return plain;
 		if (!ALPS && !(ALPS = CapturedNormals::FullScreenShader(d, FdIndirectShaders::kALAlbedoPS, "UNOFFICIAL DeferredALAlbedo", ALPSFailed))) return plain;
-		float gain = metalSplit ? TheSettingManager->GetSettingF(kSection, "DeferredALAlbedoGain") : 1.0f;
-		if (metalSplit) gain = gain < 0.25f ? 0.25f : gain > 3.0f ? 3.0f : gain;
+		float gain = TheSettingManager->GetSettingF(kSection, "DeferredALAlbedoGain");
+		gain = gain < 0.25f ? 0.25f : gain > 3.0f ? 3.0f : gain;
 		static GpuTimer timer("FD AL albedo");
 		GpuProfileScope gpu(timer, d);
-		const D3DXMATRIX* proj = (const D3DXMATRIX*)Constant("TESR_ProjectionTransform");
-		const D3DXVECTOR4* camera = Constant("TESR_CameraData");
-		const D3DXVECTOR4* scale = Constant("TESR_RenderScale");
-		const bool canValidate = depthValidate && proj && camera && fabs(proj->_11) > 1.0e-6f && fabs(proj->_22) > 1.0e-6f;
-		IDirect3DBaseTexture9* vmDepth = canValidate ? CapturedNormals::ViewModelDepthTexture() : nullptr;
-		const bool vmCaptured = vmDepth && CapturedNormals::VmCapturedThisFrame(frame);
-		const float vmScale = vmDepth ? (1.0f / CapturedNormals::ViewModelFovScale()) * (vmCaptured ? 1.0f : -1.0f) : 0.0f;
 		float saved[3][4] = {};
 		d->GetPixelShaderConstantF(0, &saved[0][0], 3);
 		const float c[3][4] = {
-			{ gain, metalSplit ? 1.0f : 0.0f, CapturedNormals::Data.y, CapturedNormals::Data.z },
-			{ proj ? 1.0f / proj->_11 : 1.0f, proj ? 1.0f / proj->_22 : 1.0f, vmScale, camera ? camera->y : 1.0f },
-			{ scale ? scale->z : 1.0f, scale ? scale->w : 1.0f, CapturedNormals::DepthReversed() ? 1.0f : 0.0f, canValidate ? 1.0f : 0.0f }
+			{ gain, 1.0f, CapturedNormals::Data.y, CapturedNormals::Data.z },
+			{ 1.0f, 1.0f, 0.0f, 1.0f },
+			{ 1.0f, 1.0f, 0.0f, 0.0f }
 		};
 		d->SetPixelShaderConstantF(0, &c[0][0], 3);
 		CapturedNormals::FullScreenPass(d, ALAlbedoTarget.Surface, ALPS, plain, false, D3DBLEND_ONE, D3DBLEND_ZERO,
 			CapturedNormals::MaterialTexture ? CapturedNormals::MaterialTexture : plain,
 			CapturedNormals::Texture ? CapturedNormals::Texture : plain,
 			depth ? depth : plain,
-			vmDepth);
+			nullptr);
 		d->SetPixelShaderConstantF(0, &saved[0][0], 3);
 		ALMade = true;
-		if (metalSplit && gain != ALLoggedGain) { ALLoggedGain = gain; Logger::Log("UNOFFICIAL DeferredALAlbedo: AmbientLight's bounce takes the G-buffer's albedo x (1 - metal) x %.2f (DeferredALAlbedoGain)", gain); }
+		if (gain != ALLoggedGain) { ALLoggedGain = gain; Logger::Log("UNOFFICIAL DeferredALAlbedo: AmbientLight's bounce takes the G-buffer's albedo x (1 - metal) x %.2f (DeferredALAlbedoGain)", gain); }
 		return ALAlbedoTarget.Texture;
 	}
 

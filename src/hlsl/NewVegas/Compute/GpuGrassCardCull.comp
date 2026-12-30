@@ -3,6 +3,8 @@
 // Build: glslangValidator -V --target-env vulkan1.2 -o GpuGrassCardCull.spv GpuGrassCardCull.comp
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "GpuGrassCardCommon.glsl"
 
 layout(local_size_x = 64) in;
@@ -14,6 +16,7 @@ layout(set = 0, binding = 3, std430) readonly buffer MidHizBuf   { float midHiz[
 layout(set = 0, binding = 4, std430) writeonly buffer VisBuf     { GpuGrassVisibleTuft vis[]; };
 layout(set = 0, binding = 5, std430) buffer IndirectBuf          { DrawIndexedIndirectCmd cmds[]; };
 layout(set = 0, binding = 6, std430) buffer CountBuf             { uint counts[]; };
+layout(set = 0, binding = 7, std430) readonly buffer ChunkBuf    { uvec2 chunks[]; }; // GDW-10: (batchIdx, tuftOffset)
 
 layout(push_constant) uniform GrassCullPush {
     vec4  shadowVpRows[4];
@@ -21,9 +24,26 @@ layout(push_constant) uniform GrassCullPush {
     uvec4 meta;         // x = mode (0=main, 1=shadow), y = maxVisibleTotal, z = recordStats (1=yes, 0=no), w = cascadeIdx (0=near, >0=mid/far)
 } pc;
 
+// GDW-09: Coalesce per-thread global atomicAdd into 1 atomic per subgroup for uniform cmdIdx / countSlot.
+uint SubgroupAddCmdInst(uint cmdIdx) {
+    const uvec4 mask = subgroupBallot(true);
+    const uint cnt   = subgroupBallotBitCount(mask);
+    const uint rank  = subgroupBallotExclusiveBitCount(mask);
+    uint base = 0u;
+    if (subgroupElect()) base = atomicAdd(cmds[cmdIdx].instanceCount, cnt);
+    return subgroupBroadcastFirst(base) + rank;
+}
+
+void SubgroupAddStat(uint slot) {
+    const uint cnt = subgroupBallotBitCount(subgroupBallot(true));
+    if (subgroupElect()) atomicAdd(counts[slot], cnt);
+}
+
 void main() {
-    const uint batchIdx = gl_WorkGroupID.x;
-    const uint localIdx = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    // GDW-10: 1D flat chunk table eliminates empty tail workgroups across heterogeneous grass batches.
+    const uvec2 chunk = chunks[gl_WorkGroupID.x];
+    const uint batchIdx = chunk.x;
+    const uint localIdx = chunk.y + gl_LocalInvocationID.x;
     if (batchIdx >= f.limits.y) return;
 
     const GpuGrassBatch batch = batches[batchIdx];
@@ -43,9 +63,9 @@ void main() {
     const float fade = distFade * lodFade * chunkFade;
     if (fade <= 0.002) {
         if (pc.meta.x == 0u && pc.meta.z != 0u) {
-            atomicAdd(counts[3], 1u);
-            if (distFade <= 0.002) atomicAdd(counts[6], 1u);
-            if (lodFade <= 0.002) atomicAdd(counts[7], 1u);
+            SubgroupAddStat(3u);
+            if (distFade <= 0.002) SubgroupAddStat(6u);
+            if (lodFade <= 0.002) SubgroupAddStat(7u);
         }
         return;
     }
@@ -56,7 +76,7 @@ void main() {
         const float t = clamp((instDist - f.thinLodParams.x) / max(f.thinRingParams.y - f.thinLodParams.x, 1000.0), 0.0, 1.0);
         const float keep = 1.0 - f.thinLodParams.y * (t * t * (3.0 - 2.0 * t));
         if (HashUnit3(ivec3(floor(inst.xyz * 0.25))) >= keep) {
-            if (pc.meta.x == 0u && pc.meta.z != 0u) atomicAdd(counts[8], 1u);
+            if (pc.meta.x == 0u && pc.meta.z != 0u) SubgroupAddStat(8u);
             return;
         }
         thinWiden = clamp(inversesqrt(max(keep, 0.25)), 1.0, 1.45);
@@ -75,19 +95,20 @@ void main() {
         for (int p = 0; p < 6; p++) {
             const vec4 pl = f.frustumPlanes[p];
             if (dot(pl.xyz, center) + pl.w < -r) {
-                if (pc.meta.z != 0u) atomicAdd(counts[4], 1u);
+                if (pc.meta.z != 0u) SubgroupAddStat(4u);
                 return;
             }
         }
 
         // Phase 1 + 2: Front-to-back distance ring & LOD bucket (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
         // with smooth complementary IGN crossfade bands across LOD0<->LOD1 and LOD1<->LOD2 boundaries.
+        // F6-09: Tighter crossfade band widths trim dual-submitted tuft overlap while keeping smooth transitions.
         const bool hasLod1 = (batch.geom.w & 128u) != 0u;
         const bool hasLod2 = (batch.geom.w & 256u) != 0u;
         const float lod1D = f.thinLodParams.z;
         const float lod2D = f.thinLodParams.w;
-        const float halfBand1 = hasLod1 ? min(350.0, max((lod1D - f.thinRingParams.x) * 0.30, 80.0)) : 0.0;
-        const float halfBand2 = (hasLod1 || hasLod2) ? min(500.0, max((lod2D - lod1D) * 0.28, 120.0)) : 0.0;
+        const float halfBand1 = hasLod1 ? min(220.0, max((lod1D - f.thinRingParams.x) * 0.18, 60.0)) : 0.0;
+        const float halfBand2 = (hasLod1 || hasLod2) ? min(300.0, max((lod2D - lod1D) * 0.16, 80.0)) : 0.0;
 
         uint ring = 0u;
         uint xfadeRing = 4u; // 4 = no secondary crossfade emission
@@ -170,7 +191,7 @@ void main() {
                         }
                     }
                     if (cov) {
-                        if (pc.meta.z != 0u) atomicAdd(counts[5], 1u);
+                        if (pc.meta.z != 0u) SubgroupAddStat(5u);
                         return;
                     }
                 }
@@ -178,16 +199,26 @@ void main() {
         }
 
         if (primaryFade > 0.002) {
+            uint localSlot = 0u;
+            for (uint r = 0u; r < 4u; r++) {
+                if (ring == r) {
+                    localSlot = SubgroupAddCmdInst(r * f.limits.y + batchIdx);
+                }
+            }
             const uint cmdIdx = ring * f.limits.y + batchIdx;
-            const uint localSlot = atomicAdd(cmds[cmdIdx].instanceCount, 1u);
             const uint outIdx = cmds[cmdIdx].firstInstance + localSlot;
             if (localSlot < batch.texAndTufts.w && outIdx < cap) {
                 vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(primaryFade), packHalf2x16(vec2(thinWiden, float(ring))));
             }
         }
         if (xfadeRing < 4u && secondaryFade < -0.002) {
+            uint localSlot2 = 0u;
+            for (uint r = 2u; r < 4u; r++) {
+                if (xfadeRing == r) {
+                    localSlot2 = SubgroupAddCmdInst(r * f.limits.y + batchIdx);
+                }
+            }
             const uint cmdIdx2 = xfadeRing * f.limits.y + batchIdx;
-            const uint localSlot2 = atomicAdd(cmds[cmdIdx2].instanceCount, 1u);
             const uint outIdx2 = cmds[cmdIdx2].firstInstance + localSlot2;
             if (localSlot2 < batch.texAndTufts.w && outIdx2 < cap) {
                 vis[outIdx2].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(secondaryFade), packHalf2x16(vec2(thinWiden, float(xfadeRing))));
@@ -195,12 +226,12 @@ void main() {
         }
         if (pc.meta.z != 0u) {
             const uint bucket = ((batch.geom.w & 4u) != 0u) ? 1u : 0u;
-            atomicAdd(counts[bucket], 1u);
-            atomicAdd(counts[2], 1u);
+            SubgroupAddStat(bucket);
+            SubgroupAddStat(2u);
             const uint statRing = (xfadeRing < 4u && -secondaryFade > primaryFade) ? xfadeRing : ring;
-            if (statRing <= 1u) atomicAdd(counts[9], 1u);
-            else if (statRing == 2u) atomicAdd(counts[10], 1u);
-            else atomicAdd(counts[11], 1u);
+            if (statRing <= 1u) SubgroupAddStat(9u);
+            else if (statRing == 2u) SubgroupAddStat(10u);
+            else SubgroupAddStat(11u);
         }
     } else {
         // Shadow cascade cull (never Hi-Z culled; commands pre-bound to LOD2 geometry when available)
@@ -233,7 +264,8 @@ void main() {
         const float pad = (pc.meta.w == 0u) ? 0.18 : 0.06;
         if (abs(sclip.x) > sw + pad || abs(sclip.y) > sw + pad) return;
 
-        const uint localSlot = atomicAdd(cmds[batchIdx].instanceCount, 1u);
+        // batchIdx is workgroup-uniform, so all active lanes in the subgroup share one atomicAdd.
+        const uint localSlot = SubgroupAddCmdInst(batchIdx);
         const uint outIdx = cmds[batchIdx].firstInstance + localSlot;
         if (localSlot < batch.texAndTufts.w && outIdx < cap) {
             vis[outIdx].data = uvec4(batchIdx, globalTuftIdx, floatBitsToUint(shadowFade), packHalf2x16(vec2(thinWiden, 0.0)));

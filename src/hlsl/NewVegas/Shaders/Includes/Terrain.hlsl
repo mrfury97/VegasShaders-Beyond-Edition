@@ -82,7 +82,7 @@ float4 TESR_TerrainSkyData : register(c135);
 // the lookups take explicit gradients: odx/ody = ddx/ddy of the same uv, taken at the top level (what tex2D used implicitly).
 // Harness, real land maps, aniso 15: -12..-14% at 5-7 layers with patchy weights, +0..2% when every layer is present;
 // largest pixel difference 3e-7 (rounding).
-float3 blendDiffuseMaps(float3 tint, float2 uv, float2 odx, float2 ody, int layers, sampler2D maps[7], float weights[7], float hasH[7], out float outHeight) {
+float3 blendDiffuseMaps(float3 tint, float2 uv, float2 odx, float2 ody, int layers, sampler2D maps[7], float weights[7], float hasH[7], bool wantWetDetail, out float outHeight) {
     float3 sum = 0.0f.xxx;
     float hSum = 0.0f;
     float hW = 0.0f;
@@ -91,11 +91,19 @@ float3 blendDiffuseMaps(float3 tint, float2 uv, float2 odx, float2 ody, int laye
         [branch] if (wanted) {
             float4 t = tex2Dgrad(maps[k], uv, odx, ody);
             sum += t.xyz * weights[k];
-            hSum += weights[k] * (hasH[k] > 0.0f ? t.a : 0.5f);
+            float hVal = hasH[k] > 0.0f ? t.a : 0.5f;
+#if defined(TERRAIN_WET_DEFERRED) && WETNESS_EFFECTS >= 2
+            // P3-09: Reuse single hSum accumulator (zero extra ps_3_0 temp registers) and already-fetched BaseMap sample.
+            [branch] if (wantWetDetail) {
+                float4 mean = tex2Dlod(maps[k], float4(uv, 0.0f, 14.0f));
+                hVal = 0.5f + (hasH[k] > 0.0f ? t.a - mean.a : 0.6f * dot(t.rgb - mean.rgb, float3(0.3f, 0.59f, 0.11f)));
+            }
+#endif
+            hSum += weights[k] * hVal;
             hW += weights[k];
         }
     }
-    outHeight = hW > 0.0f ? hSum / hW : 0.5f;
+    outHeight = hW > 0.0f ? saturate(hSum / hW) : 0.5f;
     return sum * tint;
 }
 
@@ -104,7 +112,7 @@ float3 blendDiffuseMaps(float3 tint, float2 uv, float2 odx, float2 ody, int laye
 // where the pixel asks for them (stochastic.tap1Weight below 1; the template sets it to 1 nearer than StartDistance). Each such
 // layer's tap weight goes out in tapWeights for its normal map. The i < TERRAIN_VARIATION_LAYERS test is on the unrolled index,
 // so it folds away. (After Conor's blendDiffuseMaps, 66653eea.)
-float3 blendDiffuseMapsVaried(float3 tint, float2 uv, float2 odx, float2 ody, int layers, sampler2D maps[7], float weights[7], StochasticOffsets stochastic, inout float tapWeights[7], float hasH[7], out float outHeight) {
+float3 blendDiffuseMapsVaried(float3 tint, float2 uv, float2 odx, float2 ody, int layers, sampler2D maps[7], float weights[7], StochasticOffsets stochastic, inout float tapWeights[7], float hasH[7], bool wantWetDetail, out float outHeight) {
     float3 sum = 0.0f.xxx;
     float hSum = 0.0f;
     float hW = 0.0f;
@@ -118,11 +126,18 @@ float3 blendDiffuseMapsVaried(float3 tint, float2 uv, float2 odx, float2 ody, in
             }
             else t = tex2Dgrad(maps[k], uv, odx, ody);
             sum += t.xyz * weights[k];
-            hSum += weights[k] * (hasH[k] > 0.0f ? t.a : 0.5f);
+            float hVal = hasH[k] > 0.0f ? t.a : 0.5f;
+#if defined(TERRAIN_WET_DEFERRED) && WETNESS_EFFECTS >= 2
+            [branch] if (wantWetDetail) {
+                float4 mean = tex2Dlod(maps[k], float4(uv, 0.0f, 14.0f));
+                hVal = 0.5f + (hasH[k] > 0.0f ? t.a - mean.a : 0.6f * dot(t.rgb - mean.rgb, float3(0.3f, 0.59f, 0.11f)));
+            }
+#endif
+            hSum += weights[k] * hVal;
             hW += weights[k];
         }
     }
-    outHeight = hW > 0.0f ? hSum / hW : 0.5f;
+    outHeight = hW > 0.0f ? saturate(hSum / hW) : 0.5f;
     return sum * tint;
 }
 

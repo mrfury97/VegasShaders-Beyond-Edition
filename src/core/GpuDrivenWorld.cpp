@@ -95,6 +95,7 @@ namespace {
 	constexpr UInt32 kMaxShadowInstances  = 98304u;   // 6 MiB shadow instance buffer across cube faces + sun cascades + outer ring per frame
 	constexpr UInt32 kMaxShadowBones      = 65536u;   // 3 MiB shadow bone matrix buffer across cube faces + sun cascades per frame
 	constexpr UInt32 kMaxGrassBatches     = 6144u;
+	constexpr UInt32 kMaxGrassChunks      = 65535u;   // GDW-10: flat 1D 64-tuft chunk dispatch table (512 KiB)
 	constexpr UInt32 kMaxGrassTufts       = 3145728u; // 48 MiB persistent tuft SSBO
 	constexpr UInt32 kMaxGrassVisPerBucket = 524288u; // 1.04M total visible tufts/frame across both buckets (64 MiB VRAM, 0 B 32-bit VA)
 	constexpr UInt32 kGrassRingCount      = 4u;       // 0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2
@@ -668,6 +669,7 @@ namespace {
 	ID3D9NvrExtBuffer*           sGrassIndBuf      = nullptr;
 	ID3D9NvrExtBuffer*           sGrassCountBuf    = nullptr;
 	ID3D9NvrExtBuffer*           sGrassTerrainBuf  = nullptr;
+	ID3D9NvrExtBuffer*           sGrassChunkBuf    = nullptr; // GDW-10: flat 1D (batchIdx, tuftOffset) chunk table
 	ID3D9NvrExtBuffer*           sGrassCountRb     = nullptr;
 	constexpr UInt32             kGrassTerrainW    = 240u;
 	constexpr UInt32             kGrassTerrainH    = 135u;
@@ -682,7 +684,9 @@ namespace {
 	ID3D9NvrExtBuffer*           sStatsRb[4]       = {};
 
 	bool                         sGrassReady       = false;
+	bool                         sGrassInitAttempted = false;
 	bool                         sLeafReady        = false;
+	bool                         sLeafInitAttempted  = false;
 	bool                         sLeafActive       = false;
 	bool                         sObjDisplaceLive  = false;
 	bool                         sReflCubeReady    = false;
@@ -1395,14 +1399,19 @@ namespace {
 		const NiGeometryData* gd = nullptr;
 		const NiGeometryBufferData* bd = nullptr;
 		UInt32 vertCount = 0u;
+		UInt32 lastUsedFrame = 0u;
 	};
-	std::unordered_map<const NiGeometryBufferData*, CachedLeafMesh> sLeafMeshCache;
+	// GDW-01: Key leaf mesh cache on full MeshKey (bd, vb0, ib, vertCount, triCount, baseVertexIndex)
+	// and key leaf table cache on FNV-1a 64-bit content hash of the 48 vec4s instead of raw pointer identity.
+	std::unordered_map<MeshKey, CachedLeafMesh, MeshKeyHash> sLeafMeshCache;
 	struct CachedLeafTable {
 		UInt32 offset = 0u;
 		UInt32 count = 0u;
 		UInt64 hash = 0ull;
 	};
-	std::unordered_map<const float*, CachedLeafTable> sLeafTableCache;
+	std::unordered_map<UInt64, CachedLeafTable> sLeafTableCache;
+	// GDW-04: Track last frozen frame per FaceGen BufferData so unfrozen->frozen transitions re-upload freshly morphed vertices.
+	std::unordered_map<const NiGeometryBufferData*, UInt32> sFrozenFaceGenLastFrame;
 	UInt32                       sLeafVertCursor = 0u;
 	UInt32                       sLeafIdxCursor = 0u;
 	UInt32                       sLeafDataCursor = 0u;
@@ -1475,6 +1484,8 @@ namespace {
 		D3DVERTEXBUFFER_DESC vd = {};
 		D3DINDEXBUFFER_DESC id = {};
 		if (FAILED(vb->GetDesc(&vd)) || FAILED(bd->IB->GetDesc(&id))) return false;
+		// GDW-01: Never lock or permanently cache dynamic vertex buffers.
+		if ((vd.Usage & D3DUSAGE_DYNAMIC) != 0u) return false;
 		const UInt32 vOffBytes = bd->BaseVertexIndex * stride;
 		if (vOffBytes + vc * stride > vd.Size) return false;
 
@@ -1581,21 +1592,29 @@ namespace {
 	inline bool UploadLeafTable(ID3D9NvrExt* ext, const float* leafBase, UInt32& outOffset, UInt32& outCount) {
 		outOffset = 0u; outCount = 0u;
 		if (!ext || !sLeafDataBuf || !leafBase) return false;
-		auto it = sLeafTableCache.find(leafBase);
+		constexpr UInt32 kRows = 48u;
+		// GDW-01: Hash the 48 vec4s (768 bytes) by content rather than keying on raw leafBase pointer identity.
+		UInt64 h = 14695981039346656037ull;
+		const UInt32* words = reinterpret_cast<const UInt32*>(leafBase);
+		for (UInt32 i = 0u; i < kRows * 4u; i++) {
+			h ^= (UInt64)words[i];
+			h *= 1099511628211ull;
+		}
+		auto it = sLeafTableCache.find(h);
 		if (it != sLeafTableCache.end()) {
 			outOffset = it->second.offset;
 			outCount  = it->second.count;
 			return true;
 		}
-		constexpr UInt32 kRows = 48u;
 		if (sLeafDataCursor + kRows > kMaxLeafDataVec4) return false;
 		if (!UploadBufferChunked(ext, sLeafDataBuf, sLeafDataCursor * 16u, leafBase, kRows * 16u))
 			return false;
 		CachedLeafTable t;
 		t.offset = sLeafDataCursor;
 		t.count  = kRows;
+		t.hash   = h;
 		sLeafDataCursor += kRows;
-		sLeafTableCache[leafBase] = t;
+		sLeafTableCache[h] = t;
 		outOffset = t.offset;
 		outCount  = t.count;
 		return true;
@@ -1755,6 +1774,9 @@ namespace {
 	std::vector<DrawIndexedIndirectCmd> sGrassInitCmds;           // kGrassRingCount * batchCount (front-to-back rings)
 	std::vector<DrawIndexedIndirectCmd> sGrassShadowInitCmds;     // batchCount (mid/far cascades: LOD2 -> LOD1 -> LOD0)
 	std::vector<DrawIndexedIndirectCmd> sGrassShadowNearInitCmds; // batchCount (near cascade 0: LOD1 -> LOD0)
+	std::vector<UInt32>          sGrassChunks;                    // GDW-10: flat 1D (batchIdx, tuftOffset) pairs
+	std::vector<UInt32>          sLastUploadedGrassChunks;
+	UInt32                       sGrassChunkCount        = 0u;
 	UInt64                       sLastGrassEmaMs         = 0ull;
 	UInt32                       sBindlessTexEpoch       = 1u;
 	UInt32                       sGrassMeshEpoch         = 1u;
@@ -2010,6 +2032,16 @@ namespace {
 					evicted, minAgeFrames, useMainAge ? " main" : "", freedV, freedI, sVertAlloc.used, kMaxVertices, sIdxAlloc.used, kMaxIndices);
 			}
 		}
+		// GDW-01: Recycle leaf pools when >75% full so SpeedTree leaves never permanently fall back to D3D9.
+		if (sLeafVertCursor > (kMaxLeafVerts * 3u) / 4u ||
+			sLeafIdxCursor > (kMaxLeafIndices * 3u) / 4u ||
+			sLeafDataCursor > (kMaxLeafDataVec4 * 3u) / 4u) {
+			sLeafMeshCache.clear();
+			sLeafTableCache.clear();
+			sLeafVertCursor = 0u;
+			sLeafIdxCursor = 0u;
+			sLeafDataCursor = 0u;
+		}
 		return evicted;
 	}
 
@@ -2027,10 +2059,12 @@ namespace {
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
 		sLastUploadedGrassBatches.clear();
+		sLastUploadedGrassChunks.clear();
 		sGrassBufEpoch = 0u;
 		sBindlessTexEpoch++;
 		sLeafMeshCache.clear();
 		sLeafTableCache.clear();
+		sFrozenFaceGenLastFrame.clear();
 		sLeafVertCursor = 0u;
 		sLeafIdxCursor = 0u;
 		sLeafDataCursor = 0u;
@@ -2075,10 +2109,12 @@ namespace {
 		sPendingShadowSkins.clear();
 		sGrassPatchCache.clear();
 		sLastUploadedGrassBatches.clear();
+		sLastUploadedGrassChunks.clear();
 		sGrassBufEpoch = 0u;
 		sBindlessTexEpoch++;
 		sLeafMeshCache.clear();
 		sLeafTableCache.clear();
+		sFrozenFaceGenLastFrame.clear();
 		sLeafVertCursor = 0u;
 		sLeafIdxCursor = 0u;
 		sLeafDataCursor = 0u;
@@ -2660,171 +2696,13 @@ namespace {
 			sReflCubeReady = reflOk;
 		}
 
-		// Optional GPU-driven vanilla grass card buffers + pipelines
+		// GDW-12: Grass (~113.8 MiB) and SpeedTree leaf (~14.7 MiB) buffers/pipelines are allocated lazily
+		// via EnsureGrassInitialized() / EnsureLeafInitialized() on first exterior grass/leaf observation
+		// instead of pinning ~128.5 MiB VRAM in interiors or on startup.
 		sGrassReady = false;
-		if (ok) {
-			bool grassOk = true;
-			auto allocGrassBuf = [&](ID3D9NvrExtBuffer*& dst, UINT bytes, UINT usage, const char* name) {
-				if (!grassOk) return;
-				NVR_EXT_BUFFER_DESC bd = { bytes, usage, name };
-				if (FAILED(ext->CreateBuffer(&bd, &dst)) || !dst) {
-					dst = nullptr;
-					grassOk = false;
-				}
-			};
-			allocGrassBuf(sGrassFrameBuf, sizeof(GpuGrassFrame),                                      NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Frame");
-			allocGrassBuf(sGrassBatchBuf, kMaxGrassBatches * (UINT)sizeof(GpuGrassBatch),             NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Batches");
-			allocGrassBuf(sGrassTuftBuf,  kMaxGrassTufts * 16u,                                       NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Tufts");
-			allocGrassBuf(sGrassVisBuf,   kGrassRingCount * 2u * kMaxGrassVisPerBucket * (UINT)sizeof(GpuGrassVisibleTuft), NVR_EXT_BUFFER_STORAGE,                                                     "GpuGrass Vis");
-			allocGrassBuf(sGrassIndBuf,   kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd),        NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Indirect");
-			allocGrassBuf(sGrassCountBuf, kGrassStatsBytes,                                           NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_SRC | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Counts");
-			allocGrassBuf(sGrassTerrainBuf, kGrassTerrainBytes,                                       NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass TerrainSnap");
-			if (grassOk && sGrassTerrainBuf)
-				ext->ClearBuffer(sGrassTerrainBuf, 0, kGrassTerrainBytes, 0);
-			if (grassOk && sGrassIndBuf)
-				ext->ClearBuffer(sGrassIndBuf, 0, kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd), 0);
-			if (grassOk && sReadback) {
-				if (FAILED(sReadback->CreateReadbackBuffer(kGrassStatsBytes, "GpuGrass StatsRb", &sGrassCountRb))) {
-					DxvkCompute::Drop(sGrassCountRb);
-				}
-			}
-
-			if (grassOk) {
-				const NVR_EXT_BINDING_DESC grassCullB[] = {
-					{ 0, 0, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // FrameBuf
-					{ 0, 1, NVR_EXT_BIND_STORAGE_BUFFER, 1, NVR_EXT_VIEW_2D, FALSE, 0 }, // BatchBuf
-					{ 0, 2, NVR_EXT_BIND_STORAGE_BUFFER, 2, NVR_EXT_VIEW_2D, FALSE, 0 }, // TuftBuf
-					{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 3, NVR_EXT_VIEW_2D, FALSE, 0 }, // PrevHizBuf
-					{ 0, 4, NVR_EXT_BIND_STORAGE_BUFFER, 4, NVR_EXT_VIEW_2D, TRUE,  0 }, // VisBuf
-					{ 0, 5, NVR_EXT_BIND_STORAGE_BUFFER, 5, NVR_EXT_VIEW_2D, TRUE,  0 }, // IndirectBuf
-					{ 0, 6, NVR_EXT_BIND_STORAGE_BUFFER, 6, NVR_EXT_VIEW_2D, TRUE,  0 }, // CountBuf
-				};
-				grassOk = CreateSpirvComputePipeline("GpuGrassCardCull", grassCullB, _countof(grassCullB), sizeof(GrassCullPushData), &sGrassCullPipe) && sGrassCullPipe;
-			}
-			if (grassOk) {
-				const NVR_EXT_BINDING_DESC grassTerrainB[] = {
-					{ 0, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass Albedo
-					{ 0, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass SmoothNormal+Dist
-					{ 0, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 }, // PreGrass Material
-					{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, TRUE,  0 }, // TerrainSnapBuf
-				};
-				if (!CreateSpirvComputePipeline("GpuGrassTerrainSnap", grassTerrainB, _countof(grassTerrainB), 32u, &sGrassTerrainPipe)) {
-					sGrassTerrainPipe = nullptr;
-				}
-			}
-			if (grassOk) {
-				std::vector<char> vsWords, fsWords;
-				grassOk = DxvkCompute::LoadSpirv("GpuGrassCard.vert", vsWords) && DxvkCompute::LoadSpirv("GpuGrassCard.frag", fsWords);
-				if (grassOk) {
-					NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
-					pdesc.pVertexSpirv       = vsWords.data();
-					pdesc.VertexSpirvSize    = (UINT)vsWords.size();
-					pdesc.pFragmentSpirv     = fsWords.data();
-					pdesc.FragmentSpirvSize  = (UINT)fsWords.size();
-					pdesc.StorageBufferCount = 6u;
-					pdesc.PushConstantSize   = 0u;
-					pdesc.ColorTargetCount   = 4u;
-					pdesc.Blend              = NVR_EXT_BLEND_NONE;
-					pdesc.pDebugName         = "GpuGrassCard Pipeline";
-					grassOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sGrassDrawPipe)) && sGrassDrawPipe;
-				}
-			}
-			if (grassOk && DxvkCompute::Info().ExtVersionMinor >= 7u) {
-				std::vector<char> shVsWords, shFsWords;
-				if (DxvkCompute::LoadSpirv("GpuGrassCardShadow.vert", shVsWords) &&
-					DxvkCompute::LoadSpirv("GpuGrassCardShadow.frag", shFsWords)) {
-					NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
-					pdesc.pVertexSpirv       = shVsWords.data();
-					pdesc.VertexSpirvSize    = (UINT)shVsWords.size();
-					pdesc.pFragmentSpirv     = shFsWords.data();
-					pdesc.FragmentSpirvSize  = (UINT)shFsWords.size();
-					pdesc.StorageBufferCount = 5u;
-					pdesc.PushConstantSize   = sizeof(GrassShadowPushData);
-					pdesc.ColorTargetCount   = 1u;
-					pdesc.Blend              = NVR_EXT_BLEND_MIN;
-					pdesc.pDebugName         = "GpuGrassCardShadow Pipeline";
-					if (FAILED(sBindless->CreateBindlessPipeline(&pdesc, &sGrassShadowPipe)))
-						sGrassShadowPipe = nullptr;
-				}
-			}
-			if (!grassOk) {
-				DxvkCompute::Drop(sGrassShadowPipe);
-				DxvkCompute::Drop(sGrassDrawPipe);
-				DxvkCompute::Drop(sGrassTerrainPipe);
-				DxvkCompute::Drop(sGrassCullPipe);
-				DxvkCompute::Drop(sGrassCountRb);
-				DxvkCompute::Drop(sGrassTerrainBuf);
-				DxvkCompute::Drop(sGrassCountBuf);
-				DxvkCompute::Drop(sGrassIndBuf);
-				DxvkCompute::Drop(sGrassVisBuf);
-				DxvkCompute::Drop(sGrassTuftBuf);
-				DxvkCompute::Drop(sGrassBatchBuf);
-				DxvkCompute::Drop(sGrassFrameBuf);
-				Logger::Log("[WARNING] GpuDrivenWorld: GPU vanilla grass buffers/pipelines failed to init; leaving grass on D3D9");
-			} else {
-				sGrassReady = true;
-			}
-		}
-
-		// SpeedTree leaf GPU-driven buffers + pipeline (optional; leaves stay on D3D9 if init fails)
-		{
-			bool leafOk = true;
-			auto allocLeafBuf = [&](ID3D9NvrExtBuffer*& outBuf, UINT bytes, UINT usage, const char* name) {
-				if (!leafOk) return;
-				NVR_EXT_BUFFER_DESC bd = { bytes, usage, name };
-				if (FAILED(ext->CreateBuffer(&bd, &outBuf)) || !outBuf) {
-					leafOk = false;
-					outBuf = nullptr;
-				}
-			};
-			allocLeafBuf(sLeafFrameBuf, (UINT)sizeof(GpuLeafFrame),                               NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Frame");
-			allocLeafBuf(sLeafInstBuf,  kMaxLeafInstances * (UINT)sizeof(GpuLeafInstance),        NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Instances");
-			allocLeafBuf(sLeafVertBuf,  kMaxLeafVerts * (UINT)sizeof(GpuLeafVertex),              NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Vertices");
-			allocLeafBuf(sLeafIdxBuf,   kMaxLeafIndices * (UINT)sizeof(UInt32),                   NVR_EXT_BUFFER_INDEX   | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Indices");
-			allocLeafBuf(sLeafDataBuf,  kMaxLeafDataVec4 * 16u,                                   NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Data");
-			allocLeafBuf(sLeafIndBuf,   kMaxLeafInstances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Indirect");
-			allocLeafBuf(sLeafCountBuf, 16u,                                                      NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Count");
-			if (leafOk) {
-				std::vector<char> lvs, lfs;
-				leafOk = DxvkCompute::LoadSpirv("GpuLeaf.vert", lvs) && DxvkCompute::LoadSpirv("GpuLeaf.frag", lfs);
-				if (leafOk) {
-					NVR_EXT_BINDLESS_PIPELINE_DESC lp = {};
-					lp.pVertexSpirv       = lvs.data();
-					lp.VertexSpirvSize    = (UINT)lvs.size();
-					lp.pFragmentSpirv     = lfs.data();
-					lp.FragmentSpirvSize  = (UINT)lfs.size();
-					lp.StorageBufferCount = 4u;
-					lp.PushConstantSize   = 0u;
-					lp.ColorTargetCount   = 4u;
-					lp.Blend              = NVR_EXT_BLEND_NONE;
-					lp.pDebugName         = "GpuLeaf Pipeline";
-					leafOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&lp, &sLeafDrawPipe)) && sLeafDrawPipe;
-				}
-			}
-			if (!leafOk) {
-				DxvkCompute::Drop(sLeafDrawPipe);
-	DxvkCompute::Drop(sBlendMulPipe);
-	DxvkCompute::Drop(sBlendAddPipe);
-	DxvkCompute::Drop(sBlendAlphaPipe);
-	DxvkCompute::Drop(sBlendIndirectBuf);
-	DxvkCompute::Drop(sBlendInstBuf);
-	sBlendPipeReady = false;
-	sBlendActive = false;
-	sBlendFrameValid = false;
-	sClaimedBlendPasses.Clear();
-	sClaimedParallaxGeom.Clear();
-				DxvkCompute::Drop(sLeafCountBuf);
-				DxvkCompute::Drop(sLeafIndBuf);
-				DxvkCompute::Drop(sLeafDataBuf);
-				DxvkCompute::Drop(sLeafIdxBuf);
-				DxvkCompute::Drop(sLeafVertBuf);
-				DxvkCompute::Drop(sLeafInstBuf);
-				DxvkCompute::Drop(sLeafFrameBuf);
-				Logger::Log("[WARNING] GpuDrivenWorld: GPU SpeedTree leaf pipeline failed to init; leaving leaves on D3D9");
-			} else {
-				sLeafReady = true;
-			}
-		}
+		sGrassInitAttempted = false;
+		sLeafReady = false;
+		sLeafInitAttempted = false;
 		// Phase D2: single-target order-independent static blended overlay pipelines
 		sBlendPipeReady = false;
 		if (ok) {
@@ -2906,9 +2784,182 @@ namespace {
 		sIdxAlloc.Reset(kMaxIndices);
 		sRetiredMeshSpans.clear();
 		Stats.available = true;
-		Logger::Log("UNOFFICIAL GpuDrivenWorld: initialized (maxTextures=%u, indirectCount=%s, grass=%s, grassShadow=%s, leaves=%s, motion=%s)",
-			info.MaxTextures, info.HasDrawIndirectCount ? "yes" : "fallback",
-			sGrassReady ? "ready" : "off", sGrassShadowPipe ? "ready" : "off", sLeafReady ? "ready" : "off", sMotionReady ? "ready" : "off");
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: initialized (maxTextures=%u, indirectCount=%s, grass=lazy, leaves=lazy, motion=%s)",
+			info.MaxTextures, info.HasDrawIndirectCount ? "yes" : "fallback", sMotionReady ? "ready" : "off");
+		return true;
+	}
+
+	// GDW-12 + GDW-10: Lazy GPU grass card buffers/pipelines (~114 MiB VRAM) allocated only on first exterior grass draw.
+	bool EnsureGrassInitialized() {
+		if (sGrassReady) return true;
+		if (sGrassInitAttempted || !sReady || !sBindless) return false;
+		sGrassInitAttempted = true;
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext) return false;
+
+		bool grassOk = true;
+		auto allocGrassBuf = [&](ID3D9NvrExtBuffer*& dst, UINT bytes, UINT usage, const char* name) {
+			if (!grassOk) return;
+			NVR_EXT_BUFFER_DESC bd = { bytes, usage, name };
+			if (FAILED(ext->CreateBuffer(&bd, &dst)) || !dst) {
+				dst = nullptr;
+				grassOk = false;
+			}
+		};
+		allocGrassBuf(sGrassFrameBuf,   sizeof(GpuGrassFrame),                                                                  NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Frame");
+		allocGrassBuf(sGrassBatchBuf,   kMaxGrassBatches * (UINT)sizeof(GpuGrassBatch),                                         NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Batches");
+		allocGrassBuf(sGrassTuftBuf,    kMaxGrassTufts * 16u,                                                                   NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Tufts");
+		allocGrassBuf(sGrassVisBuf,     kGrassRingCount * 2u * kMaxGrassVisPerBucket * (UINT)sizeof(GpuGrassVisibleTuft),       NVR_EXT_BUFFER_STORAGE,                                                       "GpuGrass Vis");
+		allocGrassBuf(sGrassIndBuf,     kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd),              NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Indirect");
+		allocGrassBuf(sGrassCountBuf,   kGrassStatsBytes,                                                                       NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_SRC | NVR_EXT_BUFFER_TRANSFER_DST, "GpuGrass Counts");
+		allocGrassBuf(sGrassTerrainBuf, kGrassTerrainBytes,                                                                     NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass TerrainSnap");
+		allocGrassBuf(sGrassChunkBuf,   kMaxGrassChunks * 8u,                                                                   NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST,                         "GpuGrass Chunks");
+		if (grassOk && sGrassTerrainBuf)
+			ext->ClearBuffer(sGrassTerrainBuf, 0, kGrassTerrainBytes, 0);
+		if (grassOk && sGrassIndBuf)
+			ext->ClearBuffer(sGrassIndBuf, 0, kGrassRingCount * kMaxGrassBatches * (UINT)sizeof(DrawIndexedIndirectCmd), 0);
+		if (grassOk && sReadback) {
+			if (FAILED(sReadback->CreateReadbackBuffer(kGrassStatsBytes, "GpuGrass StatsRb", &sGrassCountRb))) {
+				DxvkCompute::Drop(sGrassCountRb);
+			}
+		}
+
+		if (grassOk) {
+			const NVR_EXT_BINDING_DESC grassCullB[] = {
+				{ 0, 0, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 }, // FrameBuf
+				{ 0, 1, NVR_EXT_BIND_STORAGE_BUFFER, 1, NVR_EXT_VIEW_2D, FALSE, 0 }, // BatchBuf
+				{ 0, 2, NVR_EXT_BIND_STORAGE_BUFFER, 2, NVR_EXT_VIEW_2D, FALSE, 0 }, // TuftBuf
+				{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 3, NVR_EXT_VIEW_2D, FALSE, 0 }, // PrevHizBuf
+				{ 0, 4, NVR_EXT_BIND_STORAGE_BUFFER, 4, NVR_EXT_VIEW_2D, TRUE,  0 }, // VisBuf
+				{ 0, 5, NVR_EXT_BIND_STORAGE_BUFFER, 5, NVR_EXT_VIEW_2D, TRUE,  0 }, // IndirectBuf
+				{ 0, 6, NVR_EXT_BIND_STORAGE_BUFFER, 6, NVR_EXT_VIEW_2D, TRUE,  0 }, // CountBuf
+				{ 0, 7, NVR_EXT_BIND_STORAGE_BUFFER, 7, NVR_EXT_VIEW_2D, FALSE, 0 }, // ChunkBuf (GDW-10)
+			};
+			grassOk = CreateSpirvComputePipeline("GpuGrassCardCull", grassCullB, _countof(grassCullB), sizeof(GrassCullPushData), &sGrassCullPipe) && sGrassCullPipe;
+		}
+		if (grassOk) {
+			const NVR_EXT_BINDING_DESC grassTerrainB[] = {
+				{ 0, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 },
+				{ 0, 3, NVR_EXT_BIND_STORAGE_BUFFER, 0, NVR_EXT_VIEW_2D, TRUE,  0 },
+			};
+			if (!CreateSpirvComputePipeline("GpuGrassTerrainSnap", grassTerrainB, _countof(grassTerrainB), 32u, &sGrassTerrainPipe)) {
+				sGrassTerrainPipe = nullptr;
+			}
+		}
+		if (grassOk) {
+			std::vector<char> vsWords, fsWords;
+			grassOk = DxvkCompute::LoadSpirv("GpuGrassCard.vert", vsWords) && DxvkCompute::LoadSpirv("GpuGrassCard.frag", fsWords);
+			if (grassOk) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
+				pdesc.pVertexSpirv       = vsWords.data();
+				pdesc.VertexSpirvSize    = (UINT)vsWords.size();
+				pdesc.pFragmentSpirv     = fsWords.data();
+				pdesc.FragmentSpirvSize  = (UINT)fsWords.size();
+				pdesc.StorageBufferCount = 6u;
+				pdesc.PushConstantSize   = 0u;
+				pdesc.ColorTargetCount   = 4u;
+				pdesc.Blend              = NVR_EXT_BLEND_NONE;
+				pdesc.pDebugName         = "GpuGrassCard Pipeline";
+				grassOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&pdesc, &sGrassDrawPipe)) && sGrassDrawPipe;
+			}
+		}
+		if (grassOk && DxvkCompute::Info().ExtVersionMinor >= 7u) {
+			std::vector<char> shVsWords, shFsWords;
+			if (DxvkCompute::LoadSpirv("GpuGrassCardShadow.vert", shVsWords) &&
+				DxvkCompute::LoadSpirv("GpuGrassCardShadow.frag", shFsWords)) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC pdesc = {};
+				pdesc.pVertexSpirv       = shVsWords.data();
+				pdesc.VertexSpirvSize    = (UINT)shVsWords.size();
+				pdesc.pFragmentSpirv     = shFsWords.data();
+				pdesc.FragmentSpirvSize  = (UINT)shFsWords.size();
+				pdesc.StorageBufferCount = 5u;
+				pdesc.PushConstantSize   = sizeof(GrassShadowPushData);
+				pdesc.ColorTargetCount   = 1u;
+				pdesc.Blend              = NVR_EXT_BLEND_MIN;
+				pdesc.pDebugName         = "GpuGrassCardShadow Pipeline";
+				if (FAILED(sBindless->CreateBindlessPipeline(&pdesc, &sGrassShadowPipe)))
+					sGrassShadowPipe = nullptr;
+			}
+		}
+		if (!grassOk) {
+			DxvkCompute::Drop(sGrassShadowPipe);
+			DxvkCompute::Drop(sGrassDrawPipe);
+			DxvkCompute::Drop(sGrassTerrainPipe);
+			DxvkCompute::Drop(sGrassCullPipe);
+			DxvkCompute::Drop(sGrassCountRb);
+			DxvkCompute::Drop(sGrassChunkBuf);
+			DxvkCompute::Drop(sGrassTerrainBuf);
+			DxvkCompute::Drop(sGrassCountBuf);
+			DxvkCompute::Drop(sGrassIndBuf);
+			DxvkCompute::Drop(sGrassVisBuf);
+			DxvkCompute::Drop(sGrassTuftBuf);
+			DxvkCompute::Drop(sGrassBatchBuf);
+			DxvkCompute::Drop(sGrassFrameBuf);
+			Logger::Log("[WARNING] GpuDrivenWorld: lazy GPU vanilla grass buffers/pipelines failed to init; leaving grass on D3D9");
+			return false;
+		}
+		sGrassReady = true;
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: lazy-initialized GPU grass (grassShadow=%s, 1D chunk table)", sGrassShadowPipe ? "ready" : "off");
+		return true;
+	}
+
+	// GDW-12: Lazy SpeedTree leaf buffers/pipeline (~14.7 MiB VRAM) allocated only on first leaf pass.
+	bool EnsureLeafInitialized() {
+		if (sLeafReady) return true;
+		if (sLeafInitAttempted || !sReady || !sBindless) return false;
+		sLeafInitAttempted = true;
+		ID3D9NvrExt* ext = DxvkCompute::Extension();
+		if (!ext) return false;
+
+		bool leafOk = true;
+		auto allocLeafBuf = [&](ID3D9NvrExtBuffer*& outBuf, UINT bytes, UINT usage, const char* name) {
+			if (!leafOk) return;
+			NVR_EXT_BUFFER_DESC bd = { bytes, usage, name };
+			if (FAILED(ext->CreateBuffer(&bd, &outBuf)) || !outBuf) {
+				leafOk = false;
+				outBuf = nullptr;
+			}
+		};
+		allocLeafBuf(sLeafFrameBuf, (UINT)sizeof(GpuLeafFrame),                               NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Frame");
+		allocLeafBuf(sLeafInstBuf,  kMaxLeafInstances * (UINT)sizeof(GpuLeafInstance),        NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Instances");
+		allocLeafBuf(sLeafVertBuf,  kMaxLeafVerts * (UINT)sizeof(GpuLeafVertex),              NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Vertices");
+		allocLeafBuf(sLeafIdxBuf,   kMaxLeafIndices * (UINT)sizeof(UInt32),                   NVR_EXT_BUFFER_INDEX   | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Indices");
+		allocLeafBuf(sLeafDataBuf,  kMaxLeafDataVec4 * 16u,                                   NVR_EXT_BUFFER_STORAGE | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Data");
+		allocLeafBuf(sLeafIndBuf,   kMaxLeafInstances * (UINT)sizeof(DrawIndexedIndirectCmd), NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Indirect");
+		allocLeafBuf(sLeafCountBuf, 16u,                                                      NVR_EXT_BUFFER_INDIRECT | NVR_EXT_BUFFER_TRANSFER_DST, "GpuLeaf Count");
+		if (leafOk) {
+			std::vector<char> lvs, lfs;
+			leafOk = DxvkCompute::LoadSpirv("GpuLeaf.vert", lvs) && DxvkCompute::LoadSpirv("GpuLeaf.frag", lfs);
+			if (leafOk) {
+				NVR_EXT_BINDLESS_PIPELINE_DESC lp = {};
+				lp.pVertexSpirv       = lvs.data();
+				lp.VertexSpirvSize    = (UINT)lvs.size();
+				lp.pFragmentSpirv     = lfs.data();
+				lp.FragmentSpirvSize  = (UINT)lfs.size();
+				lp.StorageBufferCount = 4u;
+				lp.PushConstantSize   = 0u;
+				lp.ColorTargetCount   = 4u;
+				lp.Blend              = NVR_EXT_BLEND_NONE;
+				lp.pDebugName         = "GpuLeaf Pipeline";
+				leafOk = SUCCEEDED(sBindless->CreateBindlessPipeline(&lp, &sLeafDrawPipe)) && sLeafDrawPipe;
+			}
+		}
+		if (!leafOk) {
+			DxvkCompute::Drop(sLeafDrawPipe);
+			DxvkCompute::Drop(sLeafCountBuf);
+			DxvkCompute::Drop(sLeafIndBuf);
+			DxvkCompute::Drop(sLeafDataBuf);
+			DxvkCompute::Drop(sLeafIdxBuf);
+			DxvkCompute::Drop(sLeafVertBuf);
+			DxvkCompute::Drop(sLeafInstBuf);
+			DxvkCompute::Drop(sLeafFrameBuf);
+			Logger::Log("[WARNING] GpuDrivenWorld: lazy GPU SpeedTree leaf pipeline failed to init; leaving leaves on D3D9");
+			return false;
+		}
+		sLeafReady = true;
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: lazy-initialized GPU SpeedTree leaves");
 		return true;
 	}
 
@@ -4418,14 +4469,16 @@ namespace {
 			0x00000002u | 0x00000008u;
 		if ((fl0 & kSkipNoLight0) != 0u || (fl1 & 0x00010000u) != 0u) return false;
 
-		// Only accept real NiSourceTexture* at spBaseMap (+0x60); dynamic NiRenderedTexture stays on D3D9.
+		// GDW-13: Accept null baseTex on opaque (!alphaTest) NoLight meshes (GpuWorld.frag:324 defaults diffSample=vec4(1));
+		// dynamic NiRenderedTexture stays on D3D9, and alphaTest still requires a real NiSourceTexture.
 		NiTexture* baseTex = *(NiTexture* const*)(prop + 0x60u);
-		if (!baseTex || *(const UInt32*)baseTex != Ring0Classifier::kVtblNiSourceTexture) return false;
+		if (baseTex && *(const UInt32*)baseTex != Ring0Classifier::kVtblNiSourceTexture) return false;
+		if (!baseTex && alphaTest) return false;
 		NiSourceTexture* diffTex = (NiSourceTexture*)baseTex;
 
 		if (sInstances.size() >= kMaxInstances) return false;
 		UINT diffSlot = 0u;
-		if (!RegisterSourceTexture(diffTex, diffSlot)) return false;
+		if (diffTex && !RegisterSourceTexture(diffTex, diffSlot)) return false;
 		const CachedMesh* mesh = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, budgetMeshes, budgetBytes, true);
 		if (!mesh) return false;
 
@@ -4737,7 +4790,11 @@ namespace {
 				curSnap.ry = g->m_worldTransform.rot.data[1][1];
 				curSnap.rz = g->m_worldTransform.rot.data[2][2];
 				curSnap.scale = g->m_worldTransform.scale;
+				// GDW-02: Also verify shadeProp, shader, ulFlags[0..1], fDepthBias, and alphaPtr on the Ring-0 fast path.
 				if (pp0->fAlpha >= 0.999f && pp0->fFadeAlpha >= 0.999f &&
+					prop == r0->shadeProp && g->shader == r0->shader &&
+					pp0->ulFlags[0] == r0->ulFlags0 && pp0->ulFlags[1] == r0->ulFlags1 &&
+					pp0->fDepthBias == r0->fDepthBias && g->propertyState.m_spAlphaProperty == r0->alphaPtr &&
 					gd == r0->gd && gd->m_pkBuffData == r0->bd &&
 					!Ring0Classifier::HasTransformChanged(curSnap, r0->snap)) {
 					if (!DeferredRenderer::Marked(g, true)) return FailPass(FbCapOrMark);
@@ -4830,7 +4887,11 @@ namespace {
 		//  2) static-VB non-Hair rigid FaceGenAccessory meshes (glasses/earrings),
 		//  3) NVActorPerf-frozen distant FaceGenFace heads (automatic 0-frame D3D9 fallback when unfrozen).
 		const bool hasFaceGenFlag = (curFl0 & BSShaderProperty::FaceGen) != 0u;
-		const NiNode* fgNode = (isSkinShader && hasFaceGenFlag) ? FindFaceGenNodeAncestor(g) : nullptr;
+		// GDW-04: Walk BSFaceGenNiNode ancestor on candidate non-SkinShader/flagless meshes too (not only isSkinShader && hasFaceGenFlag).
+		const bool isFaceGenPrefix = g->m_pcName && (_strnicmp(g->m_pcName, "facegen", 7) == 0);
+		const bool checkFgAncestor = (isSkinShader && hasFaceGenFlag) ||
+			(!isFaceGenPrefix && (curFl0 & BSShaderProperty::Landscape) == 0u && g->m_parent != nullptr);
+		const NiNode* fgNode = checkFgAncestor ? FindFaceGenNodeAncestor(g) : nullptr;
 		const bool frozenFaceGen = (fgNode != nullptr) && sActorPerfIsFaceGenFrozen && sActorPerfIsFaceGenFrozen(fgNode);
 		const bool allowFaceGenSkinTint = isSkinShader && (isSkinned || frozenFaceGen);
 		const bool allowStaticFaceGenAcc = !isSkinShader && !hasFaceGenFlag &&
@@ -4892,6 +4953,11 @@ namespace {
 			outerRefFid = ce.outerRefFid;
 		}
 		const bool outerCovered = (outerRefFid != 0u) && OuterRingLod::IsRefCoveredByOuter(outerRefFid);
+		// GDW-13: Completely dissolved (< 1/255) non-alpha-blended meshes draw 0 pixels; skip cleanly without D3D9 fallback.
+		if (!outerCovered && pp->fFadeAlpha < 0.004f) {
+			sClaimedPasses.Insert(pass);
+			return true;
+		}
 		if (!outerCovered && pp->fFadeAlpha < 0.01f) return FailPass(FbAlphaBias);
 
 		const bool isEnvMapped = (fl0 & (1u << BSSP_ENVIRONMENT_MAPPING)) != 0u;
@@ -5029,18 +5095,45 @@ namespace {
 
 		CachedMesh* rigidMesh = nullptr;
 		if (!isSkinned) {
-			if (ce.cachedMesh && ce.meshEpoch == sMeshPoolEpoch && ce.gd == gd && ce.buffData == curBd) {
+			// GDW-04: On unfrozen->frozen FaceGen transition (>2 frames unseen frozen), invalidate cached VB so
+			// CPU-morphed expressions re-upload freshly instead of serving stale sMeshCache vertices.
+			if (frozenFaceGen && curBd) {
+				auto fgit = sFrozenFaceGenLastFrame.find(curBd);
+				const bool newlyFrozen = (fgit == sFrozenFaceGenLastFrame.end()) || ((UInt32)(sInnerFrameSeq - fgit->second) > 2u);
+				sFrozenFaceGenLastFrame[curBd] = sInnerFrameSeq;
+				if (newlyFrozen) {
+					ce.cachedMesh = nullptr;
+					for (auto mit = sMeshCache.begin(); mit != sMeshCache.end(); ) {
+						if (mit->first.data == curBd) {
+							if (mit->second.vertCount > 0u && mit->second.indexCount > 0u) {
+								const UInt32 iCnt = mit->second.allocIndexCount ? mit->second.allocIndexCount : mit->second.indexCount;
+								sRetiredMeshSpans.push_back({ mit->second.vertexOffset, mit->second.vertCount, mit->second.firstIndex, iCnt, sInnerFrameSeq + 6u });
+								sRetiredVerts += mit->second.vertCount;
+								sRetiredIndices += iCnt;
+							}
+							mit = sMeshCache.erase(mit);
+							InvalidateMeshFrontCache();
+							sMeshPoolEpoch++;
+						} else {
+							++mit;
+						}
+					}
+				}
+			}
+			if (!frozenFaceGen && ce.cachedMesh && ce.meshEpoch == sMeshPoolEpoch && ce.gd == gd && ce.buffData == curBd) {
 				rigidMesh = ce.cachedMesh;
 				rigidMesh->lastUsedFrame = sInnerFrameSeq;
 				rigidMesh->lastMainFrame = sInnerFrameSeq;
-			} else if (ce.meshMissFrame == sInnerFrameSeq && ce.gd == gd && ce.buffData == curBd) {
+			} else if (!frozenFaceGen && ce.meshMissFrame == sInnerFrameSeq && ce.gd == gd && ce.buffData == curBd) {
 				return FailPass(FbMesh);
 			} else {
 				const CachedMesh* cm = GetOrUploadMesh(gd->m_pkBuffData, false, 0u, 0u, budgetMeshes, budgetBytes, true);
 				rigidMesh = const_cast<CachedMesh*>(cm);
-				ce.cachedMesh = rigidMesh;
-				ce.meshEpoch = sMeshPoolEpoch;
-				ce.meshMissFrame = rigidMesh ? 0u : sInnerFrameSeq;
+				if (!frozenFaceGen) {
+					ce.cachedMesh = rigidMesh;
+					ce.meshEpoch = sMeshPoolEpoch;
+					ce.meshMissFrame = rigidMesh ? 0u : sInnerFrameSeq;
+				}
 			}
 			if (!rigidMesh) return FailPass(FbMesh);
 		} else {
@@ -5638,12 +5731,22 @@ namespace {
 			const bool sameBatches = (sGrassBufEpoch == sBindlessTexEpoch) &&
 				(sLastUploadedGrassBatches.size() == sGrassBatches.size()) &&
 				(std::memcmp(sLastUploadedGrassBatches.data(), sGrassBatches.data(), (size_t)batchCount * sizeof(GpuGrassBatch)) == 0);
-			if (sameBatches) {
+			const bool sameChunks = (sGrassBufEpoch == sBindlessTexEpoch) &&
+				(sLastUploadedGrassChunks.size() == sGrassChunks.size()) &&
+				(sGrassChunks.empty() || std::memcmp(sLastUploadedGrassChunks.data(), sGrassChunks.data(), sGrassChunks.size() * sizeof(UInt32)) == 0);
+			if (sameBatches && sameChunks) {
 				sGrassUploadSkips++;
 			} else {
-				if (!UploadBufferChunked(ext, sGrassBatchBuf, 0, sGrassBatches.data(), batchCount * (UINT)sizeof(GpuGrassBatch)))
-					return false;
-				sLastUploadedGrassBatches = sGrassBatches;
+				if (!sameBatches) {
+					if (!UploadBufferChunked(ext, sGrassBatchBuf, 0, sGrassBatches.data(), batchCount * (UINT)sizeof(GpuGrassBatch)))
+						return false;
+					sLastUploadedGrassBatches = sGrassBatches;
+				}
+				if (!sameChunks && !sGrassChunks.empty()) {
+					if (!UploadBufferChunked(ext, sGrassChunkBuf, 0, sGrassChunks.data(), (UINT)(sGrassChunks.size() * sizeof(UInt32))))
+						return false;
+					sLastUploadedGrassChunks = sGrassChunks;
+				}
 				sGrassBufEpoch = sBindlessTexEpoch;
 			}
 		}
@@ -5966,7 +6069,7 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 	sGrassCandidates.clear();
 	if (wantGrass && sGrassCandidates.capacity() < 2048u) sGrassCandidates.reserve(2048u);
 
-	const bool wantLeaves = sLeafReady && DeferredFoliage::Live && !RtPathTrace::Replacing() && !IsMaterialDebugViewActive();
+	const bool wantLeaves = (sLeafReady || !sLeafInitAttempted) && DeferredFoliage::Live && !RtPathTrace::Replacing() && !IsMaterialDebugViewActive();
 	const bool leafLampsLive = DeferredFoliage::LampsLive;
 	ID3D9NvrExt* leafExt = wantLeaves ? DxvkCompute::Extension() : nullptr;
 
@@ -6089,6 +6192,11 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 					}
 					if (isLeaf) {
 						HookTimer::Scope _htLeaf(HookTimer::kGdwGrassLeaf);
+						if (!sLeafReady && !EnsureLeafInitialized()) {
+							sLeafFallback++;
+							RecordUnclaimed(p->id, pass);
+							continue;
+						}
 						const auto* rpv = (const PointShadowForward::RenderPassView*)pass;
 						const bool hasPtLight = (rpv->numLights > 0u && rpv->lights && rpv->lights[0] && rpv->lights[0]->bPointLight);
 						if (!GpuWorldEligibility::IsClaimableLeafPass(p->id, leafLampsLive, hasPtLight)) {
@@ -6124,13 +6232,18 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 						UInt32 tblOff = 0u, tblCnt = 0u;
 						if (!UploadLeafTable(leafExt, leafBase, tblOff, tblCnt)) { sLeafFallback++; continue; }
 						const NiGeometryBufferData* lbd = lg->geomData->m_pkBuffData;
+						const IDirect3DVertexBuffer9* lvb0 = (lbd && lbd->StreamCount > 0u && lbd->VBChip && lbd->VBChip[0]) ? lbd->VBChip[0]->VB : nullptr;
+						if (!lbd || !lvb0 || !lbd->IB) { sLeafFallback++; continue; }
+						const MeshKey lkey = { lbd, lvb0, lbd->IB, lbd->VertCount, lbd->TriCount, lbd->BaseVertexIndex, 4u, 0ull };
 						CachedLeafMesh lm;
-						auto lmit = sLeafMeshCache.find(lbd);
-						if (lmit != sLeafMeshCache.end() && lmit->second.bd == lbd && lmit->second.vertCount == lbd->VertCount) {
+						auto lmit = sLeafMeshCache.find(lkey);
+						if (lmit != sLeafMeshCache.end()) {
+							lmit->second.lastUsedFrame = sInnerFrameSeq;
 							lm = lmit->second;
 						} else {
 							if (!UploadLeafMesh(leafExt, lbd, lm)) { sLeafFallback++; continue; }
-							sLeafMeshCache[lbd] = lm;
+							lm.lastUsedFrame = sInnerFrameSeq;
+							sLeafMeshCache[lkey] = lm;
 						}
 						const NiTransform& xf = lg->m_worldTransform;
 						const float sc = xf.scale;
@@ -6469,10 +6582,18 @@ void BeginFrame(IDirect3DDevice9* dev, void* accumulator, UInt32 first, UInt32 l
 			static std::vector<UInt32> sBatchVisBase;
 			sBatchVisBase.resize(nBatches);
 			UInt32 totalTufts = 0u;
+			sGrassChunks.clear();
 			for (size_t i = 0u; i < nBatches; i++) {
 				sBatchVisBase[i] = totalTufts;
-				totalTufts += sGrassBatches[i].texAndTufts[3];
+				const UInt32 tc = sGrassBatches[i].texAndTufts[3];
+				totalTufts += tc;
+				for (UInt32 off = 0u; off < tc; off += 64u) {
+					if ((sGrassChunks.size() >> 1u) >= kMaxGrassChunks) break;
+					sGrassChunks.push_back((UInt32)i);
+					sGrassChunks.push_back(off);
+				}
 			}
+			sGrassChunkCount = (UInt32)(sGrassChunks.size() >> 1u);
 
 			// 4 front-to-back distance rings (0=near LOD0, 1=mid LOD0, 2=LOD1, 3=LOD2)
 			sGrassInitCmds.resize(kGrassRingCount * nBatches);
@@ -9672,11 +9793,13 @@ bool AllGrassClaimed() {
 }
 
 bool WantCacheGrass(const NiGeometry* g) {
-	if (!AllowGrassCache || !sWanted || !sReady || !sGrassReady || !g || !g->geomData || !g->geomData->m_pkBuffData)
+	if (!AllowGrassCache || !sWanted || !sReady || !g || !g->geomData || !g->geomData->m_pkBuffData)
 		return false;
 	if (!TheShaderManager || !TheShaderManager->GameState.isExterior || !TheShaderManager->Shaders.Grass || !TheShaderManager->Shaders.Grass->Enabled)
 		return false;
 	if (sGpuGrassWanted || NewGrass::S.Enabled || RtPathTrace::Replacing())
+		return false;
+	if (!EnsureGrassInitialized())
 		return false;
 	auto it = sGrassPatchCache.find(g);
 	if (it == sGrassPatchCache.end())
@@ -9895,8 +10018,7 @@ void RenderGrassShadows(IDirect3DDevice9* dev) {
 	ID3D9NvrExtBuffer* prevHizBuf = sDummyHizBuf;
 
 	const UINT batchCount = (UINT)sGrassBatches.size();
-	const UINT groupsY = (sGrassMaxBatchTufts + 63u) / 64u;
-	if (!batchCount || sGrassShadowInitCmds.size() != batchCount || !groupsY) return;
+	if (!batchCount || sGrassShadowInitCmds.size() != batchCount || !sGrassChunkCount || !sGrassChunkBuf) return;
 
 	const NVR_EXT_RESOURCE_BINDING cullB[] = {
 		{ 0, NVR_EXT_BIND_STORAGE_BUFFER, sGrassFrameBuf, 0, 0, 0, FALSE },
@@ -9906,6 +10028,7 @@ void RenderGrassShadows(IDirect3DDevice9* dev) {
 		{ 4, NVR_EXT_BIND_STORAGE_BUFFER, sGrassVisBuf,   0, 0, 0, FALSE },
 		{ 5, NVR_EXT_BIND_STORAGE_BUFFER, sGrassIndBuf,   0, 0, 0, FALSE },
 		{ 6, NVR_EXT_BIND_STORAGE_BUFFER, sGrassCountBuf, 0, 0, 0, FALSE },
+		{ 7, NVR_EXT_BIND_STORAGE_BUFFER, sGrassChunkBuf, 0, 0, 0, FALSE },
 	};
 
 	const bool drawOldAtlas = shadows->DeferredCaptureReady && shadows->ShadowAtlasOldSurface;
@@ -9952,8 +10075,8 @@ void RenderGrassShadows(IDirect3DDevice9* dev) {
 		dd.pBindings    = cullB;
 		dd.pPushData    = &cullPc;
 		dd.PushDataSize = sizeof(cullPc);
-		dd.GroupsX      = batchCount;
-		dd.GroupsY      = groupsY;
+		dd.GroupsX      = sGrassChunkCount;
+		dd.GroupsY      = 1u;
 		dd.GroupsZ      = 1u;
 		ext->Dispatch(&dd);
 
@@ -10150,8 +10273,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	if (!UploadGrassFrameAndBatches(true, activeW, activeH, grassHizLvl, grassHizValid, (UINT)sceneVp.X, (UINT)sceneVp.Y, grassTerrainValid)) { unclaimGrass("upload-frame"); return; }
 
 	const UINT batchCount = (UINT)sGrassBatches.size();
-	const UINT groupsY = (sGrassMaxBatchTufts + 63u) / 64u;
-	if (!batchCount || sGrassInitCmds.size() != (size_t)kGrassRingCount * batchCount || !groupsY) { unclaimGrass("bad-batches"); return; }
+	if (!batchCount || sGrassInitCmds.size() != (size_t)kGrassRingCount * batchCount || !sGrassChunkCount || !sGrassChunkBuf) { unclaimGrass("bad-batches"); return; }
 
 	if (!UploadBufferChunked(ext, sGrassIndBuf, 0, sGrassInitCmds.data(), kGrassRingCount * batchCount * (UINT)sizeof(DrawIndexedIndirectCmd))) { unclaimGrass("upload-ind"); return; }
 
@@ -10169,6 +10291,7 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 		{ 4, NVR_EXT_BIND_STORAGE_BUFFER, sGrassVisBuf,   0, 0, 0, FALSE },
 		{ 5, NVR_EXT_BIND_STORAGE_BUFFER, sGrassIndBuf,   0, 0, 0, FALSE },
 		{ 6, NVR_EXT_BIND_STORAGE_BUFFER, sGrassCountBuf, 0, 0, 0, FALSE },
+		{ 7, NVR_EXT_BIND_STORAGE_BUFFER, sGrassChunkBuf, 0, 0, 0, FALSE },
 	};
 	GrassCullPushData cullPc = {};
 	cullPc.meta[0] = 0u;
@@ -10181,8 +10304,8 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	dd.pBindings    = cullB;
 	dd.pPushData    = &cullPc;
 	dd.PushDataSize = sizeof(cullPc);
-	dd.GroupsX      = batchCount;
-	dd.GroupsY      = groupsY;
+	dd.GroupsX      = sGrassChunkCount;
+	dd.GroupsY      = 1u;
 	dd.GroupsZ      = 1u;
 	const HRESULT hrDisp = ext->Dispatch(&dd);
 	if (FAILED(hrDisp)) {
@@ -10276,8 +10399,8 @@ void RenderGrassCards(IDirect3DDevice9* dev) {
 	if (!sLoggedFirstGrassDraw) {
 		sLoggedFirstGrassDraw = true;
 		const GpuGrassBatch& b0 = sGrassBatches[0];
-		Logger::Log("UNOFFICIAL GpuDrivenWorld: first grass draw (batches=%u[back=%u two=%u] tufts=%u groupsY=%u cam=(%.1f,%.1f,%.1f) vp=%ux%u tex=(%u,%u) lod=(%.2f,%.2f,%.1f,%.2f) fade=%.1f avgTris=%.0f lodDist=(%.0f,%.0f) thin=(%.0f,%.2f) hr=(0x%08X,0x%08X,0x%08X))",
-			batchCount, sGrassBackBatches, sGrassTwoBatches, sGrassTufts, groupsY,
+		Logger::Log("UNOFFICIAL GpuDrivenWorld: first grass draw (batches=%u[back=%u two=%u] tufts=%u chunks=%u cam=(%.1f,%.1f,%.1f) vp=%ux%u tex=(%u,%u) lod=(%.2f,%.2f,%.1f,%.2f) fade=%.1f avgTris=%.0f lodDist=(%.0f,%.0f) thin=(%.0f,%.2f) hr=(0x%08X,0x%08X,0x%08X))",
+			batchCount, sGrassBackBatches, sGrassTwoBatches, sGrassTufts, sGrassChunkCount,
 			(float)sCamOrigin[0], (float)sCamOrigin[1], (float)sCamOrigin[2],
 			activeW, activeH, b0.texAndTufts[0], b0.texAndTufts[1],
 			b0.lodBatch[0], b0.lodBatch[1], b0.lodBatch[2], b0.lodBatch[3], sGrassFadeStart,
@@ -10547,6 +10670,11 @@ void ReleaseResources() {
 	DxvkCompute::Drop(sGrassIndBuf);
 	DxvkCompute::Drop(sGrassCountBuf);
 	DxvkCompute::Drop(sGrassTerrainBuf);
+	DxvkCompute::Drop(sGrassChunkBuf);
+	sGrassChunks.clear();
+	sLastUploadedGrassChunks.clear();
+	sGrassChunkCount = 0u;
+	sFrozenFaceGenLastFrame.clear();
 	DxvkCompute::Drop(sLeafDrawPipe);
 	DxvkCompute::Drop(sBlendMulPipe);
 	DxvkCompute::Drop(sBlendAddPipe);
@@ -10571,6 +10699,7 @@ void ReleaseResources() {
 	sLeafIdxCursor = 0u;
 	sLeafDataCursor = 0u;
 	sLeafReady = false;
+	sLeafInitAttempted = false;
 	sLeafActive = false;
 	DxvkCompute::Drop(sDrawOpaquePipe);
 	DxvkCompute::Drop(sDrawPipe);
@@ -10613,6 +10742,7 @@ void ReleaseResources() {
 
 	sReady            = false;
 	sGrassReady       = false;
+	sGrassInitAttempted = false;
 	sReflCubeReady    = false;
 	sInitAttempted    = false;
 	sInitedResources  = false;

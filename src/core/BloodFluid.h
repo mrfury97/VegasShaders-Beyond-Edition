@@ -3866,6 +3866,19 @@ namespace BloodFluid {
 		}
 	}
 
+	inline double IdleSince = -1.0;
+
+	inline void ParkAtlasTextures() {
+		bool released = false;
+		for (int i = 0; i < 2; i++) {
+			if (FluidTex[i])  { FluidTex[i]->Release();  FluidTex[i]  = nullptr; released = true; }
+			if (GroundTex[i]) { GroundTex[i]->Release(); GroundTex[i] = nullptr; released = true; }
+		}
+		if (released) {
+			Logger::Log("UNOFFICIAL BloodFluid: parked idle fluid/ground atlases (-192 MiB VRAM)");
+		}
+	}
+
 	inline void ReleaseResources() {
 		DxvkCompute::Drop(CapturePipe);
 		DxvkCompute::Drop(SimPipe);
@@ -3886,6 +3899,7 @@ namespace BloodFluid {
 		JetsWorkW = JetsWorkH = 0;
 		CreatedDevice = nullptr;
 		InitTried = false;
+		IdleSince = -1.0;
 	}
 
 	inline bool EnsureJetsWorkSurface(IDirect3DDevice9* d, UINT w, UINT h) {
@@ -3985,15 +3999,8 @@ namespace BloodFluid {
 			JetsUbo    = DxvkCompute::CreateBuffer(sizeof(JetsConstants),    NVR_EXT_BUFFER_UNIFORM | NVR_EXT_BUFFER_TRANSFER_DST, "BloodJets UBO");
 
 			bool texOk = true;
-			for (int i = 0; i < 2; i++) {
-				if (FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &FluidTex[i], nullptr)) ||
-					FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &GroundTex[i], nullptr))) {
-					texOk = false;
-					break;
-				}
-			}
-			if (texOk && (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &DummyRt0Tex, nullptr)) ||
-				FAILED(DummyRt0Tex->GetSurfaceLevel(0, &DummyRt0Surf)))) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &DummyRt0Tex, nullptr)) ||
+				FAILED(DummyRt0Tex->GetSurfaceLevel(0, &DummyRt0Surf))) {
 				texOk = false;
 			}
 
@@ -4005,8 +4012,24 @@ namespace BloodFluid {
 				return false;
 			}
 			CreatedDevice = d;
-			Logger::Log("UNOFFICIAL BloodFluid: FP32 fluid sim + deferred G-buffer + post-lighting Brutal Doom jets/bursts/lens ready");
+			Logger::Log("UNOFFICIAL BloodFluid: FP32 fluid sim + FP16 ground atlas + deferred G-buffer + post-lighting Brutal Doom jets/bursts/lens ready");
 		}
+		// P5-10: Allocate FluidTex (RGBA32F) + GroundTex (RGBA16F, -64 MiB) lazily & allow re-allocation after idle parking.
+		if (!FluidTex[0] || !GroundTex[0]) {
+			bool atlasOk = true;
+			for (int i = 0; i < 2; i++) {
+				if ((!FluidTex[i] && FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &FluidTex[i], nullptr))) ||
+					(!GroundTex[i] && FAILED(d->CreateTexture(kAtlasDim, kAtlasDim, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &GroundTex[i], nullptr)))) {
+					atlasOk = false;
+					break;
+				}
+			}
+			if (!atlasOk) {
+				ParkAtlasTextures();
+				return false;
+			}
+		}
+		IdleSince = -1.0;
 		return true;
 	}
 
@@ -4333,11 +4356,21 @@ namespace BloodFluid {
 			splats, footprints, PendingJets.lensDrops,
 			PendingJets.gibChunks, bMovie, poolVol);
 
-		// Zero GPU cost when nothing is active anywhere
+		// Zero GPU cost when nothing is active anywhere; P5-10: park idle atlases after 30s of inactivity.
 		if (activeSlots.empty() && splats.empty() && footprints.empty() &&
 			BloodBlobs.empty() &&
 			PendingJets.geysers.empty() && PendingJets.bursts.empty() && PendingJets.microSplashes.empty() &&
-			PendingJets.lensDrops.empty() && PendingJets.gibChunks.empty()) return;
+			PendingJets.lensDrops.empty() && PendingJets.gibChunks.empty()) {
+			if (FluidTex[0] || GroundTex[0]) {
+				if (IdleSince < 0.0) IdleSince = now;
+				else if (now - IdleSince > 30.0) {
+					ParkAtlasTextures();
+					IdleSince = -1.0;
+				}
+			}
+			return;
+		}
+		IdleSince = -1.0;
 
 		if (!EnsureResources(d)) return;
 

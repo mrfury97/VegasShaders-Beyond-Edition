@@ -410,7 +410,40 @@ static bool IsDeadSetting(const char* section, const char* key) {
 	return false;
 }
 
+static const char* InactiveReasonUncached(const char* section, const char* key);
+
+// VS-P9-07: Memoize InactiveReason per (SettingsRevision, DefaultsGeneration, isExterior) so large pages
+// (up to 192 keys) do not issue dozens of NumericSetting/FillNode calls on every open overlay frame.
 static const char* InactiveReason(const char* section, const char* key) {
+	if (!section || !key) return nullptr;
+	static UInt32 s_rev = ~0u;
+	static UInt32 s_gen = ~0u;
+	static bool s_ext = false;
+	static std::unordered_map<std::string, std::string> s_cache;
+	const UInt32 rev = TheSettingManager ? TheSettingManager->SettingsRevision : 0u;
+	const UInt32 gen = TheSettingManager ? TheSettingManager->Config.DefaultsGeneration : 0u;
+	const bool ext = TheShaderManager && TheShaderManager->GameState.isExterior;
+	if (rev != s_rev || gen != s_gen || ext != s_ext) {
+		s_cache.clear();
+		s_rev = rev;
+		s_gen = gen;
+		s_ext = ext;
+	}
+	std::string k;
+	k.reserve(strlen(section) + strlen(key) + 1);
+	k.append(section);
+	k.push_back('\x1F');
+	k.append(key);
+	auto it = s_cache.find(k);
+	if (it != s_cache.end()) {
+		return it->second.empty() ? nullptr : it->second.c_str();
+	}
+	const char* r = InactiveReasonUncached(section, key);
+	auto ins = s_cache.emplace(std::move(k), r ? std::string(r) : std::string());
+	return ins.first->second.empty() ? nullptr : ins.first->second.c_str();
+}
+
+static const char* InactiveReasonUncached(const char* section, const char* key) {
 	static char reason[256];
 	const std::string sec = section;
 	auto is = [key](std::initializer_list<const char*> keys) {

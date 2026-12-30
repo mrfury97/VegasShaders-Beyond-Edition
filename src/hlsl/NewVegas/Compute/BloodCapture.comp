@@ -13,8 +13,8 @@ layout(set = 1, binding = 0) uniform texture2D t_normals;   // TESR_CapturedNorm
 layout(set = 1, binding = 1) uniform texture2D t_depth;     // TESR_DeferredDepthLinear or TESR_DeferredDepth
 layout(set = 1, binding = 2) uniform texture2D t_material;  // TESR_MaterialBuffer
 layout(set = 1, binding = 3) uniform texture2D t_albedo;    // TESR_AlbedoBuffer
-layout(set = 1, binding = 4, rgba32f) uniform image2D i_groundIn;  // Atlas GroundTex[read]
-layout(set = 1, binding = 5, rgba32f) uniform image2D i_groundOut; // Atlas GroundTex[write]
+layout(set = 1, binding = 4, rgba16f) uniform image2D i_groundIn;  // Atlas GroundTex[read] (P5-10 FP16)
+layout(set = 1, binding = 5, rgba16f) uniform image2D i_groundOut; // Atlas GroundTex[write] (P5-10 FP16)
 layout(set = 1, binding = 6, rgba32f) uniform image2D i_fluidOut;  // Atlas FluidTex[read] (cleared only when flag bit 0 set)
 
 layout(push_constant) uniform Push {

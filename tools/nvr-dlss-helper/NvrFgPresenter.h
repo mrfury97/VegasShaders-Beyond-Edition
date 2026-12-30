@@ -65,6 +65,7 @@ namespace NvrFgPresenter {
 		Bundle           bundles[kBundleSlots];
 		uint32_t         width        = 0;
 		uint32_t         height       = 0;
+		uint32_t         activeBundleFrames = kMaxBundleFrames;
 		bool             imagesReady  = false;
 
 		CRITICAL_SECTION handoffLock  = {};
@@ -398,11 +399,16 @@ namespace NvrFgPresenter {
 		return ok;
 	}
 
-	inline bool CreateBundleImages(State& s, uint32_t w, uint32_t h, VkCommandBuffer initCmd) {
+	inline bool CreateBundleImages(State& s, uint32_t w, uint32_t h, VkCommandBuffer initCmd, uint32_t maxFramesPerBundle = kMaxBundleFrames) {
 		if (!w || !h) return false;
 		if (!CreateD3D11DeviceMatchingLuid(s)) return false;
 		s.width = w;
 		s.height = h;
+		// P7-09: Allocate only activeFramesPerBundle = min(max(fgMultiFrameMax, 1), NVR_DLSS_FG_MAX_OUTPUTS) + 1
+		// (2 for 2x / FSR 3.1.4 instead of 4, saving 10 full-res shared textures).
+		const uint32_t activeFrames = std::min(std::max(maxFramesPerBundle, 2u), kMaxBundleFrames);
+		s.activeBundleFrames = activeFrames;
+		if (s.shared) s.shared->fgBundleFrameCount = activeFrames;
 
 		const bool wantExportToParent = (s.shared && s.shared->parentPid && s.shared->fgVkPresenterActive != 0u);
 		HANDLE parentProc = wantExportToParent
@@ -410,7 +416,7 @@ namespace NvrFgPresenter {
 		bool allExported = (parentProc != nullptr);
 
 		for (uint32_t b = 0; b < kBundleSlots; ++b) {
-			for (uint32_t f = 0; f < kMaxBundleFrames; ++f) {
+			for (uint32_t f = 0; f < activeFrames; ++f) {
 				NvrDlssImageDesc* descPtr = parentProc ? &s.shared->fgVkBundleImgs[b][f] : nullptr;
 				if (!CreateSharedD3D11VkTexture(s, w, h, s.bundles[b].frames[f], parentProc, descPtr)) {
 					if (parentProc) CloseHandle(parentProc);
@@ -427,7 +433,7 @@ namespace NvrFgPresenter {
 		}
 		if (s.shared) s.shared->fgConsumedSeqLo = 0;
 
-		// Protocol 8: mark 5x4 shared bundle images ready for 32-bit FalloutNV.exe's in-process Vulkan G-SYNC presenter
+		// Protocol 8: mark shared bundle images ready for 32-bit FalloutNV.exe's in-process Vulkan G-SYNC presenter
 		// (synchronizes directly on the existing cross-process outputReady timeline semaphore — zero extra semaphore import!).
 		if (parentProc && allExported) {
 			s.shared->fgVkBundleSem = 0;
@@ -435,10 +441,10 @@ namespace NvrFgPresenter {
 			s.shared->fgVkEmaRealUs = 16670u;
 			MemoryBarrier();
 			s.shared->fgVkReady = 1u;
-			if (s.logFn) s.logFn("FG Presenter: exported 5x4 D3D11/Vk DCC BGRA8 bundle textures to FalloutNV.exe (Protocol 8 Vulkan G-SYNC ready)");
+			if (s.logFn) s.logFn("FG Presenter: exported %ux%u D3D11/Vk DCC BGRA8 bundle textures to FalloutNV.exe (Protocol 8 Vulkan G-SYNC ready)", kBundleSlots, activeFrames);
 		} else if (s.logFn) {
-			s.logFn("FG Presenter: could not export 5x4 bundle textures to parentPid=%u (openProc=%d allExported=%d)",
-				s.shared ? s.shared->parentPid : 0u, parentProc ? 1 : 0, allExported ? 1 : 0);
+			s.logFn("FG Presenter: could not export %ux%u bundle textures to parentPid=%u (openProc=%d allExported=%d)",
+				kBundleSlots, activeFrames, s.shared ? s.shared->parentPid : 0u, parentProc ? 1 : 0, allExported ? 1 : 0);
 		}
 		if (parentProc) CloseHandle(parentProc);
 
@@ -447,7 +453,7 @@ namespace NvrFgPresenter {
 		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		if (vkBeginCommandBuffer(initCmd, &bi) != VK_SUCCESS) return false;
 		for (uint32_t b = 0; b < kBundleSlots; ++b) {
-			for (uint32_t f = 0; f < kMaxBundleFrames; ++f) {
+			for (uint32_t f = 0; f < activeFrames; ++f) {
 				ImgBarrier(initCmd, s.bundles[b].frames[f].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
 					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -571,7 +577,8 @@ namespace NvrFgPresenter {
 		if (isReset || interpCount == 0) {
 			srcs[copyCnt] = realImg; dsts[copyCnt] = bd.frames[0].image; copyCnt++;
 		} else {
-			if (interpCount > NVR_DLSS_FG_MAX_OUTPUTS) interpCount = NVR_DLSS_FG_MAX_OUTPUTS;
+			const uint32_t maxInterp = (s.activeBundleFrames > 1u) ? (s.activeBundleFrames - 1u) : 1u;
+			if (interpCount > maxInterp) interpCount = maxInterp;
 			for (uint32_t i = 0; i < interpCount; ++i) {
 				srcs[copyCnt] = interpImgs[i]; dsts[copyCnt] = bd.frames[i].image; copyCnt++;
 			}

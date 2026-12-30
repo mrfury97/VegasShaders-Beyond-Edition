@@ -1335,7 +1335,7 @@ index 0000000..32d793c
 +    bool EnsureInitialized();
 +
 +    static constexpr uint32_t kSamplerCount = 4u;
-+    static constexpr uint32_t kSet1RingSize = 512u;
++    static constexpr uint32_t kSet1RingSize = 2048u; // GDW-03: 4x larger set-1 ring prevents wrapping in-flight frames under heavy Strip Night switches
 +
 +    D3D9DeviceEx*         m_device = nullptr;
 +    D3D9NvrExt*           m_ext = nullptr;

@@ -23,6 +23,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_samplerless_texture_functions : require   // (2026-11-17 t_cloud: texelFetch / textureSize on a texture2D)
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "GpuGrass.glsl"
 #ifndef GG_COUNT
 #define GG_COUNT 0
@@ -55,6 +57,16 @@ layout(set = 0, binding = 5, std430) buffer Args {
                         // 5 clumps given fewer strands than they asked for (a list was full)
     uint asked[4];      // (2026-11-16, the count pass) strands asked for near / far, clumps near / far
 };
+
+// GDW-09: Coalesce per-thread global atomicAdd into 1 atomic per subgroup.
+void SubgroupAddStat1(uint slot) {
+    const uint cnt = subgroupBallotBitCount(subgroupBallot(true));
+    if (subgroupElect()) atomicAdd(stats[slot], cnt);
+}
+void SubgroupAddStatVal(uint slot, uint val) {
+    const uint sum = subgroupAdd(val);
+    if (subgroupElect() && sum > 0u) atomicAdd(stats[slot], sum);
+}
 
 // Includes/Shadow.hlsl CloudSunAt at a camera-relative point (the strands' eye), bilinear by hand (no sampler here): 1 lit.
 float cloudSun(vec3 p) {
@@ -95,7 +107,7 @@ void main() {
                      dot(f.rows[2].xyz, rel) + f.rows[2].w, dot(f.rows[3].xyz, rel) + f.rows[3].w);
     const uint flags = uint(d.scaleMask.w + 0.5);
     if ((flags & 1u) != 0u && length(vec3(clip.xy, clip.w)) > f.fade.x) {
-        if (GG_COUNT == 0 && c == 0u) atomicAdd(stats[4], 1u);   // (counted once: by the drawing pass)
+        if (GG_COUNT == 0 && c == 0u) SubgroupAddStat1(4u);   // (counted once: by the drawing pass)
         return;
     }
 
@@ -122,7 +134,7 @@ void main() {
     const float radius = max(plantH, halfW * f.shape2.x) + 64.0;
     for (int i = 0; i < 4; i++) {
         if (dot(f.planes[i].xyz, centre) + f.planes[i].w < -radius) {
-            if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
+            if (GG_COUNT == 0) SubgroupAddStat1(1u);
             return;
         }
     }
@@ -160,7 +172,7 @@ void main() {
                 }
             }
             if (cov) {
-                if (GG_COUNT == 0) atomicAdd(stats[1], 1u);
+                if (GG_COUNT == 0) SubgroupAddStat1(1u);
                 return;
             }
         }
@@ -175,9 +187,17 @@ void main() {
     const bool far = dist >= f.shape3.w;
     const uint cap = uint(f.misc.y);
 #if GG_COUNT
-    // the count pass: what this clump asks of its list, nothing else
-    atomicAdd(asked[far ? 1 : 0], k);
-    atomicAdd(asked[far ? 3 : 2], 1u);
+    // the count pass: what this clump asks of its list, coalesced per subgroup (GDW-09)
+    for (uint fi = 0u; fi < 2u; fi++) {
+        if ((far ? 1u : 0u) == fi) {
+            const uint sumK = subgroupAdd(k);
+            const uint cntC = subgroupBallotBitCount(subgroupBallot(true));
+            if (subgroupElect()) {
+                atomicAdd(asked[fi], sumK);
+                atomicAdd(asked[2u + fi], cntC);
+            }
+        }
+    }
     return;
 #else
     // 2026-11-16: a list that would overflow (the count pass's sums): every clump keeps its first strand, the rest is shared in proportion.
@@ -188,17 +208,28 @@ void main() {
         if (askedT > cap && kf > 1.0) {
             const float share = 2u * askedC < cap ? float(cap - 2u * askedC) / float(max(askedT - askedC, 1u)) : 0.0;
             kfUse = 1.0 + (kf - 1.0) * clamp(share, 0.0, 1.0);
-            atomicAdd(stats[5], 1u);
+            SubgroupAddStat1(5u);
         }
     }
     const uint kUse = uint(ceil(kfUse));
 
-    uint base = far ? atomicAdd(farArgs[1], kUse) : atomicAdd(nearArgs[1], kUse);
-    atomicAdd(stats[0], 1u);
-    if (base >= cap) { atomicAdd(stats[3], kUse); return; }
+    uint base = 0u;
+    for (uint fi = 0u; fi < 2u; fi++) {
+        if ((far ? 1u : 0u) == fi) {
+            const uint waveSum = subgroupAdd(kUse);
+            const uint excl    = subgroupExclusiveAdd(kUse);
+            uint b = 0u;
+            if (subgroupElect()) {
+                b = (fi == 1u) ? atomicAdd(farArgs[1], waveSum) : atomicAdd(nearArgs[1], waveSum);
+            }
+            base = subgroupBroadcastFirst(b) + excl;
+        }
+    }
+    SubgroupAddStat1(0u);
+    if (base >= cap) { SubgroupAddStatVal(3u, kUse); return; }
     const uint count = min(kUse, cap - base);
-    if (count < kUse) atomicAdd(stats[3], kUse - count);
-    atomicAdd(stats[2], count);
+    if (count < kUse) SubgroupAddStatVal(3u, kUse - count);
+    SubgroupAddStatVal(2u, count);
     base += far ? cap : 0u;
 
     // Width: the strands of a clump together cover Coverage x the card's opaque area (so fewer strands far away are wider and the

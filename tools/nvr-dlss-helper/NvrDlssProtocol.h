@@ -263,7 +263,7 @@ struct NvrDlssShared {
 	volatile uint32_t	fgLastDisabled;      // 1: DLSS-G's OutputDisableInterpolation flagged menu/cut on the last completed FG frame
 	volatile uint32_t	fgConsumedSeqLo;     // presenter -> NVR: low 32 bits of last bundle seq claimed for scanout (ring backpressure; 0 = none)
 	volatile uint32_t	fgCapabilities;      // protocol 9: NVR_FG_CAP_DLSSG | NVR_FG_CAP_FSR31 | ((activeBackend & 0xFF) << 8)
-	uint32_t			fgPad0;              // keep 8-byte alignment for fgTargetHwnd
+	volatile uint32_t	fgBundleFrameCount;  // P7-09: active frames per bundle slot (2..NVR_DLSS_FG_MAX_BUNDLE_FRAMES; 0 = legacy 4)
 	// ---- protocol 7 (2026-12-26): 64-bit independent DXGI 1.5 flip-metering presenter
 	volatile uint64_t	fgTargetHwnd;        // NVR -> helper: FalloutNV game window HWND (zero-extended)
 	volatile uint64_t	fgHostHwnd;          // NVR -> helper: FalloutNV-owned foreground-PID overlay HWND for pm=2 G-SYNC (0 = helper creates its own)

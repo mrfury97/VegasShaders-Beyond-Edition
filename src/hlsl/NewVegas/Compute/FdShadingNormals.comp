@@ -63,7 +63,8 @@ void main() {
     const bool vmValid = vm && abs(c.b - d) <= distTol;
 
     const vec3 vs = MulView3x3(OctDecode(c.rg));
-    const bool canTakeMat = m.r > 0.5 && abs(m.g) <= 1.001 && abs(c.b - d) <= distTol && z < cb.P.w * 0.99;
+    const bool isSkin = c.a > 3.5;
+    const bool canTakeMat = !isSkin && m.r > 0.5 && abs(m.g) <= 1.001 && abs(c.b - d) <= distTol && z < cb.P.w * 0.99;
     if (!canTakeMat) {
         imageStore(i_out, px, vmValid ? vec4(vs * 0.5 + 0.5, nb.a) : nb);
         return;

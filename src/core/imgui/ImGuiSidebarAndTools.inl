@@ -14,14 +14,27 @@ static void RenderContent() {
 		ImGui::TextDisabled("Select a section from the left panel.");
 		return;
 	}
-	SettingManager::Configuration::SettingList rows;
-	TheSettingManager->FillMenuSettings(&rows, gMenu.page.c_str());
+	// VS-P9-07: Cache FillMenuSettings + PageOrder for the active page across open overlay frames until settings/defaults/page change.
+	static std::string s_cachedPage;
+	static UInt32 s_cachedPageRev = ~0u;
+	static UInt32 s_cachedPageGen = ~0u;
+	static SettingManager::Configuration::SettingList s_cachedPageRows;
+	const UInt32 curRev = TheSettingManager->SettingsRevision;
+	const UInt32 curGen = TheSettingManager->Config.DefaultsGeneration;
+	if (s_cachedPage != gMenu.page || s_cachedPageRev != curRev || s_cachedPageGen != curGen) {
+		s_cachedPageRows.clear();
+		TheSettingManager->FillMenuSettings(&s_cachedPageRows, gMenu.page.c_str());
+		if (!s_cachedPageRows.empty()) PageOrder(s_cachedPageRows);
+		s_cachedPage = gMenu.page;
+		s_cachedPageRev = curRev;
+		s_cachedPageGen = curGen;
+	}
+	SettingManager::Configuration::SettingList rows = s_cachedPageRows;
 	if (rows.empty()) {
 		ImGui::TextDisabled("No settings in this section.");
 		return;
 	}
 	if (RenderSimpleEffectPage()) return;	// 2026-11-05: Advanced off: the effect's pages as cards on one page
-	PageOrder(rows);
 	RenderPageHeader(gMenu.page);
 	RenderSectionHelp(gMenu.page);	// UNOFFICIAL 2026-11-01: what the page is for, in plain words (kSectionHelp)
 	if (gMenu.page == "Main.Main.Quality") {
@@ -356,14 +369,58 @@ static void RtSwitchCount(int& on, int& switches) {
 	switches += 3;
 }
 
+// VS-P9-07: Cache FillMenuSections by DefaultsGeneration and shader switch status by (SettingsRevision, DefaultsGeneration).
+static const StringList& CachedMenuSections(const char* parent) {
+	static UInt32 s_gen = ~0u;
+	static std::unordered_map<std::string, StringList> s_cache;
+	const UInt32 gen = TheSettingManager->Config.DefaultsGeneration;
+	if (gen != s_gen) {
+		s_cache.clear();
+		s_gen = gen;
+	}
+	const std::string key = parent ? std::string(parent) : std::string();
+	auto it = s_cache.find(key);
+	if (it != s_cache.end()) return it->second;
+	StringList list;
+	TheSettingManager->FillMenuSections(&list, parent);
+	return s_cache.emplace(key, std::move(list)).first->second;
+}
+
+struct CachedShaderSwitchState {
+	SettingManager::MenuSwitch sw = SettingManager::MenuSwitch::None;
+	bool enabled = false;
+};
+
+static CachedShaderSwitchState CachedShaderStatus(const std::string& effect) {
+	static UInt32 s_rev = ~0u;
+	static UInt32 s_gen = ~0u;
+	static std::unordered_map<std::string, CachedShaderSwitchState> s_cache;
+	const UInt32 rev = TheSettingManager->SettingsRevision;
+	const UInt32 gen = TheSettingManager->Config.DefaultsGeneration;
+	if (rev != s_rev || gen != s_gen) {
+		s_cache.clear();
+		s_rev = rev;
+		s_gen = gen;
+	}
+	auto it = s_cache.find(effect);
+	if (it != s_cache.end()) return it->second;
+	CachedShaderSwitchState st;
+	st.sw = TheSettingManager->GetMenuShaderSwitch(effect.c_str());
+	if (st.sw != SettingManager::MenuSwitch::None)
+		st.enabled = TheSettingManager->GetMenuShaderEnabled(effect.c_str());
+	s_cache.emplace(effect, st);
+	return st;
+}
+
 // One folder's row: its name and how many of its effects are on; open while a test shot shows one of its pages.
 static bool DrawEffectGroupRow(const MenuLayout::Folder& folder, const std::vector<std::string>& effects, bool rayTracing) {
 	int on = 0, switches = 0;
 	bool reveal = false;
 	for (const std::string& e : effects) {
-		if (TheSettingManager->GetMenuShaderSwitch(e.c_str()) != SettingManager::MenuSwitch::None) {
+		const CachedShaderSwitchState st = CachedShaderStatus(e);
+		if (st.sw != SettingManager::MenuSwitch::None) {
 			switches++;
-			if (TheSettingManager->GetMenuShaderEnabled(e.c_str())) on++;
+			if (st.enabled) on++;
 		}
 		reveal = reveal || (gMenu.revealPage && LeadsToSelected("Shaders." + e));
 	}
@@ -725,12 +782,20 @@ static void TreeTrail(const std::string& section, const std::string& key, std::v
 	trail.swap(rows);
 }
 
-static std::unordered_set<std::string> s_markedRows;	// this frame's marked entries: a page's or a fold's path, a special page's id
-static int s_markedFrame = -1;
+static std::unordered_set<std::string> s_markedRows;	// marked entries: a page's or a fold's path, a special page's id
+static unsigned s_markedUnsavedRev = ~0u;
+static UInt32 s_markedDefaultsGen = ~0u;
+static bool s_markedDevShown = false;
 
+// VS-P9-07: Recompute marked sidebar rows only when UnsavedSettings::Revision(), DefaultsGeneration, or DevOptionsShown changes.
 static void MarkSidebarRows() {
-	if (s_markedFrame == ImGui::GetFrameCount()) return;
-	s_markedFrame = ImGui::GetFrameCount();
+	const unsigned unsavedRev = UnsavedSettings::Revision();
+	const UInt32 defGen = TheSettingManager ? TheSettingManager->Config.DefaultsGeneration : 0u;
+	const bool devShown = DevOptionsShown();
+	if (s_markedUnsavedRev == unsavedRev && s_markedDefaultsGen == defGen && s_markedDevShown == devShown) return;
+	s_markedUnsavedRev = unsavedRev;
+	s_markedDefaultsGen = defGen;
+	s_markedDevShown = devShown;
 	s_markedRows.clear();
 	for (const auto& unsaved : UnsavedSettings::All()) {
 		const std::string& section = unsaved.first;
@@ -806,13 +871,11 @@ static void RenderSidebar() {
 	// The skin's IndentSpacing is 0 (the pages indent their own groups): the sidebar's folds get a small step per level
 	ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, ImGui::GetFontSize());
 	if (!AdvancedShown()) DrawSimpleCategoriesSidebar();
-	StringList roots;
-	TheSettingManager->FillMenuSections(&roots, nullptr);
+	const StringList& roots = CachedMenuSections(nullptr);
 	for (const std::string& root : roots) {
 		if (!AdvancedShown() && root == "Shaders") continue;	// Simple mode uses the merged Graphics categories above
 		if (HiddenFromSidebar(root, root)) continue;
-		StringList children;
-		TheSettingManager->FillMenuSections(&children, root.c_str());
+		const StringList& children = CachedMenuSections(root.c_str());
 		ImGui::PushID(root.c_str());
 		if (children.empty()) DrawLeafSection(root, root);
 		else if (MenuWidgets::GroupLabel(root.c_str(), gMenu.revealPage && LeadsToSelected(root), SidebarMarked(root))) DrawChildren(root);	// 2026-11-25 (unsaved marks)

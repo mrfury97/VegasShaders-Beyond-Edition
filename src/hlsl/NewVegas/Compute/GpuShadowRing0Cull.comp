@@ -4,6 +4,8 @@
 // Near plane is intentionally omitted so depth-pancaked casters behind the shadow frustum still cast shadows.
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #include "GpuWorldCommon.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -51,7 +53,18 @@ void main() {
 
     const bool twoSided = (cf.params.z != 0u) || ((flags & GW_FLAG_TWO_SIDED) != 0u);
     const uint bucket = (isAlpha ? 2u : 0u) + (twoSided ? 1u : 0u);
-    const uint slot = atomicAdd(counts[bucket], 1u);
+    // GDW-09: Coalesce per-bucket global atomicAdd to 1 atomic per active bucket per subgroup.
+    uint slot = 0u;
+    for (uint b = 0u; b < 4u; b++) {
+        if (bucket == b) {
+            const uvec4 mask = subgroupBallot(true);
+            const uint cnt   = subgroupBallotBitCount(mask);
+            const uint rank  = subgroupBallotExclusiveBitCount(mask);
+            uint base = 0u;
+            if (subgroupElect()) base = atomicAdd(counts[b], cnt);
+            slot = subgroupBroadcastFirst(base) + rank;
+        }
+    }
     if (slot >= cf.params.y) return;
 
     const uint outIdx = bucket * cf.params.y + slot;

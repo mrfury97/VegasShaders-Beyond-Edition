@@ -103,6 +103,21 @@ vec4 Estimate(vec2 uv, out vec4 outBent) {
     if (DebugView > 2.5 && DebugView < 3.5) return vec4(normal * 0.5 + 0.5, 1.0);
     if (DebugView > 3.5 && DebugView < 4.5) return vec4(origin.z / 2000.0, fract(origin.z / 100.0), 0.0, 1.0);
     if (DebugView > 4.5 && DebugView < 5.5) return vec4(screenRadius * 10.0, Radius / 1000.0, 1.0);
+#ifndef NVR_GI
+    // SHAD-04: When AOMode == 0 (OcclusionStrength <= 0), skip the 16-tap GTAO loop completely;
+    // outBent already holds worldGeom, and RT GI (variant bit 8) still outputs its faded bounce.
+    if (OcclusionStrength <= 0.0 && DebugView <= 5.5) {
+        if ((pc.variant & 0x100u) != 0u) {
+            float rtFade = fade * (cb.sunFarFlags.w > 0.5 ? (1.0 - smoothstep(0.75 * endFade, endFade, origin.z)) : 1.0);
+            return vec4(pointLod(t_rtgi, uv).rgb * rtFade, 1.0);
+        }
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+#else
+    if (OcclusionStrength <= 0.0 && BounceStrength <= 0.0 && DebugView <= 5.5) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+#endif
     float visibility = 0.0, weightSum = 0.0;
     vec3 bentNormalSum = vec3(0.0);
     vec3 bounce = vec3(0.0);

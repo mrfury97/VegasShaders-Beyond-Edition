@@ -3138,7 +3138,9 @@ namespace {
 			h.fgPresenter.shared = shared;
 			h.fgPresenter.qpcFreq = h.qpcFreq;
 			h.fgPresenter.logFn = Log;
-			const bool bundleOk = NvrFgPresenter::CreateBundleImages(h.fgPresenter, h.fgBackbuffer.width, h.fgBackbuffer.height, h.cmd[0]);
+			const uint32_t mfgCap = (uint32_t)shared->fgMultiFrameMax;
+			const uint32_t activeBundleFrames = std::min(std::max(mfgCap, 1u), (uint32_t)NVR_DLSS_FG_MAX_OUTPUTS) + 1u;
+			const bool bundleOk = NvrFgPresenter::CreateBundleImages(h.fgPresenter, h.fgBackbuffer.width, h.fgBackbuffer.height, h.cmd[0], activeBundleFrames);
 			if (bundleOk && NvrFgPresenter::Start(h.fgPresenter)) {
 				Log("FG Presenter: 64-bit DXGI 1.5 DirectComposition presenter thread started (%ux%u, %u D3D11/Vk zero-copy bundle slots)",
 					h.fgBackbuffer.width, h.fgBackbuffer.height, NvrFgPresenter::kBundleSlots);

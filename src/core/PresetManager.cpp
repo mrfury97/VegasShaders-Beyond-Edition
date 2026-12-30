@@ -451,7 +451,7 @@ namespace {
 							gBaseline[stale.section][stale.key] = value;
 						}
 						if (TheSettingManager->GetSettingF(stale.section, stale.key) != value.FloatValue) {
-							TheSettingManager->SetSettingF(stale.section, stale.key, value.FloatValue);
+							TheSettingManager->SetSettingFNoReload(stale.section, stale.key, value.FloatValue);
 							++changed;
 						}
 						continue;

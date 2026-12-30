@@ -668,6 +668,11 @@ PS_OUTPUT main(PS_INPUT pin) {
     // without them (xLODGen's Vertex Color Intensity 0), as Community Shaders' DisableTerrainVertexColors. z is 0 (off): unchanged.
     float3 landVertexColor = lerp(pin.vcol, 1.0f, TESR_LODBlendData.z);
     float surfaceHeight = 0.5f;
+#if defined(TERRAIN_WET_DEFERRED) && WETNESS_EFFECTS >= 2
+    const bool wantWetDetail = (TESR_WetnessFlags.x > 0.5f && TESR_PuddleData.x > 0.001f && TESR_PuddleData.w > 0.5f);
+#else
+    const bool wantWetDetail = false;
+#endif
 #if TERRAIN_VARIATION
     // UNOFFICIAL 2026-10-19 Terrain Variation (Includes/TerrainVariation.hlsl; after Conor's port of Community Shaders' Terrain
     // Variation). Keep stochastic.tap1Weight unmodified (0.5 at cell borders) and crossfade between plain and varied lookups
@@ -679,19 +684,19 @@ PS_OUTPUT main(PS_INPUT pin) {
     float tapWeights[7] = { 1, 1, 1, 1, 1, 1, 1 };
     float3 baseColor;
     [branch] if (varFade >= 0.999f)
-        baseColor = LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, surfaceHeight));
+        baseColor = LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, wantWetDetail, surfaceHeight));
     else if (varFade <= 0.001f)
-        baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, surfaceHeight));
+        baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, wantWetDetail, surfaceHeight));
     else {
         float h0 = 0.5f, h1 = 0.5f;
         baseColor = lerp(
-            LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, h0)),
-            LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, h1)),
+            LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, wantWetDetail, h0)),
+            LinColor(blendDiffuseMapsVaried(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, stochastic, tapWeights, hStat, wantWetDetail, h1)),
             varFade);
         surfaceHeight = lerp(h0, h1, varFade);
     }
 #else
-    float3 baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, surfaceHeight));	// UNOFFICIAL linear lighting: decoded
+    float3 baseColor = LinColor(blendDiffuseMaps(landVertexColor, offsetUV, odx, ody, texLayers, BaseMap, wts, hStat, wantWetDetail, surfaceHeight));	// UNOFFICIAL linear lighting: decoded
 #endif
 #if TERRAIN_MACRO
     baseColor = MacroVary(baseColor, camPos);	// 2026-11-04 macro variation (Includes/TerrainMacro.hlsl)
@@ -968,24 +973,8 @@ PS_OUTPUT main(PS_INPUT pin) {
     po.capturedNormal = CapturedNormalOut(pin.nrmO.xyz, camPos);
     #ifdef TERRAIN_WET_DEFERRED
     [branch] if (TESR_WetnessFlags.x > 0.5f) {
-        float wetH = surfaceHeight;
-        #if WETNESS_EFFECTS >= 2
-        [branch] if (TESR_PuddleData.x > 0.001f && TESR_PuddleData.w > 0.5f) {
-            float detail = 0.0f;
-            float wetW = 0.0f;
-            [unroll] for (int wa = 0; wa < texLayers; wa++) {
-                [branch] if (abs(wts[wa]) >= 0.005f || TESR_TerrainParallaxIso.y < 0.5f) {
-                    float4 here = tex2Dgrad(BaseMap[wa], offsetUV, odx, ody);
-                    float4 mean = tex2Dlod(BaseMap[wa], float4(offsetUV, 0.0f, 14.0f));
-                    const float3 lumW = float3(0.3f, 0.59f, 0.11f);
-                    detail += wts[wa] * (hStat[wa] > 0.0f ? here.a - mean.a : 0.6f * (dot(here.rgb, lumW) - dot(mean.rgb, lumW)));
-                    wetW += wts[wa];
-                }
-            }
-            wetH = saturate(0.5f + (wetW > 0.0f ? detail / wetW : 0.0f));
-        }
-        #endif
-        po.capturedPad2.r += 0.99f * saturate(wetH) - GBV2_SPEC_BIT;
+        // P3-09: surfaceHeight already carries wetDetailH when puddles are active (zero redundant tex2Dgrad fetches).
+        po.capturedPad2.r += 0.99f * saturate(surfaceHeight) - GBV2_SPEC_BIT;
     }
     #endif
     #if defined(NVR_LIGHT_DEFERRED) && CAPTURED_NORMALS_ON >= 4
