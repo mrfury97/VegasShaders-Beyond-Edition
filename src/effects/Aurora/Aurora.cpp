@@ -371,6 +371,13 @@ void AuroraEffect::UpdateConstants() {
 	Constants.BottomColor = D3DXVECTOR4(pal.bot.x, pal.bot.y, pal.bot.z, pal.botWidth);
 	Constants.MidColor    = D3DXVECTOR4(pal.mid.x, pal.mid.y, pal.mid.z, pal.curtainSharp);
 	Constants.TopColor    = D3DXVECTOR4(pal.top.x, pal.top.y, pal.top.z, pal.ribbonSharp);
+	if ((bufWidth == 0 || bufHeight == 0) && Textures.BufferTexture) {
+		D3DSURFACE_DESC bd = {};
+		if (SUCCEEDED(Textures.BufferTexture->GetLevelDesc(0, &bd)) && bd.Width > 0 && bd.Height > 0) {
+			bufWidth = bd.Width;
+			bufHeight = bd.Height;
+		}
+	}
 	Constants.Jitter      = D3DXVECTOR4(
 		bufWidth  > 0 ? 1.0f / (float)bufWidth  : 1.0f / 960.0f,
 		bufHeight > 0 ? 1.0f / (float)bufHeight : 1.0f / 540.0f,

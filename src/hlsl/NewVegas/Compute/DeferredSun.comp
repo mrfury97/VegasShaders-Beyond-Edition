@@ -1453,7 +1453,7 @@ void main() {
         wantsSun = (dot(N, effSunDir) > -0.02) || (needsNwSun && dot(Nw, effSunDir) > 0.0) || hasBacklitSss || (filmGloss > 0.001) || hasVmFlake || IsDebugView();
     }
 
-    float shadow = 1.0;
+    float shadow = (wantsSun || IsDebugView()) ? 1.0 : 0.0;
     if (wantsSun) {
         if (cb.dsCtrl.z > 0.5) {
             const bool playerClothPx = (abs(model - 3.0) < 0.5) && HasFlag(kFlagCharShadowMap) &&

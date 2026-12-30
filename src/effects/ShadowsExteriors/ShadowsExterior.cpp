@@ -947,6 +947,12 @@ void ShadowsExteriorEffect::OnDeviceLost() {
 		ReleaseCubeMap(i, false);
 		ReleaseCubeMap(i, true);
 	}
+	// Release slots 0..ShadowCubeMapsScreen-1 explicitly (ReleaseCubeMap keeps them during normal runtime).
+	for (int slot = 0; slot < ShadowCubeMapsScreen; slot++) {
+		for (int face = 0; face < 6; face++) drop(Textures.ShadowCubeMapSurface[slot][face]);
+		drop(Textures.ShadowCubeMapTexture[slot]);
+	}
+	CubeGeneration++;
 	drop(CharacterMapSurface);
 	drop(CharacterMapTexture);
 	drop(CharacterMapDepthSurface);
@@ -974,8 +980,21 @@ void ShadowsExteriorEffect::OnDeviceReset() {
 	if (!ShadowMapOrthoDepthSurface)
 		TheRenderManager->device->CreateDepthStencilSurface(orthoSize, orthoSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &ShadowMapOrthoDepthSurface, NULL);
 	const ULONG cubeSize = Settings.Interiors.ShadowCubeMapSize;
+	// Recreate screen cube maps 0..ShadowCubeMapsScreen-1 and size depth surface to max(cubeSize, NearCubeSize, SpotMapSize).
+	for (int slot = 0; slot < ShadowCubeMapsScreen; slot++) {
+		if (Textures.ShadowCubeMapTexture[slot]) continue;
+		if (SUCCEEDED(TheRenderManager->device->CreateCubeTexture(CubeSizeFor(slot), 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT,
+			&Textures.ShadowCubeMapTexture[slot], NULL)) && Textures.ShadowCubeMapTexture[slot]) {
+			for (int face = 0; face < 6; face++) {
+				Textures.ShadowCubeMapTexture[slot]->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 0, &Textures.ShadowCubeMapSurface[slot][face]);
+			}
+		} else {
+			Textures.ShadowCubeMapTexture[slot] = nullptr;
+		}
+	}
+	const UINT cubeDepthSize = (std::max)((std::max)((UINT)cubeSize, NearCubeSize), SpotMapSize);
 	if (!Textures.ShadowCubeMapDepthSurface)
-		TheRenderManager->device->CreateDepthStencilSurface(cubeSize, cubeSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &Textures.ShadowCubeMapDepthSurface, NULL);
+		TheRenderManager->device->CreateDepthStencilSurface(cubeDepthSize, cubeDepthSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, false, &Textures.ShadowCubeMapDepthSurface, NULL);
 }
 
 void ShadowsExteriorEffect::RegisterTextures() {

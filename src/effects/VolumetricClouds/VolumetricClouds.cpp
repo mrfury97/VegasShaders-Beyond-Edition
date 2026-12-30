@@ -601,19 +601,21 @@ void VolumetricCloudsEffect::ProbeLayer(IDirect3DDevice9* Device) {
 	Constants.Motion.z = job.lod;
 	if (Effect) {
 		// Invoke technique 5 (LayerProbe) directly instead of RenderEffectToRT to avoid a spurious [D3-FALLBACK] warning.
-		Device->SetRenderTarget(0, Textures.ProbeSurface);
-		Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
-		Device->SetFVF(FrameFVF);
-		Effect->SetTechnique(Effect->GetTechnique(5));
-		SetCT();
-		UINT passes = 0;
-		if (SUCCEEDED(Effect->Begin(&passes, 0))) {
-			for (UINT p = 0; p < passes; p++) {
-				Effect->BeginPass(p);
-				Device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
-				Effect->EndPass();
+		if (D3DXHANDLE tech = Effect->GetTechnique(5)) {
+			Device->SetRenderTarget(0, Textures.ProbeSurface);
+			Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
+			Device->SetFVF(FrameFVF);
+			Effect->SetTechnique(tech);
+			SetCT();
+			UINT passes = 0;
+			if (SUCCEEDED(Effect->Begin(&passes, 0))) {
+				for (UINT p = 0; p < passes; p++) {
+					Effect->BeginPass(p);
+					Device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+					Effect->EndPass();
+				}
+				Effect->End();
 			}
-			Effect->End();
 		}
 	}
 	Device->SetTexture(14, nullptr);
