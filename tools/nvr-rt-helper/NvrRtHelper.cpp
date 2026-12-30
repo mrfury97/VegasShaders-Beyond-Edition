@@ -1697,7 +1697,7 @@ namespace {
 		for (const char* p = raw; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
 		std::string name;
 		for (const char* p = base; *p; p++) name.push_back((*p >= 'A' && *p <= 'Z') ? (char)(*p + 32) : *p);
-		const bool uses = name.rfind("rtpathtrace", 0) == 0 || name.rfind("rtemissivebuild", 0) == 0;
+		const bool uses = name.rfind("rtpathtrace", 0) == 0 || name.rfind("rtemissivebuild", 0) == 0 || name.rfind("rtemissivetree", 0) == 0;
 		h.shaderUsesScratch[shader] = uses ? 1 : 0;
 		return uses;
 	}

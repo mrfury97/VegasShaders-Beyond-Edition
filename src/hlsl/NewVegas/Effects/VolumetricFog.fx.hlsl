@@ -579,15 +579,13 @@ float getSky(float2 uvV, bool interior = false) {
 	if (interior) scene = InteriorStoredColor(uvV);
 	float4 colV = linearize(scene);
 
-	float dstV = 0.5 * TESR_ReciprocalResolution.xy;
-	dstV *= 1;
-
-	float3 coefV = float3(float2(1, -1) * dstV, 0.9961);
-	float dpt = readDepthLod(uvV) / farZ >= coefV.z;
-	float depth1 = readDepthLod(uvV + coefV.xx) / farZ >= coefV.z;
-	float depth2 = readDepthLod(uvV + coefV.xy) / farZ >= coefV.z;
-	float depth3 = readDepthLod(uvV + coefV.yx) / farZ >= coefV.z;
-	float depth4 = readDepthLod(uvV + coefV.yy) / farZ >= coefV.z;
+	float2 dstV = 0.5 * TESR_ReciprocalResolution.xy;
+	float skyD = 0.9961;
+	float dpt = readDepthLod(uvV) / farZ >= skyD;
+	float depth1 = readDepthLod(uvV + float2(dstV.x, dstV.y)) / farZ >= skyD;
+	float depth2 = readDepthLod(uvV + float2(dstV.x, -dstV.y)) / farZ >= skyD;
+	float depth3 = readDepthLod(uvV + float2(-dstV.x, dstV.y)) / farZ >= skyD;
+	float depth4 = readDepthLod(uvV + float2(-dstV.x, -dstV.y)) / farZ >= skyD;
 
 	float totV = (dpt || depth1 || depth2 || depth3 || depth4) * luma(colV); // we scale the result with the point luma since sky tends to be brighter
 

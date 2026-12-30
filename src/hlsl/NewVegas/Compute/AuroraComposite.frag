@@ -7,18 +7,21 @@
 layout(set = 1, binding = 0) uniform texture2D t_rendered; // TESR_RenderedBuffer (POINT, CLAMP)
 layout(set = 1, binding = 1) uniform texture2D t_depth;    // TESR_DepthBuffer (POINT, CLAMP)
 layout(set = 1, binding = 2) uniform texture2D t_aurora;   // TESR_AuroraBuffer (LINEAR, CLAMP)
+layout(set = 1, binding = 3) uniform texture2D t_skycov;   // TESR_SkyCoverage (POINT, CLAMP; depth when MSAA is off)
 
 layout(set = 2, binding = 0, std140) uniform Constants {
     mat4 viewTransform;
     mat4 projectionTransform;
     vec4 params0;
     vec4 params1;
-    vec4 params2;
+    vec4 params2;               // w: farZ
     vec4 bottomColor;
     vec4 midColor;
     vec4 topColor;
     vec4 renderScale;
     vec4 jitter;
+    vec4 reciprocalResolution;
+    vec4 gameMultisample;
 } cb;
 
 layout(push_constant) uniform Push {
@@ -33,6 +36,11 @@ layout(location = 0) out vec4 o_color;
 
 #define POINT_LOD(t, coord)  textureLod(sampler2D(t, NVR_SAMPLER(pc.pointIndex)), (coord), 0.0)
 #define LINEAR_LOD(t, coord) textureLod(sampler2D(t, NVR_SAMPLER(pc.linearIndex)), (coord), 0.0)
+#define farZ (max(cb.params2.w, 1.0))
+
+float readDepthLod(vec2 coord) { return POINT_LOD(t_depth, coord).x * farZ; }
+
+#include "MsaaSkyEdge.glsl"
 
 vec3 SampleAuroraSmooth(vec2 at) {
     vec2 tx = cb.jitter.xy * 0.75;
@@ -49,7 +57,21 @@ void main() {
     vec2 ruv = uv * scale;
     vec4 color = POINT_LOD(t_rendered, ruv);
     float depth = POINT_LOD(t_depth, ruv).x;
-    if (depth < 0.996) {
+    bool sky = depth >= 0.996;
+    if (MsaaEdgeFixOn()) {
+        float share = MsaaSkyCoverage(ruv);
+        if (share > MsaaNoSky && share < MsaaAllSky) {
+            vec3 aurora = max(SampleAuroraSmooth(uv), vec3(0.0));
+            vec3 behind = MsaaSkyBehind(ruv, color.rgb);
+            vec3 skyBefore = delinearize(max(behind, vec3(0.0)));
+            vec3 skyAfter = delinearize(safeHdr3(behind + aurora));
+            vec3 c = max(color.rgb, vec3(0.0));
+            o_color = vec4(c - min(share * skyBefore, c) + share * skyAfter, color.a);
+            return;
+        }
+        sky = share >= MsaaAllSky;
+    }
+    if (!sky) {
         o_color = color;
         return;
     }

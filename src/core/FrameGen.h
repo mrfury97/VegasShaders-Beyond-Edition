@@ -170,12 +170,14 @@ namespace FrameGen {
 		}
 
 		inline void SyncOverlayState(bool active, bool overlayMode, UInt32 packedPm) {
-			// Single-swapchain Vulkan ICD proxy needs zero overlay HWND (presents directly on FalloutNV.exe's own swapchain!).
-			const bool wantHost = false;
-			if (sHostOverlayHwnd && IsWindow(sHostOverlayHwnd) && IsWindowVisible(sHostOverlayHwnd)) {
+			// Single-swapchain Vulkan ICD proxy needs zero overlay HWND; when falling back to the 64-bit DXGI overlay
+			// (e.g., live-toggled FG or FSR+FG without ICD hook), provide a FalloutNV.exe-owned HWND for Win11 G-SYNC.
+			const bool wantHost = !NvrVkSwapProxy::IsActive() && active && overlayMode;
+			HWND hostHwnd = wantHost ? EnsureHostOverlayHwnd() : nullptr;
+			if (!wantHost && sHostOverlayHwnd && IsWindow(sHostOverlayHwnd) && IsWindowVisible(sHostOverlayHwnd)) {
 				ShowWindow(sHostOverlayHwnd, SW_HIDE);
 			}
-			Upscaler::SetFrameGenOverlayState(sGameHwnd, active, overlayMode, packedPm, nullptr);
+			Upscaler::SetFrameGenOverlayState(sGameHwnd, active, overlayMode, packedPm, hostHwnd);
 		}
 
 		inline void ReleaseResources() {

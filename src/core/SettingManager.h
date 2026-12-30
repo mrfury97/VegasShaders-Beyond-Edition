@@ -347,7 +347,8 @@ public:
 	void					SaveSettingsTo(const char* path);
 	int						GetSettingI(const char* section, const char* key);
 	float					GetSettingF(const char* section, const char* key);
-	char*					GetSettingS(const char* section, const char* key, char* out);	// out: at least 80 bytes
+	char*					GetSettingS(const char* section, const char* key, char* out);	// out: at least 80 bytes (truncates >79 chars for legacy callers)
+	std::string				GetSettingStr(const char* section, const char* key);	// full untruncated string (uses LongValue when present)
 	bool					GetSettingRange(const char* section, const char* key, float& outMin, float& outMax);
 	float					GetSettingTransition(const char* section, const char* key, bool isExterior, float dayFactor);	// .Interiors, or .Night -> .Main
 	void					SetSetting(const char* section, const char* key, float value);

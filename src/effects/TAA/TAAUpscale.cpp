@@ -368,6 +368,15 @@ bool TAAEffect::WorldDrawnSmall(UINT& renderWidth, UINT& renderHeight, D3DXVECTO
 	return true;
 }
 
+bool TAAEffect::LastDrawnRenderSize(UInt32 frameNumber, UINT& renderWidth, UINT& renderHeight) {
+	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
+	if (!taa || frameNumber == 0 || taa->Up.LastGuardFrame != frameNumber) return false;
+	if (!taa->Up.LastGuardRenderW || !taa->Up.LastGuardRenderH) return false;
+	renderWidth = taa->Up.LastGuardRenderW;
+	renderHeight = taa->Up.LastGuardRenderH;
+	return true;
+}
+
 bool TAAEffect::SceneRenderRect(bool firstPerson, UINT targetW, UINT targetH, UINT& renderWidth, UINT& renderHeight) {
 	TAAEffect* taa = TheShaderManager ? TheShaderManager->Effects.TAA : nullptr;
 	const bool active = taa && (firstPerson ? taa->Up.Deferred : (taa->Up.Active || taa->Up.Deferred)) &&

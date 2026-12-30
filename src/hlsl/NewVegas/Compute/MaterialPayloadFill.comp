@@ -30,14 +30,16 @@ void main() {
         const vec4 cur = imageLoad(i_payload, px);
         if (!HasMaterialPayload(cur)) return;
         const vec4 film = texelFetch(t_wetFilm, px, 0);
-        if (film.g <= 0.001) return;
+        // DeferredWetness packs floor(murk*8+0.5) + 0.99*gloss in .r and roughness in .g.
+        const float filmGloss = clamp((film.r - floor(film.r)) / 0.99, 0.0, 1.0);
+        if (filmGloss <= 0.001) return;
         float metal, oldRough, rmaosAO, f0;
         DecodeMaterialPayload(cur, metal, oldRough, rmaosAO, f0);
         const vec4 mat4v = texelFetch(t_material, px, 0);
         const float rough = (mat4v.b >= 0.0 && mat4v.b <= 1.0)
             ? mat4v.b
             : ((mat4v.b <= -1.99 && mat4v.b >= -3.01) ? (-2.0 - mat4v.b) : oldRough);
-        const float wetShare = smoothstep(0.0, 0.25, film.g);
+        const float wetShare = smoothstep(0.0, 0.25, filmGloss);
         const float newF0 = mix(f0, 0.02, wetShare);
         imageStore(i_payload, px, EncodeMaterialPayload(metal, rough, rmaosAO, newF0));
         return;

@@ -553,10 +553,12 @@ bool DepthOfFieldEffect::RenderModernPbr(IDirect3DDevice9* Device, IDirect3DSurf
 	const float focusAlpha = 1.0f - expf(-dt / (std::max)(Modern.FocusSpeed, 0.01f));
 	const float vmNearZ = TheShaderManager->Effects.CombineDepth ? TheShaderManager->Effects.CombineDepth->Constants.viewNearZ : 1.0f;
 
-	// Raw DepthTexture / DepthTextureViewModel occupy the top-left sub-rect when RenderScale < 1.0 ran before upscale.
+	// Raw DepthTextureViewModel and ObjectMotion::Texture occupy the top-left sub-rect when RenderScale < 1.0 ran before upscale.
+	// Note: TAAEffect::WorldDrawnSmall() checks Up.Active which is false post-tonemap; fall back to LastDrawnRenderSize().
 	float rawScaleX = 1.0f, rawScaleY = 1.0f;
 	UINT rw = 0, rh = 0; D3DXVECTOR2 dummyJitter(0.0f, 0.0f);
-	if (TAAEffect::WorldDrawnSmall(rw, rh, dummyJitter) && rw > 0 && rh > 0 && (rw < TheRenderManager->width || rh < TheRenderManager->height)) {
+	if ((TAAEffect::WorldDrawnSmall(rw, rh, dummyJitter) || TAAEffect::LastDrawnRenderSize(nowFrame, rw, rh)) &&
+		rw > 0 && rh > 0 && (rw < TheRenderManager->width || rh < TheRenderManager->height)) {
 		rawScaleX = (float)rw / fullW;
 		rawScaleY = (float)rh / fullH;
 	}

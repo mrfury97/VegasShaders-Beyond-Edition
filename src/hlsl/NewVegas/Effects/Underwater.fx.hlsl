@@ -106,7 +106,7 @@ float4 waveSample(float2 uv) {
 // Caustic intensity at a world position, found by projecting the point up to the surface
 // along the sun direction and sampling two drifting layers there.
 float causticAt(float3 p){
-	float dz = TESR_WaterSettings.z - p.z;
+	float dz = TESR_WaterSettings.x - p.z;
 	float sunZ = abs(TESR_SunDirection.z) > 1.0e-4f ? TESR_SunDirection.z : (TESR_SunDirection.z >= 0.0f ? 1.0e-4f : -1.0e-4f);
 	p += (dz / sunZ) * TESR_SunDirection.xyz;
 
@@ -174,7 +174,8 @@ float4 Water( VSOUT IN ) : COLOR0 {
 	float falloffK = 0.00225; // tie to darkness setting?
 	float vz = vdir.z;
 	float expTerm = abs(vz) > 1.0e-4f ? (1.0f - exp(-fogD * vz * falloffK)) / vz : (fogD * falloffK);
-	float fogAmt = saturate((dens/falloffK) * exp(-TESR_CameraPosition.z*falloffK) * expTerm);
+	float submergeDepth = max(TESR_WaterSettings.x - TESR_CameraPosition.z, 0.0f);
+	float fogAmt = saturate((dens/falloffK) * exp(-submergeDepth*falloffK) * expTerm);
 
 	float3 deepCol = linearize(TESR_WaterDeepColor).rgb;
 	float3 shallowCol = linearize(TESR_WaterShallowColor).rgb;

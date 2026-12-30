@@ -82,9 +82,8 @@ public:
 	// UNOFFICIAL 2026-11-07 (ptaaa-fog) the grid's / march's reach this frame (Data.w: the day and night MaxDistance by the time of day), for
 	// the RT fog visibility's trace at the RT point of the frame (before this effect's UpdateConstants may have run)
 	float	GridDistance() const;
-	// UNOFFICIAL 2026-10-27 RenderScale v2: not the grid in a rect frame (its 8 x 8 slice atlas is screen-shaped, so the rect viewport
-	// would cut it); the march runs instead.
-	UINT	CompositeTechnique() const { return Settings.Froxels && Textures.GridSurface && !RenderRect::Active() ? 8 : 0; }
+	// RenderRect is suspended during grid builds so the 8 x 8 slice atlas stays full-target while composites read it in screen space.
+	UINT	CompositeTechnique() const { return Settings.Froxels && Textures.GridSurface ? 8 : 0; }
 	// UNOFFICIAL 2026-10-25 (NVR DXVK): every technique as src\hlsl\NewVegas\Compute\VolumetricLight<Technique>.frag
 	// (EffectRecord::ExtRender): the half-resolution and grid passes into the effect's own buffers (ExtDrawTo), the two
 	// composites through the frame chain. The constants go to one uniform buffer (four shadow matrices do not fit push data).

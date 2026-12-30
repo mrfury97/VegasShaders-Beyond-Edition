@@ -43,11 +43,19 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    // HalfMaskVS: the half-resolution pixel reads the full-resolution texel at its top-left
+    // HalfMaskVS: the half-resolution pixel reads the full-resolution texel at its top-left.
+    // Full-res passes (modes 0/1) derive coordinates from gl_FragCoord so scissored LampMaskScissor sub-rect draws match full-screen UVs.
     vec2 minUV = 0.5 * cb.reciprocalResolution.xy;
     vec2 maxUV = max(cb.renderScale.xy - minUV, minUV);
-    vec2 screenUV = uv + (SHADOW_MODE == 2u ? 0.5 * cb.reciprocalResolution.xy * cb.renderScale.zw : vec2(0.0));
-    vec2 ruv = clamp(uv * cb.renderScale.xy + (SHADOW_MODE == 2u ? 0.5 * cb.reciprocalResolution.xy : vec2(0.0)), minUV, maxUV);
+    vec2 screenUV, ruv;
+    if (SHADOW_MODE == 2u) {
+        screenUV = uv + 0.5 * cb.reciprocalResolution.xy * cb.renderScale.zw;
+        ruv = clamp(uv * cb.renderScale.xy + 0.5 * cb.reciprocalResolution.xy, minUV, maxUV);
+    } else {
+        vec2 fullUV = gl_FragCoord.xy * cb.reciprocalResolution.xy;
+        screenUV = fullUV * cb.renderScale.zw;
+        ruv = clamp(fullUV, minUV, maxUV);
+    }
     bool batch = SHADOW_MODE == 1u;
 
     float depth = readDepthAt(t_depth, LINEAR_CLAMP, ruv);

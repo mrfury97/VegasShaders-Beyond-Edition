@@ -4825,10 +4825,10 @@ namespace BloodFluid {
 	}
 
 	// Stage 4 (Pre-Tonemap Post-FSR HDR for world 3D jets/gibs/splashes + Post-DoF LDR for lens droplets)
-	inline void ApplyJets(IDirect3DDevice9* d, IDirect3DSurface9* targetSurf, IDirect3DBaseTexture9* combinedDepthTex, bool isPostTonemap = true) {
+	inline void ApplyJets(IDirect3DDevice9* d, IDirect3DSurface9* targetSurf, IDirect3DBaseTexture9* combinedDepthTex, bool isPostTonemap = true, bool allowLens = true) {
 		if (!PendingJets.valid) return;
 		const bool hasWorld3D = !PendingJets.geysers.empty() || !PendingJets.bursts.empty() || !PendingJets.gibChunks.empty() || !PendingJets.microSplashes.empty();
-		const bool hasLens = !PendingJets.lensDrops.empty();
+		const bool hasLens = allowLens && !PendingJets.lensDrops.empty();
 		int stageMode = 0;
 		if (!isPostTonemap) {
 			if (!hasWorld3D) return;

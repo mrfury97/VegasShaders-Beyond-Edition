@@ -56,7 +56,8 @@ void main() {
     float falloff = 0.00225;
     float vz = eyeDirection.z;
     float expTerm = abs(vz) > 1.0e-4 ? (1.0 - exp(-fogDepth * vz * falloff)) / vz : (fogDepth * falloff);
-    float fogAmount = clamp((density / falloff) * exp(-cb.cameraPosition.z * falloff) * expTerm, 0.0, 1.0);
+    float submergeDepth = max(cb.waterSettings.x - cb.cameraPosition.z, 0.0);
+    float fogAmount = clamp((density / falloff) * exp(-submergeDepth * falloff) * expTerm, 0.0, 1.0);
 
     vec3 waterDeepColor = linearize(cb.waterDeepColor).rgb;
     vec3 waterShallowColor = linearize(cb.waterShallowColor).rgb;

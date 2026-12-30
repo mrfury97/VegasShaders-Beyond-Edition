@@ -599,7 +599,23 @@ void VolumetricCloudsEffect::ProbeLayer(IDirect3DDevice9* Device) {
 		{D3DSAMP_MAGFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MINFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MIPFILTER, D3DTEXF_LINEAR} };
 	for (const auto& state : states) TheRenderManager->SetSamplerState(14, (D3DSAMPLERSTATETYPE)state[0], state[1]);
 	Constants.Motion.z = job.lod;
-	TheShaderManager->RenderEffectToRT(Textures.ProbeSurface, this, false, 5);
+	if (Effect) {
+		// Invoke technique 5 (LayerProbe) directly instead of RenderEffectToRT to avoid a spurious [D3-FALLBACK] warning.
+		Device->SetRenderTarget(0, Textures.ProbeSurface);
+		Device->SetStreamSource(0, TheShaderManager->FrameVertex, 0, 5 * sizeof(float));
+		Device->SetFVF(FrameFVF);
+		Effect->SetTechnique(Effect->GetTechnique(5));
+		SetCT();
+		UINT passes = 0;
+		if (SUCCEEDED(Effect->Begin(&passes, 0))) {
+			for (UINT p = 0; p < passes; p++) {
+				Effect->BeginPass(p);
+				Device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+				Effect->EndPass();
+			}
+			Effect->End();
+		}
+	}
 	Device->SetTexture(14, nullptr);
 	TheRenderManager->renderState->NoteDeviceTexture(14, nullptr);
 	D3DLOCKED_RECT locked;

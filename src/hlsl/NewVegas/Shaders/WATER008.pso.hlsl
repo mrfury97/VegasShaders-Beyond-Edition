@@ -83,10 +83,9 @@ PS_OUTPUT main(PS_INPUT pa, float2 pixel_pos : VPOS) {
     float4 refraction_pos = reflection_pos;
     refraction_pos.y = refraction_pos.w - reflection_pos.y;
     float3 refracted_depth = tex2Dlod(DepthMap, float4(waterDepthUV(refraction_pos, TESR_WaterJitter), 0.0f, 0.0f)).rgb * interior_depth_modifier;
-    if (refracted_depth.x < 0.002f) {
-        refraction_pos = screen_pos;
-        refracted_depth = unbent_depth * interior_depth_modifier;
-    }
+    float ref_valid = smoothstep(0.002f, 0.03f, refracted_depth.x);
+    refraction_pos = lerp(screen_pos, refraction_pos, ref_valid);
+    refracted_depth = lerp(unbent_depth * interior_depth_modifier, refracted_depth, ref_valid);
 
     float4 ref_proj = refractionLookup(refraction_pos, TESR_RenderScale, TESR_ReciprocalResolution);
     float4 pix = linearize(tex2Dlod(RefractionMap, float4(ref_proj.xy / max(ref_proj.w, 1.0e-4f), 0.0f, 0.0f)));

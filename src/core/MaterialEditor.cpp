@@ -3226,27 +3226,24 @@ void DrawPaintModeOverlay() {
 		return;
 	}
 
-	DWORD fgPid = 0;
-	if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &fgPid);
-	const bool appFocused = (fgPid == GetCurrentProcessId());
-	const bool keyV = appFocused && ((GetAsyncKeyState('V') & 0x8000) != 0);
-	const bool keyZ = appFocused && ((GetAsyncKeyState('Z') & 0x8000) != 0);
-	const bool keyEsc = appFocused && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
-	const bool ctrlHeld = appFocused && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
-	const bool altHeld = appFocused && ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+	const bool keyV = ImGui::IsKeyPressed(ImGuiKey_V, false);
+	const bool keyZ = ImGui::IsKeyPressed(ImGuiKey_Z, false);
+	const bool keyEsc = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+	const bool ctrlHeld = io.KeyCtrl || ImGui::IsKeyDown(ImGuiKey_LeftCtrl) || ImGui::IsKeyDown(ImGuiKey_RightCtrl);
+	const bool altHeld = io.KeyAlt || ImGui::IsKeyDown(ImGuiKey_LeftAlt) || ImGui::IsKeyDown(ImGuiKey_RightAlt);
 	const bool popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 
-	if (!keepOpen || (keyEsc && !S.prevKeyEsc && !io.WantTextInput && !popupOpen)) {
+	if (!keepOpen || (keyEsc && !io.WantTextInput && !popupOpen)) {
 		S.prevKeyEsc = keyEsc;
 		ExitPaintMode();
 		return;
 	}
 	if (!io.WantTextInput && !popupOpen) {
-		if (keyV && !S.prevKeyV) {
+		if (keyV) {
 			SetMaterialDebugView(!IsMaterialDebugViewOn());
 			S.paintRestoresDebugView = false;
 		}
-		if (ctrlHeld && keyZ && !S.prevKeyZ) {
+		if (ctrlHeld && keyZ) {
 			UndoLastPaintStroke();
 		}
 	}
@@ -3365,7 +3362,7 @@ void DrawOverlayAndFloating() {
 		UpdateHoverInspector(false);
 		DrawHoverInspectorCard(dl, io);
 
-		if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
 			S.picking = false;
 			S.menuHiddenForPick = false;
 			S.hover.valid = false;

@@ -68,7 +68,7 @@ vec3 getWorldNormal(vec2 uv, texture2D normals, uint samplerIndex) {
 
 // Underwater.fx.hlsl getCaustics: TESR_CausticsSampler (ANISOTROPIC, WRAP)
 float getCaustics(vec3 pos, texture2D caustics, uint samplerIndex) {
-    float depth = cb.waterSettings.z - pos.z;
+    float depth = cb.waterSettings.x - pos.z;
     float sunZ = abs(cb.sunDirection.z) > 1.0e-4 ? cb.sunDirection.z : (cb.sunDirection.z >= 0.0 ? 1.0e-4 : -1.0e-4);
     pos += (depth / sunZ) * cb.sunDirection.xyz; // we go to the surface in the direction of the sun to sample
 

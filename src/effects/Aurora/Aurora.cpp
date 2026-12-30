@@ -113,8 +113,10 @@ namespace {
 		D3DXVECTOR4	topColor;
 		D3DXVECTOR4	renderScale;
 		D3DXVECTOR4	jitter;
+		D3DXVECTOR4	reciprocalResolution;
+		D3DXVECTOR4	gameMultisample;
 	};
-	static_assert(sizeof(AuroraUniforms) == 2 * 64 + 8 * 16, "AuroraUniforms layout must match AuroraMarch.frag");
+	static_assert(sizeof(AuroraUniforms) == 2 * 64 + 10 * 16, "AuroraUniforms layout must match AuroraMarch.frag");
 
 	// Push block matching AuroraMarch.frag / AuroraComposite.frag.
 	struct AuroraPush {
@@ -401,6 +403,7 @@ bool AuroraEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Render
 	u.params0             = Constants.Params0;
 	u.params1             = Constants.Params1;
 	u.params2             = Constants.Params2;
+	u.params2.w           = TheRenderManager->CameraData.y;
 	u.bottomColor         = Constants.BottomColor;
 	u.midColor            = Constants.MidColor;
 	u.topColor            = Constants.TopColor;
@@ -408,6 +411,13 @@ bool AuroraEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Render
 	const float sy = RenderRect::Active() ? RenderRect::ScaleY : 1.0f;
 	u.renderScale         = D3DXVECTOR4(sx, sy, 1.0f / sx, 1.0f / sy);
 	u.jitter              = Constants.Jitter;
+	u.reciprocalResolution = D3DXVECTOR4(
+		TheRenderManager->width > 0 ? 1.0f / (float)TheRenderManager->width : 0.0f,
+		TheRenderManager->height > 0 ? 1.0f / (float)TheRenderManager->height : 0.0f,
+		(float)TheRenderManager->width, (float)TheRenderManager->height);
+	auto gmsIt = TheShaderManager->FindConstant("TESR_GameMultisample");
+	u.gameMultisample = (gmsIt != TheShaderManager->ConstantsTable.end() && gmsIt->second)
+		? *gmsIt->second : D3DXVECTOR4(1.0f, 0.0f, 0.0f, 0.0f);
 
 	ID3D9NvrExtBuffer* ubo = ExtUniforms(extUniforms, &u, sizeof(u));
 	if (!ubo) return false;
@@ -437,25 +447,29 @@ bool AuroraEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* Render
 	// Technique 0: Full-res sky composite fallback
 	IDirect3DBaseTexture9* depthTex = NamedTexture("TESR_DepthBuffer");
 	if (!TheTextureManager->RenderedTexture || !depthTex || !Textures.BufferTexture) return false;
+	IDirect3DBaseTexture9* skyCoverage = NamedTexture("TESR_SkyCoverage");
+	if (!skyCoverage) skyCoverage = depthTex;
 	if (!extComposite.Tried) {
 		extComposite.Tried = true;
-		NVR_EXT_BINDING_DESC bindings[6] = {};
+		NVR_EXT_BINDING_DESC bindings[7] = {};
 		bindings[0] = { 1, 0, NVR_EXT_BIND_SAMPLED_IMAGE,  0, NVR_EXT_VIEW_2D, FALSE, 0 };
 		bindings[1] = { 1, 1, NVR_EXT_BIND_SAMPLED_IMAGE,  1, NVR_EXT_VIEW_2D, FALSE, 0 };
 		bindings[2] = { 1, 2, NVR_EXT_BIND_SAMPLED_IMAGE,  2, NVR_EXT_VIEW_2D, FALSE, 0 };
-		bindings[3] = { 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 };
-		bindings[4].Type = NVR_EXT_BIND_SAMPLER; bindings[4].Slot = 0; bindings[4].PushOffset = 0;
-		bindings[5].Type = NVR_EXT_BIND_SAMPLER; bindings[5].Slot = 1; bindings[5].PushOffset = 4;
+		bindings[3] = { 1, 3, NVR_EXT_BIND_SAMPLED_IMAGE,  3, NVR_EXT_VIEW_2D, FALSE, 0 };
+		bindings[4] = { 2, 0, NVR_EXT_BIND_UNIFORM_BUFFER, 0, NVR_EXT_VIEW_2D, FALSE, 0 };
+		bindings[5].Type = NVR_EXT_BIND_SAMPLER; bindings[5].Slot = 0; bindings[5].PushOffset = 0;
+		bindings[6].Type = NVR_EXT_BIND_SAMPLER; bindings[6].Slot = 1; bindings[6].PushOffset = 4;
 		extComposite.Pipeline = DxvkCompute::CreateGraphicsPipeline("AuroraComposite", bindings, _countof(bindings), sizeof(AuroraPush), true);
 	}
 	if (!extComposite.Pipeline) return false;
-	NVR_EXT_RESOURCE_BINDING res[6] = {};
+	NVR_EXT_RESOURCE_BINDING res[7] = {};
 	res[0].Slot = 0; res[0].Type = NVR_EXT_BIND_SAMPLED_IMAGE;  res[0].pResource = TheTextureManager->RenderedTexture;
 	res[1].Slot = 1; res[1].Type = NVR_EXT_BIND_SAMPLED_IMAGE;  res[1].pResource = depthTex;
 	res[2].Slot = 2; res[2].Type = NVR_EXT_BIND_SAMPLED_IMAGE;  res[2].pResource = Textures.BufferTexture;
-	res[3].Slot = 0; res[3].Type = NVR_EXT_BIND_UNIFORM_BUFFER; res[3].pResource = ubo;
-	res[4].Slot = 0; res[4].Type = NVR_EXT_BIND_SAMPLER;        res[4].pResource = ptSampler;
-	res[5].Slot = 1; res[5].Type = NVR_EXT_BIND_SAMPLER;        res[5].pResource = linSampler;
+	res[3].Slot = 3; res[3].Type = NVR_EXT_BIND_SAMPLED_IMAGE;  res[3].pResource = skyCoverage;
+	res[4].Slot = 0; res[4].Type = NVR_EXT_BIND_UNIFORM_BUFFER; res[4].pResource = ubo;
+	res[5].Slot = 0; res[5].Type = NVR_EXT_BIND_SAMPLER;        res[5].pResource = ptSampler;
+	res[6].Slot = 1; res[6].Type = NVR_EXT_BIND_SAMPLER;        res[6].pResource = linSampler;
 	return ExtFullScreen(Device, RenderTarget, RenderedSurface, SourceBuffer, extComposite.Pipeline, res, _countof(res), &push, sizeof(push), true);
 }
 

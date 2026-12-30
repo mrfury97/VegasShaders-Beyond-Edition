@@ -198,13 +198,20 @@ void VolumetricLightEffect::RenderBuffers(IDirect3DDevice9* Device) {
 				{D3DSAMP_MAGFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MINFILTER, D3DTEXF_LINEAR}, {D3DSAMP_MIPFILTER, D3DTEXF_LINEAR} };
 			for (const auto& s : states) TheRenderManager->SetSamplerState(9, (D3DSAMPLERSTATETYPE)s[0], s[1]);
 		}
-		gridPass(Textures.GridSurface, 5);
-		if (bindNoise) {
-			Device->SetTexture(9, nullptr);
-			TheRenderManager->renderState->NoteDeviceTexture(9, nullptr);
+		{
+			// Suspend RenderRect for the 8x8 froxel atlas passes so D3D9 fallback never clips the atlas viewport under RenderScale < 1.0.
+			RenderRect::Suspend suspendRect;
+			const D3DXVECTOR4 savedScale = TAAEffect::RenderScaleConstant;
+			TAAEffect::RenderScaleConstant = D3DXVECTOR4(1.0f, 1.0f, 1.0f, 1.0f);
+			gridPass(Textures.GridSurface, 5);
+			if (bindNoise) {
+				Device->SetTexture(9, nullptr);
+				TheRenderManager->renderState->NoteDeviceTexture(9, nullptr);
+			}
+			gridPass(Textures.GridTempSurface, 6);
+			gridPass(Textures.GridSurface, 7);
+			TAAEffect::RenderScaleConstant = savedScale;
 		}
-		gridPass(Textures.GridTempSurface, 6);
-		gridPass(Textures.GridSurface, 7);
 		haveHistory = false;	// the march's history is stale when it is switched back
 		lastRenderedFrame = TheFrameRateManager->FrameNumber;
 		return;

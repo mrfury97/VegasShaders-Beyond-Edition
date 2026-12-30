@@ -31,7 +31,7 @@ void main() {
     const float down = max(log(pivot / average), 0.0) + 1.0;
     const float factor = up / down;
 
-    const vec3 srcRgb = (pc.inPlace != 0u) ? imageLoad(i_dst, px).rgb : texelFetch(t_src, px, 0).rgb;
+    const vec3 srcRgb = safeHdr3((pc.inPlace != 0u) ? imageLoad(i_dst, px).rgb : texelFetch(t_src, px, 0).rgb);
     const vec3 linearColour = linearize(srcRgb);
     const vec3 corrected = mix(linearColour, linearColour / factor, strength);
     imageStore(i_dst, px, vec4(delinearize(corrected), 1.0));

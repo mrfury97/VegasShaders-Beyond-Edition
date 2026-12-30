@@ -576,16 +576,14 @@ float getSky(vec2 coord, bool interior) {
     if (interior) scene = InteriorStoredColor(coord);
     vec4 color = linearize(scene);
 
-    float dist = 0.5 * cb.reciprocalResolution.x;	// (the HLSL's float distance = 0.5 * TESR_ReciprocalResolution.xy: the x, truncated)
-    dist *= 1.0;
-
-    vec3 coeffs = vec3(vec2(1.0, -1.0) * dist, 0.9961);
+    vec2 dist = 0.5 * cb.reciprocalResolution.xy;
+    float skyDepth = 0.9961;
     vec2 texel = cb.reciprocalResolution.xy;
-    bool depth = readDepthLod(fogClampToRect(coord, texel)) / farZ >= coeffs.z;
-    bool depth1 = readDepthLod(fogClampToRect(coord + coeffs.xx, texel)) / farZ >= coeffs.z;
-    bool depth2 = readDepthLod(fogClampToRect(coord + coeffs.xy, texel)) / farZ >= coeffs.z;
-    bool depth3 = readDepthLod(fogClampToRect(coord + coeffs.yx, texel)) / farZ >= coeffs.z;
-    bool depth4 = readDepthLod(fogClampToRect(coord + coeffs.yy, texel)) / farZ >= coeffs.z;
+    bool depth = readDepthLod(fogClampToRect(coord, texel)) / farZ >= skyDepth;
+    bool depth1 = readDepthLod(fogClampToRect(coord + vec2(dist.x, dist.y), texel)) / farZ >= skyDepth;
+    bool depth2 = readDepthLod(fogClampToRect(coord + vec2(dist.x, -dist.y), texel)) / farZ >= skyDepth;
+    bool depth3 = readDepthLod(fogClampToRect(coord + vec2(-dist.x, dist.y), texel)) / farZ >= skyDepth;
+    bool depth4 = readDepthLod(fogClampToRect(coord + vec2(-dist.x, -dist.y), texel)) / farZ >= skyDepth;
 
     float total = float(depth || depth1 || depth2 || depth3 || depth4) * luma(color);
     return saturate(total);

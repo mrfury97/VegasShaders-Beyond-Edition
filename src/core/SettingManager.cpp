@@ -1776,7 +1776,8 @@ static const CachedSetting* CachedNode(SettingManager* manager, const char* sect
 	auto fill = [&](CachedSetting& c) {
 		SettingNode node;
 		c.ok = manager->Config.FillNode(&node, section, key);
-		c.i = c.ok ? node.IntValue : 0; c.f = c.ok ? node.FloatValue : 0.0f; c.s = c.ok ? node.Value : "";
+		c.i = c.ok ? node.IntValue : 0; c.f = c.ok ? node.FloatValue : 0.0f;
+		c.s = c.ok ? ((node.Type == SettingManager::Configuration::NodeType::String && !node.LongValue.empty()) ? node.LongValue : node.Value) : "";
 	};
 	if (SettingCacheRevision != manager->SettingsRevision) {	// a setting changed (or the first read): the switch again, the cache emptied
 		SettingNode node;
@@ -1917,8 +1918,15 @@ char* SettingManager::GetSettingS(const char* section, const char* key, char* ou
 	std::lock_guard<std::mutex> lock(SettingCacheLock);
 	CachedSetting scratch;
 	const CachedSetting* found = CachedNode(this, section, key, scratch);
-	strcpy(out, found->ok ? found->s.c_str() : "\"");	// a setting that does not exist reads as a lone quote
+	strncpy_s(out, 80, found->ok ? found->s.c_str() : "\"", _TRUNCATE);	// bounded for legacy char[80] callers; use GetSettingStr for >79 chars
 	return out;
+}
+
+std::string SettingManager::GetSettingStr(const char* section, const char* key) {
+	std::lock_guard<std::mutex> lock(SettingCacheLock);
+	CachedSetting scratch;
+	const CachedSetting* found = CachedNode(this, section, key, scratch);
+	return found->ok ? found->s : std::string("\"");
 }
 
 bool SettingManager::GetSettingRange(const char* section, const char* key, float& outMin, float& outMax) {

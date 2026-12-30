@@ -29,7 +29,7 @@ void main() {
     float down = max(log(pivot / average), 0.0) + 1.0;
     float factor = up / down;
 
-    vec3 linearColour = linearize(textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).rgb);
+    vec3 linearColour = linearize(safeHdr3(textureLod(sampler2D(t_rendered, NVR_SAMPLER(pc.samplerIndex)), uv, 0.0).rgb));
     vec3 corrected = mix(linearColour, linearColour / factor, strength);
     outColor = vec4(delinearize(corrected), 1.0);
 }

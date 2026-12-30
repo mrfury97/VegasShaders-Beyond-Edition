@@ -2919,15 +2919,15 @@ static bool DrawTextSetting(SettingRow& row) {
 	static std::unordered_map<ImGuiID, std::string> typing;
 	const ImGuiID box = ImGui::GetID("##v");
 	std::string& text = typing[box];
-	if (ImGui::GetActiveID() != box) text = node.Value;
+	if (ImGui::GetActiveID() != box) text = (!node.LongValue.empty() ? node.LongValue : std::string(node.Value));
 
-	char edit[80];
-	strncpy_s(edit, text.c_str(), _TRUNCATE);
+	std::vector<char> edit((std::max)((size_t)1024, text.size() + 256), '\0');
+	memcpy(edit.data(), text.c_str(), (std::min)(text.size(), edit.size() - 1));
 	ImGui::SetNextItemWidth(row.controlW);
-	if (ImGui::InputText("##v", edit, sizeof(edit))) text = edit;
+	if (ImGui::InputText("##v", edit.data(), edit.size())) text = edit.data();
 	const bool hovered = ImGui::IsItemHovered();
 	if (ImGui::IsItemDeactivatedAfterEdit()) {
-		TheSettingManager->SetSettingS(node.Section, node.Key, edit);
+		TheSettingManager->SetSettingS(node.Section, node.Key, edit.data());
 		TheSettingManager->LoadSettings();
 	}
 	if (!strcmp(node.Key, "KeyEnable")) {

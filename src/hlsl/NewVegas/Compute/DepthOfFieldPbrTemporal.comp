@@ -94,7 +94,8 @@ void main() {
     if (maxBlend > 0.01 && !FlagResetTemporal() && !isVm) {
         vec3 objDelta = vec3(0.0);
         if (u.prevProjection.z > 0.5) {
-            objDelta = textureLod(sampler2D(t_objMotion, PBR_POINT), uv, 0.0).xyz;
+            vec2 muv = clamp(uv * u.worldRect.xy, vec2(0.0), max(u.worldRect.xy, vec2(1.0e-4)));
+            objDelta = textureLod(sampler2D(t_objMotion, PBR_POINT), muv, 0.0).xyz;
         }
         bool repValid = false;
         vec2 prevUV = PbrReprojectUV(uv, dUnits, objDelta, repValid);

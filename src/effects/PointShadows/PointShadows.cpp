@@ -101,7 +101,7 @@ bool FillUniforms(PointShadowsUniforms& u) {
 // binding 0, the samplers at heap slots 0 and 1 (push bytes 0 and 4).
 bool PointShadowsEffect::ExtDraw(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, IDirect3DSurface9* SourceBuffer,
 	ExtPass& pass, const char* spvName, NVR_EXT_BLEND blend, IDirect3DBaseTexture9* const* textures, UINT cubeCount, UINT textureCount,
-	ID3D9NvrExtSampler* first, ID3D9NvrExtSampler* second, UINT mode, bool clear) {
+	ID3D9NvrExtSampler* first, ID3D9NvrExtSampler* second, UINT mode, bool clear, const RECT* scissorRect) {
 	if (!first || !second) return false;
 	PointShadowsUniforms uniforms;
 	if (!FillUniforms(uniforms)) return false;
@@ -139,6 +139,17 @@ bool PointShadowsEffect::ExtDraw(IDirect3DDevice9* Device, IDirect3DSurface9* Re
 	PointShadowsPush push = {};
 	push.mode = mode;
 	if (clear) Device->Clear(0L, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 0, 0, 0), 1.0f, 0L);	// (EffectRecord::Render's clear)
+	if (scissorRect) {
+		D3DSURFACE_DESC desc = {};
+		if (FAILED(RenderTarget->GetDesc(&desc))) return false;
+		RECT vp = *scissorRect;
+		if (vp.left < 0) vp.left = 0;
+		if (vp.top < 0) vp.top = 0;
+		if (vp.right > (LONG)desc.Width) vp.right = (LONG)desc.Width;
+		if (vp.bottom > (LONG)desc.Height) vp.bottom = (LONG)desc.Height;
+		if (vp.right <= vp.left || vp.bottom <= vp.top) return true;
+		return ExtDrawTo(pipeline, &RenderTarget, 1, resources, r, &push, sizeof(push), &vp, ExtUv::TexelCentre);
+	}
 	if (mode == 2 && RenderRect::Active()) {
 		D3DSURFACE_DESC desc = {};
 		if (FAILED(RenderTarget->GetDesc(&desc))) return false;
@@ -153,10 +164,15 @@ bool PointShadowsEffect::ExtDraw(IDirect3DDevice9* Device, IDirect3DSurface9* Re
 bool PointShadowsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex,
 	bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {
 	if (techniqueIndex > 4 || !DxvkCompute::Available()) return false;
-	// The passes ignore the device's scissor rectangle (LampMaskScissor draws inside one): that draw stays on the D3D9 technique.
+	// LampMaskScissor draws inside the device's scissor rect: forward it as ExtDrawTo's viewport for Merged/Batch passes.
 	DWORD scissor = FALSE;
 	Device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
-	if (scissor) return false;
+	RECT scissorRect = {};
+	const RECT* pScissor = nullptr;
+	if (scissor) {
+		if (techniqueIndex > 1 || FAILED(Device->GetScissorRect(&scissorRect))) return false;
+		pScissor = &scissorRect;
+	}
 
 	ID3D9NvrExtSampler* linear = DxvkCompute::LinearClamp();
 	ID3D9NvrExtSampler* point = DxvkCompute::PointClamp();
@@ -185,7 +201,7 @@ bool PointShadowsEffect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* 
 	textures[ShadowCubeMapsSampled + 1] = TextureNamed("TESR_NormalsBuffer");
 	if (techniqueIndex == 1)
 		return ExtDraw(Device, RenderTarget, RenderedSurface, SourceBuffer, extBatch, "PointShadows", NVR_EXT_BLEND_ADD,
-			textures, ShadowCubeMapsSampled, _countof(textures), linear, point, 1, ClearRenderTarget);
+			textures, ShadowCubeMapsSampled, _countof(textures), linear, point, 1, ClearRenderTarget, pScissor);
 	return ExtDraw(Device, RenderTarget, RenderedSurface, SourceBuffer, extMerged, "PointShadows", NVR_EXT_BLEND_NONE,
-		textures, ShadowCubeMapsSampled, _countof(textures), linear, point, techniqueIndex == 3 ? 2 : 0, ClearRenderTarget);
+		textures, ShadowCubeMapsSampled, _countof(textures), linear, point, techniqueIndex == 3 ? 2 : 0, ClearRenderTarget, pScissor);
 }

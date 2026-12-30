@@ -1,4 +1,5 @@
 #include "PresetManager.h"
+#include "Paths.h"
 #include "StalePresetValues.h"	// UNOFFICIAL 2026-11-10
 #include <algorithm>
 #include <cstdio>
@@ -24,10 +25,8 @@ using ResolvedTier = PresetManager::ResolvedTier;
 static const std::string& GameRootDir() {
 	static std::string root;
 	if (root.empty()) {
-		char cwdBuf[MAX_PATH] = {};
-		GetCurrentDirectoryA(MAX_PATH, cwdBuf);
-		root = cwdBuf;
-		root += '\\';
+		root = Paths::GameRoot();
+		if (!root.empty() && root.back() != '\\' && root.back() != '/') root += '\\';
 	}
 	return root;
 }
@@ -432,36 +431,42 @@ namespace {
 		LUTEffect* lutEffect = TheShaderManager ? TheShaderManager->Effects.LUT : nullptr;
 		UInt32 changed = 0; // UNOFFICIAL 2026-10-19: live values this call actually changed (logged below)
 
-		for (const auto& [dotted, values] : preset) {
-			const char* section = dotted.c_str();
-			for (const auto& [key, value] : values) {
-				if (value.Type != ValueKind::String) {
-					// UNOFFICIAL 2026-11-10 / 11-18: an old default of a fixed setting, saved into the preset by an older build, is passed
-					// over; a renamed key goes to its new name (StalePresetValues.h). The baseline takes what was really pushed, so the
-					// variant diff does not count the player's own value as a change.
-					const StalePresetValues::Result stale = playerOwn ? StalePresetValues::Result{ StalePresetValues::Verdict::Set, section, key.c_str(), 0 }
-						: StalePresetValues::Check(section, key.c_str(), value.FloatValue, "a preset");
-					if (stale.verdict == StalePresetValues::Verdict::PassOver) {
-						gBaseline[dotted][key].FloatValue = TheSettingManager->GetSettingF(section, key.c_str());
+		// Two passes so renamed stale keys (e.g. FormsNear -> Forms) never overwrite explicit current keys due to unordered_map bucket order.
+		for (int pass = 0; pass < 2; ++pass) {
+			for (const auto& [dotted, values] : preset) {
+				const char* section = dotted.c_str();
+				for (const auto& [key, value] : values) {
+					if (value.Type != ValueKind::String) {
+						const StalePresetValues::Result stale = playerOwn ? StalePresetValues::Result{ StalePresetValues::Verdict::Set, section, key.c_str(), 0 }
+							: StalePresetValues::Check(section, key.c_str(), value.FloatValue, "a preset");
+						const bool isRename = (stale.verdict == StalePresetValues::Verdict::Rename);
+						if ((pass == 0) != isRename) continue;
+						if (stale.verdict == StalePresetValues::Verdict::PassOver) {
+							gBaseline[dotted][key].FloatValue = TheSettingManager->GetSettingF(section, key.c_str());
+							continue;
+						}
+						if (isRename) {
+							auto secIt = preset.find(stale.section);
+							if (secIt != preset.end() && secIt->second.find(stale.key) != secIt->second.end()) continue;
+							gBaseline[stale.section][stale.key] = value;
+						}
+						if (TheSettingManager->GetSettingF(stale.section, stale.key) != value.FloatValue) {
+							TheSettingManager->SetSettingF(stale.section, stale.key, value.FloatValue);
+							++changed;
+						}
 						continue;
 					}
-					if (stale.verdict == StalePresetValues::Verdict::Rename) gBaseline[stale.section][stale.key] = value;
-					if (TheSettingManager->GetSettingF(stale.section, stale.key) != value.FloatValue) {
-						TheSettingManager->SetSettingF(stale.section, stale.key, value.FloatValue);
+					if (pass == 0) continue;
+
+					const std::string current = TheSettingManager->GetSettingStr(section, key.c_str());
+					const bool same = value.StringValue == current;
+					const int slot = lutEffect ? LutSlot(dotted, key) : -1;
+					if (slot >= 0 && !same)
+						lutEffect->LoadLUT(slot, value.StringValue.c_str());
+					else if (slot < 0 && !same) {
+						TheSettingManager->SetSettingS(section, key.c_str(), value.StringValue.c_str());
 						++changed;
 					}
-					continue;
-				}
-
-				char current[256] = {};
-				TheSettingManager->GetSettingS(section, key.c_str(), current);
-				const bool same = value.StringValue == current;
-				const int slot = lutEffect ? LutSlot(dotted, key) : -1;
-				if (slot >= 0 && !same)
-					lutEffect->LoadLUT(slot, value.StringValue.c_str());
-				else if (slot < 0 && !same) {
-					TheSettingManager->SetSettingS(section, key.c_str(), value.StringValue.c_str());
-					++changed;
 				}
 			}
 		}
@@ -634,9 +639,7 @@ bool PresetManager::CaptureLiveState(PresetData& into) {
 				live.FloatValue = TheSettingManager->GetSettingF(dotted.c_str(), key.c_str());
 			}
 			else {
-				char text[256] = {};
-				TheSettingManager->GetSettingS(dotted.c_str(), key.c_str(), text);
-				live.StringValue = text;
+				live.StringValue = TheSettingManager->GetSettingStr(dotted.c_str(), key.c_str());
 			}
 			out[key] = live;
 		}

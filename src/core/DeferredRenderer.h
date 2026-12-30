@@ -233,7 +233,10 @@ namespace DeferredRenderer {
 		// WITHOUT SPECULAR (the light-only AD records, the plain ones) writes "no specular", so its object's highlight passes are KEPT (drawn
 		// forward, exactly as today) while its lamps' diffuse comes from the pass; a SPECULAR base's highlight passes are skipped (the pass adds
 		// the highlight). Counted apart.
-		if (kind == PassSums::Highlights && GBufferV2() && *PlainOf && !SheenCompiled()) { StatKeptHighlights++; return false; }	// (2026-11-24 DeferredSheen: skipped too)
+		const bool pbrV2OwnsMatteSpec = TheSettingManager &&
+			(TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV2") != 0 ||
+			 TheSettingManager->GetSettingI("Shaders.PBR.Main", "PbrV3") != 0);
+		if (kind == PassSums::Highlights && GBufferV2() && *PlainOf && !SheenCompiled() && !pbrV2OwnsMatteSpec) { StatKeptHighlights++; return false; }	// (2026-11-24 DeferredSheen / PbrV2: skipped too)
 		if (kind == PassSums::Lamps) StatSkippedLamps++; else StatSkippedHighlights++;
 		return true;
 	}

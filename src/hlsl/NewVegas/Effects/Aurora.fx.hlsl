@@ -6,6 +6,7 @@
 //   3 WaterReflection (hardware far-plane depth-tested additive reflection pass for water/rivers/Lake Mead)
 
 float4 TESR_ReciprocalResolution;
+float4 TESR_GameMultisample;
 float4 TESR_AuroraParams0;       // x: effectiveIntensity, y: curtainHeight, z: scale, w: timeSec
 float4 TESR_AuroraParams1;       // x: striation, y: ribbonMix, z: steps, w: frameIndex
 float4 TESR_AuroraParams2;       // x: bottomBoost, y: foldBoost, z: nightSeed, w: farZ
@@ -40,6 +41,8 @@ VSOUT WorldSkyVS(VSIN IN) {
 
 #include "Includes/Helpers.hlsl"
 #include "Includes/Depth.hlsl"
+#define MSAA_SKY_EDGE_REG s3
+#include "Includes/MsaaSkyEdge.hlsl"
 
 static const float kEarthRadiusKm = 6371.0;
 
@@ -190,7 +193,20 @@ float4 CompositePS(VSOUT IN) : COLOR0 {
     float2 suv = rectToScreen(ruv);
     float4 color = tex2Dlod(TESR_RenderedBuffer, float4(ruv, 0, 0));
     float depth = tex2Dlod(TESR_DepthBuffer, float4(ruv, 0, 0)).x;
-    if (depth < 0.996) return color;
+    bool sky = depth >= 0.996;
+    [branch] if (MsaaEdgeFixOn()) {
+        float share = MsaaSkyCoverage(ruv);
+        [branch] if (share > MsaaNoSky && share < MsaaAllSky) {
+            float3 aurora = SampleAuroraSmooth(suv);
+            float3 behind = MsaaSkyBehind(ruv, color.rgb);
+            float3 skyBefore = delinearize(max(behind, 0.0));
+            float3 skyAfter = delinearize(max(behind + aurora, 0.0));
+            float3 c = max(color.rgb, 0.0);
+            return float4(c - min(share * skyBefore, c) + share * skyAfter, color.a);
+        }
+        sky = share >= MsaaAllSky;
+    }
+    if (!sky) return color;
     float3 aurora = SampleAuroraSmooth(suv);
     float3 bgLin = linearize(max(color.rgb, 0.0));
     return float4(delinearize(max(bgLin + aurora, 0.0)), color.a);

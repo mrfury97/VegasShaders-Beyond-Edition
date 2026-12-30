@@ -2324,7 +2324,7 @@ namespace {
 		if (!ready) return false;
 
 		const UInt64 curFn = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
-		if (!fgMvecW || !fgMvecH || (curFn && curFn > fgMvecFrame + 1)) return false;
+		if (!fgMvecW || !fgMvecH || (curFn && curFn != fgMvecFrame)) return false;
 
 		D3DSURFACE_DESC bbDesc = {};
 		if (FAILED(Backbuffer->GetDesc(&bbDesc)) || bbDesc.Width != displayWidth || bbDesc.Height != displayHeight) return false;
@@ -2437,7 +2437,7 @@ namespace {
 			fgLastExpectedPub = (std::max)(maxSlotSeq + 1, fgLastExpectedPub + 1);
 			if (fgLastExpectedPub > maxSlotSeq + 3) fgLastExpectedPub = maxSlotSeq + 1;
 			fgPrevAsyncFrame = n;
-			OutCount = count;
+			OutCount = In.Reset ? 0u : count;
 			OutDisabledByDlssg = shared->fgLastDisabled != 0;
 			fgSent++;
 			return true;
@@ -2445,7 +2445,8 @@ namespace {
 		fgPrevAsyncFrame = 0;
 		share->WaitShared(outputReady, n);
 		static const char* kOutTexNames[NVR_DLSS_FG_MAX_OUTPUTS] = { "TESR_FrameGenOutput0", "TESR_FrameGenOutput1", "TESR_FrameGenOutput2" };
-		for (UInt32 i = 0; i < count; ++i) {
+		const UInt32 actualCount = In.Reset ? 0u : count;
+		for (UInt32 i = 0; i < actualCount; ++i) {
 			if (!fgOutTex[i].Surface) {
 				TheTextureManager->InitTexture(kOutTexNames[i], &fgOutTex[i].Texture, &fgOutTex[i].Surface, displayWidth, displayHeight, D3DFMT_A8R8G8B8);
 				if (!fgOutTex[i].Surface) {
@@ -2457,7 +2458,7 @@ namespace {
 			share->CopyFromShared(fgOutTex[i].Texture, 0, 0, fgOutImage[i], nullptr);
 			OutInterpSurfaces[i] = fgOutTex[i].Surface;
 		}
-		OutCount = count;
+		OutCount = actualCount;
 		OutDisabledByDlssg = shared->fgLastDisabled != 0;
 		fgSent++;
 		return true;

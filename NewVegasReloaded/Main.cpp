@@ -335,9 +335,10 @@ extern "C" {
 			const bool dxvkActive = DxvkLoader::IsDxvkActive();
 			const bool taaEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.Status", "Enabled") && node.BoolValue;
 			const bool dlssEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.DLSS", "Enabled") && node.BoolValue;
+			const bool fsrEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FSR", "Enabled") && node.BoolValue;
 			const bool fgEnabledAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "Enabled") && node.BoolValue;
 			const bool nativeGsyncAtBoot = TheSettingManager->Config.FillNode(&node, "Shaders.TAA.FrameGen", "NativeGsync") && node.BoolValue;
-			const bool fgCanRunAtBoot = fgEnabledAtBoot && taaEnabledAtBoot && dlssEnabledAtBoot;
+			const bool fgCanRunAtBoot = fgEnabledAtBoot && taaEnabledAtBoot && (dlssEnabledAtBoot || fsrEnabledAtBoot);
 			if (dxvkActive && (fgCanRunAtBoot || nativeGsyncAtBoot)) {
 				DxvkLoader::VkEngineBypass::Install();
 			}

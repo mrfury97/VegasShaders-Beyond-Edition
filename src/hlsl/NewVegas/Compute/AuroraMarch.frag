@@ -16,6 +16,8 @@ layout(set = 2, binding = 0, std140) uniform Constants {
     vec4 topColor;              // rgb: linear upper veil color, a: ribbonSharpness
     vec4 renderScale;           // xy: scale, zw: 1/scale
     vec4 jitter;                // xy: auroraTexelSize, zw: taaJitterUV
+    vec4 reciprocalResolution;  // xy: 1/w, 1/h, zw: w, h
+    vec4 gameMultisample;       // TESR_GameMultisample
 } cb;
 
 layout(push_constant) uniform Push {

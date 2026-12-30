@@ -1336,7 +1336,8 @@ void ShaderManager::PostStep_BloodJets(ChainContext& ctx) {
 		? TheTextureManager->RenderedSurface
 		: RenderTarget;
 	IDirect3DBaseTexture9* depthTex = Effects.CombineDepth ? Effects.CombineDepth->Textures.CombinedDepthTexture : nullptr;
-	BloodFluid::ApplyJets(Device, image, depthTex, true);
+	const bool allowLens = !GameState.PipBoyIsOn && !GameState.PipBoyLive && !ScopeOverlay::ScopeUp && !ScopeOverlay::Visible();
+	BloodFluid::ApplyJets(Device, image, depthTex, true, allowLens);
 	Device->SetRenderTarget(0, RenderTarget);
 }
 
