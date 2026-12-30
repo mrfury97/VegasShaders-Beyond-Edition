@@ -53,36 +53,52 @@ float IgnNoise(float2 px, float frame) {
 }
 
 float2 EvalAuroraField(float2 pKm, float h, float tSec, float seed, float scale, float striation) {
-    float2 p = pKm * (0.0021 * scale) + float2(seed * 3.7, seed * -2.3);
-    float tSlow = tSec * 0.055;
-    float tMed  = tSec * 0.115;
+    float2 p = pKm * (0.0020 * scale) + float2(seed * 4.3, seed * -3.1);
+    float tMacro = tSec * 0.018;
+    float tWave  = tSec * 0.38;
+    float tSurge = tSec * 0.52;
 
     float2 w0 = float2(
-        sin(p.x * 0.72 + tSlow + sin(p.y * 0.88 - tSlow * 0.6)),
-        cos(p.y * 0.79 - tSlow * 0.5 + sin(p.x * 0.83 + tSlow * 0.7))
+        sin(p.y * 0.52 + tMacro + cos(p.x * 0.42 - tMacro * 0.68)),
+        cos(p.x * 0.48 - tMacro * 0.62 + sin(p.y * 0.46 + tMacro * 0.52))
     );
-    float2 pWarp = p + w0 * 1.15;
+    float2 pWarp = p + w0 * 0.96;
 
-    float foldWave = sin(pWarp.x * 1.35 + pWarp.y * 0.92 + tMed * 0.7) * 1.45;
-    float wave1 = sin(pWarp.y * 1.35 + pWarp.x * 0.42 + foldWave);
-    float wave2 = sin(pWarp.x * 1.05 - pWarp.y * 0.78 + foldWave * 0.85 + 1.4);
+    // Evaluate Curtain 1 and Curtain 2 independently (zero hard-switch seams)
+    float s1 = pWarp.x * 1.32 - pWarp.y * 0.34;
+    float u1 = pWarp.y * 1.32 + pWarp.x * 0.34;
+    float fold1 = 1.48 * sin(s1 * 0.52 + tMacro * 1.0) + 0.58 * cos(s1 * 1.02 - tMacro * 0.72)
+                + 0.22 * sin(s1 * 2.15 - tWave * 0.90);
+    float r1 = saturate(1.0 - abs(sin(u1 + fold1)));
+    float r1p = pow(r1, 12.0);
+    float pkt1 = 0.5 + 0.5 * sin(s1 * 0.92 - tSurge * 0.88);
+    float surge1 = pkt1 * pkt1;
+    float ray1 = 0.5 + 0.5 * sin(s1 * 18.0 - tWave * 1.15 + h * 2.6);
+    float hEff1 = saturate(h + surge1 * 0.025);
+    float hProf1 = smoothstep(0.0, 0.062, hEff1) * exp(-hEff1 * 2.20) * (1.0 - smoothstep(0.80, 1.0, hEff1));
+    float d1 = r1p * lerp(1.0, (0.18 + 0.82 * ray1 * ray1) * (1.55 + surge1 * 1.25), striation)
+             * hProf1 * (1.0 + (TESR_AuroraParams2.x + surge1 * 1.5) * exp(-pow((hEff1 - 0.070) * 14.0, 2.0))) * (0.82 + 0.65 * surge1);
 
-    float r1 = saturate(1.0 - abs(wave1));
-    float r2 = saturate(1.0 - abs(wave2));
-    float sheetA = max(r1 * r1 * r1 * r1, r2 * r2 * r2 * r2 * 0.75);
+    float s2 = pWarp.y * 1.14 + pWarp.x * 0.78;
+    float u2 = pWarp.x * 1.14 - pWarp.y * 0.78;
+    float fold2 = 1.32 * sin(s2 * 0.58 - tMacro * 0.90 + 1.15) + 0.20 * sin(s2 * 2.28 + tWave * 0.78);
+    float r2 = saturate(1.0 - abs(sin(u2 + fold2 + 1.55)));
+    float r2p = pow(r2, 13.0) * 0.78;
+    float pkt2 = 0.5 + 0.5 * sin(s2 * 0.95 + tSurge * 0.76);
+    float surge2 = pkt2 * pkt2;
+    float ray2 = 0.5 + 0.5 * sin(s2 * 19.0 + tWave * 0.96 + h * 2.5);
+    float d2 = r2p * lerp(1.0, (0.18 + 0.82 * ray2 * ray2) * (1.45 + surge2 * 1.05), striation) * hProf1 * (0.78 + 0.55 * surge2);
 
-    float raySin = 0.5 + 0.5 * sin(pWarp.x * 16.0 + pWarp.y * 9.0 + foldWave * 2.0 + tSec * 0.25);
-    float rayPattern = lerp(1.0, (0.32 + 0.68 * (raySin * raySin)) * 1.45, striation);
+    float curtainDensity = d1 + d2;
 
-    float heightA = smoothstep(0.0, 0.09, h) * exp(-h * 2.05) * (1.0 - smoothstep(0.76, 1.0, h));
-    float edgeDist = (h - 0.10) * 9.5;
-    float curtainDensity = sheetA * rayPattern * heightA * (1.0 + TESR_AuroraParams2.x * exp(-(edgeDist * edgeDist)));
-
-    float2 pB = p * 0.56 + float2(2.8, -1.9) + w0 * 0.95;
-    float rb = saturate(1.0 - abs(sin(pB.y * 1.15 - pB.x * 0.55 + foldWave * 1.05)));
-    float hB = saturate((h - 0.06) / 0.86);
-    float heightB = smoothstep(0.0, 0.16, hB) * exp(-hB * 1.55) * (1.0 - smoothstep(0.72, 1.0, hB));
-    float ribbonDensity = (rb * rb) * heightB;
+    float2 pB = p * 0.58 + float2(2.3, -1.7) + w0 * 1.00;
+    float sB = pB.x * 1.22 + pB.y * 0.66;
+    float uB = pB.y * 1.22 - pB.x * 0.66;
+    float bandFold = 1.72 * sin(sB * 0.58 - tMacro * 0.85) + 0.18 * sin(sB * 2.00 + tWave * 0.55);
+    float rb = pow(saturate(1.0 - abs(sin(uB + bandFold))), 8.0);
+    float hB = saturate((h - 0.03) / 0.88);
+    float heightB = smoothstep(0.0, 0.12, hB) * exp(-hB * 1.80) * (1.0 - smoothstep(0.74, 1.0, hB));
+    float ribbonDensity = rb * heightB;
 
     return float2(curtainDensity, ribbonDensity);
 }
