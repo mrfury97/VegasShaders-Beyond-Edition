@@ -64,6 +64,8 @@ namespace ConstantFilter {
 	// every state block applied / reset (its copy of the device state is then read back). Null unless that feature is on.
 	inline void (*PixelShaderObserver)(IDirect3DPixelShader9*) = nullptr;
 	inline void (*StateLostObserver)() = nullptr;
+	inline void (*BeforeResetObserver)() = nullptr;
+	inline void (*AfterResetObserver)(bool succeeded) = nullptr;
 	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x): the lean paths' F10 self-check counters (sampled, bench only) and the TEB check.
 	inline bool TidOk = false;			// fs:[24h] == GetCurrentThreadId() on the frame thread (checked each frame in BeginFrame)
 	inline unsigned LeanTickFilter = 0, LeanTickCopy = 0, LeanTickRestore = 0;
@@ -519,12 +521,21 @@ namespace ConstantFilter {
 
 	inline HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* parameters) {
 		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): bookkeeping only (DrawState.h StateEpoch)
-		if (GetCurrentThreadId() != Thread) { InterlockedIncrement(&ForeignTick); const HRESULT r = OrigReset(self, parameters); if (StateLostObserver) StateLostObserver(); if (LeanHooks::On) SharedDrawState::StateEpochBump(); return r; }
+		if (BeforeResetObserver) BeforeResetObserver();
+		if (GetCurrentThreadId() != Thread) {
+			InterlockedIncrement(&ForeignTick);
+			const HRESULT r = OrigReset(self, parameters);
+			if (StateLostObserver) StateLostObserver();
+			if (AfterResetObserver) AfterResetObserver(SUCCEEDED(r));
+			if (LeanHooks::On) SharedDrawState::StateEpochBump();
+			return r;
+		}
 		Wipe();
 		const HRESULT result = OrigReset(self, parameters);
 		if (StateLostObserver) StateLostObserver();
 		Wipe();
 		DeferResync();	// UNOFFICIAL LinearPreDecode (2026-10-27: at the next constant or shader call, see DeferResync)
+		if (AfterResetObserver) AfterResetObserver(SUCCEEDED(result));
 		if (LeanHooks::On) SharedDrawState::StateEpochBump();	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe)
 		return result;
 	}

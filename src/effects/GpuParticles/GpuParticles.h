@@ -14,6 +14,8 @@ public:
 	static bool		Wanted();
 	// RenderEffects, after the weather effects. Draws onto the frame chain (Commit) when Wanted().
 	static void		Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
+	// Release DXVK pipelines, buffers, and geometry interface on device lost / reset / shutdown.
+	static void		ReleaseResources();
 
 private:
 	static bool		Ready();	// the extension's geometry interface, pipelines and buffers (made once; fails once)

@@ -732,7 +732,9 @@ technique Copy {
 			return false;
 		}
 		result = Device->CreateTexture(TheRenderManager->width, TheRenderManager->height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &DepthTexture, NULL);
-		if (FAILED(result) || FAILED(DepthTexture->GetSurfaceLevel(0, &DepthSurface))) {
+		if (FAILED(result) || !DepthTexture || FAILED(DepthTexture->GetSurfaceLevel(0, &DepthSurface)) || !DepthSurface) {
+			if (DepthSurface) { DepthSurface->Release(); DepthSurface = nullptr; }
+			if (DepthTexture) { DepthTexture->Release(); DepthTexture = nullptr; }
 			Logger::Log("UNOFFICIAL ReShade: depth texture (R32F %ux%u) failed (%08lx).", TheRenderManager->width, TheRenderManager->height, result);
 			return false;
 		}
@@ -1154,6 +1156,16 @@ void ReShadeIntegration::ReleasePostReShadeResources() {
 	if (PostReShadeSurf) { PostReShadeSurf->Release(); PostReShadeSurf = nullptr; }
 	if (PostReShadeTex) { PostReShadeTex->Release(); PostReShadeTex = nullptr; }
 	PostReShadeW = PostReShadeH = 0;
+}
+
+void ReShadeIntegration::ReleaseDeviceResources() {
+	ReleasePostReShadeResources();
+	if (DepthSurface) { DepthSurface->Release(); DepthSurface = nullptr; }
+	if (DepthTexture) { DepthTexture->Release(); DepthTexture = nullptr; }
+	if (DepthEffect) { DepthEffect->Release(); DepthEffect = nullptr; }
+	ParamsHandle = NULL;
+	OptionsHandle = NULL;
+	SourceHandle = NULL;
 }
 
 void ReShadeIntegration::SetHostOverlayHwnd(HWND hwnd) {

@@ -130,6 +130,79 @@ namespace LampScissor {
 
 	// Before an object's draw (RenderPassStandardHook). Skip: nothing of it can be lit; otherwise drawn, maybe scissored.
 	// ownColour: the object adds a colour of its own in these passes (the GunFX barrel glow), never scissored.
+	// Pre-BeginPass frustum-only skip for RenderPassImmediatelyHook (0x00B994F0) so off-screen lamp passes
+	// never early-return inside RenderPassStandardHook (violating the 0x00B994F0 non-volatile constant invariant).
+	inline bool ShouldSkipEarly(const PointShadowForward::RenderPassView* pass, UInt32 passId, bool world) {
+		if (!Enabled || !world || !pass || !pass->numLights || !pass->lights) return false;
+		const UInt16 e = (UInt16)passId;
+		if (!((e >= 0x132 && e <= 0x13C && e != 0x137) || (e >= 0x13E && e <= 0x148 && e != 0x143))) return false;
+		IDirect3DDevice9* device = TheRenderManager ? TheRenderManager->device : nullptr;
+		D3DVIEWPORT9 port;
+		NiCamera* camera = WorldSceneGraph ? WorldSceneGraph->camera : nullptr;
+		if (!device || !camera || camera->Frustum.Ortho || FAILED(device->GetViewport(&port)) || port.X || port.Y ||
+			!TAAEffect::IsWorldViewport(port)) return false;
+		const NiMatrix33& rot = camera->m_worldTransform.rot;
+		const NiPoint3& eye = camera->m_worldTransform.pos;
+		const NiFrustum& frustum = camera->Frustum;
+		const float frustumWidth = frustum.Right - frustum.Left, frustumHeight = frustum.Top - frustum.Bottom;
+		if (frustumWidth <= 0.0f || frustumHeight <= 0.0f || frustum.Near <= 0.0f) return false;
+		const float forward[3] = { rot.data[0][0], rot.data[1][0], rot.data[2][0] };
+		const float up[3] = { rot.data[0][1], rot.data[1][1], rot.data[2][1] };
+		const float right[3] = { rot.data[0][2], rot.data[1][2], rot.data[2][2] };
+		auto screenX = [&](float t) { return ((2.0f * t - (frustum.Right + frustum.Left)) / frustumWidth + 1.0f) * 0.5f * port.Width; };
+		auto screenY = [&](float t) { return (1.0f - (2.0f * t - (frustum.Top + frustum.Bottom)) / frustumHeight) * 0.5f * port.Height; };
+		const float nearClip = frustum.Near * 0.5f;
+		float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+		bool anyOnScreen = false;
+		for (UInt8 k = 0; k < pass->numLights; k++) {
+			const UInt8* light = (const UInt8*)pass->lights[k];
+			if (!light) { if (Exact) continue; return false; }
+			if (!*(const bool*)(light + 0xF4)) return false;
+			const NiPointLight* source = *(NiPointLight* const*)(light + 0xF8);
+			if (!source) return false;
+			const float radius = source->Spec.r;
+			if (!(radius > 0.0f) || radius > 1e6f) return false;
+			const float reach = radius * 1.02f + 2.0f;
+			const NiPoint3& centre = source->m_worldTransform.pos;
+			float lampMinX = 1e30f, lampMinY = 1e30f, lampMaxX = -1e30f, lampMaxY = -1e30f;
+			if (Exact) {
+				const float p[3] = { centre.x - eye.x, centre.y - eye.y, centre.z - eye.z };
+				const float z = p[0] * forward[0] + p[1] * forward[1] + p[2] * forward[2];
+				const float x = p[0] * right[0] + p[1] * right[1] + p[2] * right[2];
+				const float y = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+				float xLo, xHi, yLo, yHi;
+				if (!AxisRange(x, z, reach, nearClip, xLo, xHi) || !AxisRange(y, z, reach, nearClip, yLo, yHi)) continue;
+				lampMinX = screenX(xLo); lampMaxX = screenX(xHi);
+				lampMinY = screenY(yHi); lampMaxY = screenY(yLo);
+			} else {
+				for (int corner = 0; corner < 8; corner++) {
+					const float p[3] = { centre.x + ((corner & 1) ? reach : -reach) - eye.x, centre.y + ((corner & 2) ? reach : -reach) - eye.y,
+						centre.z + ((corner & 4) ? reach : -reach) - eye.z };
+					const float z = p[0] * forward[0] + p[1] * forward[1] + p[2] * forward[2];
+					if (z < frustum.Near * 0.5f) return false;
+					const float x = p[0] * right[0] + p[1] * right[1] + p[2] * right[2];
+					const float y = p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+					const float ndcX = (2.0f * x / z - (frustum.Right + frustum.Left)) / frustumWidth;
+					const float ndcY = (2.0f * y / z - (frustum.Top + frustum.Bottom)) / frustumHeight;
+					const float sx = (ndcX + 1.0f) * 0.5f * port.Width, sy = (1.0f - ndcY) * 0.5f * port.Height;
+					lampMinX = (std::min)(lampMinX, sx); lampMaxX = (std::max)(lampMaxX, sx);
+					lampMinY = (std::min)(lampMinY, sy); lampMaxY = (std::max)(lampMaxY, sy);
+				}
+			}
+			if (lampMaxX < 0.0f || lampMaxY < 0.0f || lampMinX > (float)port.Width || lampMinY > (float)port.Height) continue;
+			anyOnScreen = true;
+			minX = (std::min)(minX, lampMinX); maxX = (std::max)(maxX, lampMaxX);
+			minY = (std::min)(minY, lampMinY); maxY = (std::max)(maxY, lampMaxY);
+		}
+		if (!anyOnScreen) { if (GpuTimer::Enabled) { StatDraws += 1; StatSkipped += 1; } return true; }
+		const LONG l = (LONG)(std::max)(0.0f, floorf(minX) - 1.0f);
+		const LONG t = (LONG)(std::max)(0.0f, floorf(minY) - 1.0f);
+		const LONG r = (LONG)(std::min)((float)port.Width, ceilf(maxX) + 1.0f);
+		const LONG b = (LONG)(std::min)((float)port.Height, ceilf(maxY) + 1.0f);
+		if (r <= l || b <= t) { if (GpuTimer::Enabled) { StatDraws += 1; StatSkipped += 1; } return true; }
+		return false;
+	}
+
 	inline Result Before(const PointShadowForward::RenderPassView* pass, bool world, bool ownColour) {
 		Scissored = false;
 		if (!Enabled || !LampOnlyPass || !world || !pass || !pass->numLights || !pass->lights) return Draw;

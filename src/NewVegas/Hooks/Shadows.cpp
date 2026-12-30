@@ -33,8 +33,9 @@ void __fastcall RenderShadowMapHook(void* apThis, UInt32) {
 
 // The second child of a tree's node holds its leaves; name it so it can be told apart later.
 static void NameTreeLeaves(BSTreeNode* TreeNode) {
+	if (!TreeNode || !TreeNode->m_children.data || TreeNode->m_children.end <= 1) return;
 	auto* leavesChild = TreeNode->m_children.data[1];
-	leavesChild->SetName("Leaves");
+	if (leavesChild) leavesChild->SetName("Leaves");
 }
 
 __declspec(naked) void LeavesNodeNameHook() {

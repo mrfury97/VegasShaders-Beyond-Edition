@@ -695,6 +695,36 @@ void RenderRect::RescaleGameSurfaces(IDirect3DDevice9* Device) {
 	GameRescaleList.clear();
 }
 
+void RenderRect::ReleaseResources() {
+	for (auto& kv : RescaleTemps) {
+		if (kv.second.Surface) { kv.second.Surface->Release(); kv.second.Surface = nullptr; }
+		if (kv.second.Texture) { kv.second.Texture->Release(); kv.second.Texture = nullptr; }
+	}
+	RescaleTemps.clear();
+	RescaleList.clear();
+	for (RescaleTemp& tmp : GameRescaleTemps) {
+		if (tmp.Surface) { tmp.Surface->Release(); tmp.Surface = nullptr; }
+		if (tmp.Texture) { tmp.Texture->Release(); tmp.Texture = nullptr; }
+	}
+	GameRescaleTemps.clear();
+	ClearGameRescales();
+}
+
+void ShaderManager::OnDeviceLost() {
+	Chain.ReleaseResources();
+	RenderRect::ReleaseResources();
+	if (FrameVertex) { FrameVertex->Release(); FrameVertex = nullptr; }
+	if (FrameVertexRect) { FrameVertexRect->Release(); FrameVertexRect = nullptr; }
+	FrameVertexRectScale[0] = FrameVertexRectScale[1] = 0.0f;
+}
+
+void ShaderManager::OnDeviceReset() {
+	if (!FrameVertex && TheRenderManager && TheRenderManager->device) {
+		CreateFrameVertex(TheRenderManager->width, TheRenderManager->height, &FrameVertex);
+	}
+	if (Effects.ShadowsExteriors) Effects.ShadowsExteriors->OnDeviceReset();
+}
+
 
 /*
 * Makes an effect, files it under its name, then runs its setup in order: settings, constants, textures, shader.
@@ -991,10 +1021,10 @@ void ShaderManager::UpdateConstants() {
 		}
 	}
 
-	Sky* const theSky = Tes->sky;
-	NiNode* const sunNode = theSky->sun->RootNode;
-	TESWeather* const weather = theSky->firstWeather;
-	TESObjectCELL* const cell = Player->parentCell;
+	Sky* const theSky = Tes ? Tes->sky : nullptr;
+	NiNode* const sunNode = (theSky && theSky->sun) ? theSky->sun->RootNode : nullptr;
+	TESWeather* const weather = theSky ? theSky->firstWeather : nullptr;
+	TESObjectCELL* const cell = Player ? Player->parentCell : nullptr;
 	// The optional passes are off until an effect asks for them below (orthoSky: UNOFFICIAL Skylighting v2, AmbientOcclusionEffect::UpdateConstants).
 	orthoRequired = orthoSkyRequired = false;
 	avglumaRequired = Effects.Debug->Enabled;	// the debug view shows the average luma
@@ -1571,7 +1601,7 @@ void ShaderManager::ProcessLazyEffectLoads() {
 			TheSettingManager->SetMenuShaderEnabled(effect->Name, false);
 			char failure[256];
 			snprintf(failure, sizeof(failure), "Error: Couldn't enable effect %s", effect->Name);
-			InterfaceManager->ShowMessage(failure);
+			if (InterfaceManager) InterfaceManager->ShowMessage(failure);
 			Logger::Log("%s", failure);
 		}
 	}
@@ -2231,6 +2261,7 @@ bool ShaderManager::LoadShader(NiD3DPixelShader* Shader) {
 
 
 void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPointLight* LightsList[], NiSpotLight* SpotLightList[]) {
+	if (!Player) return;
 	const D3DXVECTOR4 playerAt = Player->pos.toD3DXVEC4();
 	TimeLogger lightsClock;
 
@@ -2299,7 +2330,7 @@ void ShaderManager::GetNearbyLights(ShadowSceneLight* ShadowLightsList[], NiPoin
 		!lampCfg->Forward.LampModelShadows || lampCfg->Forward.InvisibleShadowFromLamp > 0.0f || !LampFixtures::NoShadowWords.empty() || logLamps ||
 		lampCfg->Forward.SkipOwnFixture ||	// UNOFFICIAL 2026-11-11 (its fixture list)
 		(lampCfg->Forward.ShadowClusterEnabled && lampCfg->Forward.ShadowClusterInvisibleOnly));	// (they need the cell's lamps listed)
-	if (classifyLamps) LampFixtures::Update(Player->parentCell, logLamps);
+	if (classifyLamps && Player && Player->parentCell) LampFixtures::Update(Player->parentCell, logLamps);
 	LampFixtures::LogModels = logLamps;
 
 	auto reachesView = [&](const D3DXVECTOR4& lightPosition, float reach) {
@@ -3291,7 +3322,7 @@ void ShaderManager::RenderEffectsPreTonemapping(IDirect3DSurface9* RenderTarget)
 	// and this frame's starts at "not run". (Before the early returns: a frame without the chain ran no RR either.)
 	Upscaler::RayReconstructionFrameBegin();
 	// Nothing while NVR is switched off, before a cell exists, or under a terminal/lockpick screen once its background is ready.
-	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player->parentCell) return;
+	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell) return;
 	if (GameState.OverlayIsOn && TESMain::IsMenuBackgroundReady()) return;
 	// UNOFFICIAL 2026-10-30 DLSS Ray Reconstruction (review): the frame's plan for the RR point, before the RT point and every RT denoiser
 	// that asks Upscaler::RayReconstructionWantsRaw (false with RayReconstruction off: nothing changes).
@@ -3409,7 +3440,7 @@ void ShaderManager::RenderEffects(IDirect3DSurface9* RenderTarget) {
 	// effects-off run still logs its real frame time for comparison. This is the last NVR call
 	// of the frame, after the pre-tonemap chain, so the toggle takes effect from the next frame.
 	static CpuTimer frameIntervalTimer("Frame interval (CPU)");
-	if (Player->parentCell && !InterfaceManager->IsActive(Menu::kMenuType_Loading) && Global->OnKeyDown(0x44)) {
+	if (Player && Player->parentCell && InterfaceManager && !InterfaceManager->IsActive(Menu::kMenuType_Loading) && Global->OnKeyDown(0x44)) {
 		GpuTimer::Enabled = !GpuTimer::Enabled;
 		Logger::Log("GPU PROFILE P78 test (forward quality + culling + lamp trims) %s (F10), effects %s, D3D9 runtime: %s", GpuTimer::Enabled ? "enabled" : "paused",
 			TheSettingManager->SettingsMain.Main.RenderEffects ? "on" : "OFF", TheRenderManager->D3D9RuntimeDescription());
@@ -3425,13 +3456,13 @@ void ShaderManager::RenderEffects(IDirect3DSurface9* RenderTarget) {
 		static TESObjectCELL* lastCell = nullptr;
 		static unsigned framesSinceTransition = 1000;
 		TESObjectCELL* cell = Player ? Player->parentCell : nullptr;
-		if (cell != lastCell || InterfaceManager->IsActive(Menu::kMenuType_Loading)) { lastCell = cell; framesSinceTransition = 0; }
+		if (cell != lastCell || (InterfaceManager && InterfaceManager->IsActive(Menu::kMenuType_Loading))) { lastCell = cell; framesSinceTransition = 0; }
 		else framesSinceTransition++;
 		const double interval = frameIntervalTimer.Tick();
 		if (interval > 0.0) TheFrameTimeMonitor().Add(interval, framesSinceTransition < 180);
 	}
 	// Nothing while NVR is off, before a cell exists, or under a terminal/lockpick screen (the effects would show through it).
-	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player->parentCell || GameState.OverlayIsOn) return;
+	if (!TheSettingManager->SettingsMain.Main.RenderEffects || !Player || !Player->parentCell || GameState.OverlayIsOn) return;
 
 	TimeLogger chainClock;
 	static CpuTimer postChainCpuTimer("Post chain (CPU)");
@@ -3588,6 +3619,36 @@ void FrameChain::Publish() {
 	TheTextureManager->RenderedSurface = Surf[Current];
 }
 
+void FrameChain::ReleasePair(Pair& pair) {
+	for (int s = 0; s < 2; s++) {
+		if (pair.Surface[s]) { pair.Surface[s]->Release(); pair.Surface[s] = nullptr; }
+		if (pair.Texture[s]) { pair.Texture[s]->Release(); pair.Texture[s] = nullptr; }
+	}
+	pair.Format = D3DFMT_UNKNOWN;
+	pair.Width = 0;
+	pair.Height = 0;
+	pair.LastUsedSeq = 0;
+}
+
+void FrameChain::ReleaseResources() {
+	if (Active) {
+		if (GameTexture) { GameTexture->Release(); GameTexture = nullptr; }
+		if (TheTextureManager) {
+			TheTextureManager->RenderedTexture = SavedTexture;
+			TheTextureManager->RenderedSurface = SavedSurface;
+		}
+		Active = false;
+	}
+	GameTarget = nullptr;
+	SavedTexture = nullptr;	// borrowed
+	SavedSurface = nullptr;	// borrowed
+	Tex[0] = Tex[1] = nullptr;
+	Surf[0] = Surf[1] = nullptr;
+	FinalEffect = nullptr;
+	FinalWritten = false;
+	for (int i = 0; i < 2; i++) ReleasePair(Pairs[i]);
+}
+
 bool FrameChain::EnsureTexture(Pair& pair, int slot) {
 	if (pair.Texture[slot]) return true;
 	if (FAILED(TheRenderManager->device->CreateTexture(pair.Width, pair.Height, 1, D3DUSAGE_RENDERTARGET, pair.Format,
@@ -3623,8 +3684,16 @@ bool FrameChain::Begin(IDirect3DSurface9* gameTarget) {
 			index = i;
 		}
 	}
-	if (index < 0) return false; // a third format: stay on the legacy path rather than churn
+	if (index < 0) {
+		// Evict and recreate the least-recently-used Pair slot on resolution change or 3rd format instead of permanently disabling FrameChain.
+		index = (Pairs[0].LastUsedSeq <= Pairs[1].LastUsedSeq) ? 0 : 1;
+		ReleasePair(Pairs[index]);
+		Pairs[index].Format = desc.Format;
+		Pairs[index].Width = desc.Width;
+		Pairs[index].Height = desc.Height;
+	}
 	Pair& pair = Pairs[index];
+	pair.LastUsedSeq = ++UseSeq;
 
 	// Use the game target itself as one buffer when it is a texture level (not the back buffer).
 	// Single-level only: NVR's own buffers have no mip chain, and effects that sample the rendered

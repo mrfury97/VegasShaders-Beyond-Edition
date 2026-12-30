@@ -27,6 +27,13 @@ namespace DeferredFog {
 		return true;
 	}
 
+	inline void Release() {
+		if (Copy) { Copy->Release(); Copy = nullptr; }
+		if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
+		CopyMade = {};
+		CopyFailed = false;
+	}
+
 	// The frame as it is now (target), copied for the pass to read (fp16 to fp16: exact). Null when it could not be made (the pass then adds plainly).
 	inline IDirect3DTexture9* FrameCopy(IDirect3DDevice9* d, IDirect3DSurface9* target) {
 		if (CopyFailed || !target) return nullptr;
@@ -35,7 +42,9 @@ namespace DeferredFog {
 		if (!CopyTex || CopyMade.Width != t.Width || CopyMade.Height != t.Height || CopyMade.Format != t.Format) {
 			if (Copy) { Copy->Release(); Copy = nullptr; }
 			if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
-			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || !CopyTex || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+				if (Copy) { Copy->Release(); Copy = nullptr; }
+				if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
 				CopyFailed = true;
 				Logger::Log("[WARNING] UNOFFICIAL DeferredFog: could not make the frame's copy: the deferred passes add their light plainly under fog (logged once)");
 				return nullptr;

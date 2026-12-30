@@ -492,3 +492,75 @@ void TextureManager::DumpToFile(IDirect3DTexture9* Source, const char* FileName)
 	D3DXSaveSurfaceToFileA(target.c_str(), D3DXIFF_JPG, top, NULL, NULL);
 	top->Release();
 }
+
+void TextureManager::OnDeviceLost() {
+	const bool nvapi = TheRenderManager && !TheRenderManager->DXVK;
+	auto releaseDepth = [&](IDirect3DTexture9*& tex) {
+		if (!tex) return;
+		if (nvapi) NvAPI_D3D9_UnregisterResource(tex);
+		tex->Release();
+		tex = nullptr;
+	};
+	if (DeferredDepth::Texture && !DeferredDepth::SharedWithWorld) releaseDepth(DeferredDepth::Texture);
+	else DeferredDepth::Texture = nullptr;
+	releaseDepth(DepthTexture);
+	releaseDepth(DepthTextureViewModel);
+	releaseDepth(TerrainBlendDepthTexture);
+	releaseDepth(ParticleDepthTexture);
+
+	// Release all D3DPOOL_DEFAULT render targets tracked in Targets (including Source, Rendered, DeferredDepthLinear, effect targets).
+	for (OwnedTarget& t : Targets) {
+		IDirect3DTexture9* tex = t.Texture ? *t.Texture : nullptr;
+		IDirect3DSurface9* surf = t.Surface ? *t.Surface : nullptr;
+		if (tex || surf) ForgetTarget(t.Name, tex, surf);
+		if (t.Surface && *t.Surface) { (*t.Surface)->Release(); *t.Surface = nullptr; }
+		if (t.Texture && *t.Texture) { (*t.Texture)->Release(); *t.Texture = nullptr; }
+	}
+}
+
+void TextureManager::OnDeviceReset() {
+	if (!TheRenderManager || !TheRenderManager->device) return;
+	IDirect3DDevice9* dev = TheRenderManager->device;
+	const UInt32 screenW = TheRenderManager->width;
+	const UInt32 screenH = TheRenderManager->height;
+	const bool nvapi = !TheRenderManager->DXVK;
+
+	auto remakeDepth = [&](IDirect3DTexture9*& tex, const char* label) {
+		if (tex) return;
+		if (SUCCEEDED(MakeReadableDepth(dev, screenW, screenH, &tex)) && tex) {
+			if (nvapi) NvAPI_D3D9_RegisterResource(tex);
+		} else {
+			tex = nullptr;
+			Logger::Log("[ERROR] TextureManager::OnDeviceReset: failed to recreate %s (%ux%u INTZ).", label, screenW, screenH);
+		}
+	};
+	remakeDepth(DepthTexture, "TESR_DepthBufferWorld");
+	remakeDepth(DepthTextureViewModel, "TESR_DepthBufferViewModel");
+	if (TheSettingManager && (TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled") || TheSettingManager->GetSettingI("Main.Main.Performance", "NvrDxvkDisplacement")))
+		remakeDepth(TerrainBlendDepthTexture, "TESR_TerrainBlendDepth");
+	if (TheSettingManager && TheSettingManager->GetSettingI("Shaders.Particles.Status", "Enabled"))
+		remakeDepth(ParticleDepthTexture, "TESR_ParticleDepth");
+	if (DeferredDepth::Mode > 0) {
+		if (DeferredDepth::SharedWithWorld) DeferredDepth::Texture = DepthTexture;
+		else remakeDepth(DeferredDepth::Texture, "TESR_DeferredDepth");
+		DeferredDepth::Width = screenW;
+		DeferredDepth::Height = screenH;
+	}
+
+	// Recreate every tracked OwnedTarget at its recorded (or parked 1x1) size.
+	for (OwnedTarget& t : Targets) {
+		if (!t.Texture || !t.Surface || *t.Texture) continue;
+		const UINT w = t.Parked ? 1u : (UINT)t.Width;
+		const UINT h = t.Parked ? 1u : (UINT)t.Height;
+		const UINT levels = t.Mipmaps ? 0u : 1u;
+		const DWORD usage = t.Mipmaps ? (D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP) : D3DUSAGE_RENDERTARGET;
+		if (SUCCEEDED(dev->CreateTexture(w, h, levels, usage, t.Format, D3DPOOL_DEFAULT, t.Texture, NULL)) && *t.Texture &&
+			SUCCEEDED((*t.Texture)->GetSurfaceLevel(0, t.Surface)) && *t.Surface) {
+			if (t.Parked) dev->ColorFill(*t.Surface, NULL, 0);
+		} else {
+			if (*t.Surface) { (*t.Surface)->Release(); *t.Surface = nullptr; }
+			if (*t.Texture) { (*t.Texture)->Release(); *t.Texture = nullptr; }
+			Logger::Log("[ERROR] TextureManager::OnDeviceReset: failed to recreate %s (%ux%u fmt %u).", t.Name.c_str(), w, h, (unsigned)t.Format);
+		}
+	}
+}

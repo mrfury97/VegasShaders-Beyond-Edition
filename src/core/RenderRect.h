@@ -77,4 +77,5 @@ namespace RenderRect {
 	void RescaleGameSurfaces(IDirect3DDevice9* Device);
 	void ClearGameRescales();
 	void ForgetSurface(IDirect3DSurface9* Surface);	// UNOFFICIAL 2026-11-12 (memleak): a registered buffer is being released: its spare too
+	void ReleaseResources();	// release all D3DPOOL_DEFAULT RescaleTemps and GameRescaleTemps on device lost/reset
 }

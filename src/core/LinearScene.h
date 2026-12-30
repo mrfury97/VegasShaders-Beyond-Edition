@@ -63,11 +63,25 @@ namespace LinearScene {
 	inline DIPFn NextDIP = nullptr;
 	inline DPFn NextDP = nullptr;
 
+	inline void ReleaseResources() {
+		if (Copy) { Copy->Release(); Copy = nullptr; }
+		if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
+		if (ConvertDummySurf) { ConvertDummySurf->Release(); ConvertDummySurf = nullptr; }
+		if (ConvertDummyTex) { ConvertDummyTex->Release(); ConvertDummyTex = nullptr; }
+		if (ConvertPS) { ConvertPS->Release(); ConvertPS = nullptr; }
+		DxvkCompute::Drop(ConvertComputePipe);
+		ConvertComputeTried = false;
+		ConvertComputeFailed = false;
+		Made = {};
+	}
+
 	inline bool MakeResources(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
 		if (CopyTex && Made.Width == t.Width && Made.Height == t.Height && Made.Format == t.Format) return true;
 		if (Copy) { Copy->Release(); Copy = nullptr; }
 		if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
-		if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+		if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex, NULL)) || !CopyTex || FAILED(CopyTex->GetSurfaceLevel(0, &Copy))) {
+			if (Copy) { Copy->Release(); Copy = nullptr; }
+			if (CopyTex) { CopyTex->Release(); CopyTex = nullptr; }
 			Logger::Log("UNOFFICIAL LinearScene: could not make the frame's copy (%ux%u format %u)", t.Width, t.Height, (unsigned)t.Format);
 			Fail.Set("could not make the frame's copy");
 			return false;
@@ -107,8 +121,10 @@ namespace LinearScene {
 			if (!ConvertComputePipe) { ConvertComputeFailed = true; return false; }
 		}
 		if (!ConvertDummySurf) {
-			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ConvertDummyTex, NULL)) ||
-				FAILED(ConvertDummyTex->GetSurfaceLevel(0, &ConvertDummySurf))) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ConvertDummyTex, NULL)) || !ConvertDummyTex ||
+				FAILED(ConvertDummyTex->GetSurfaceLevel(0, &ConvertDummySurf)) || !ConvertDummySurf) {
+				if (ConvertDummySurf) { ConvertDummySurf->Release(); ConvertDummySurf = nullptr; }
+				if (ConvertDummyTex) { ConvertDummyTex->Release(); ConvertDummyTex = nullptr; }
 				ConvertComputeFailed = true;
 				return false;
 			}

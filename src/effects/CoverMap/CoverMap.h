@@ -41,6 +41,7 @@ public:
 
 	// RenderEffectsPreTonemapping, before SnowAccumulation: updates the map when needed and sets the readers' constants.
 	void	RenderUpdate(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget);
+	void	OnDeviceLost();
 	// RenderEffects, last: the debug view (PersistentDebugView), through the frame chain.
 	void	RenderDebug(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* SourceSurface);
 

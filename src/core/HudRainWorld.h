@@ -59,6 +59,14 @@ namespace HudRainWorld {
 		CopyW = CopyH = 0;
 	}
 
+	inline void ReleaseResources() {
+		ReleaseCopy();
+		if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+		if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
+		ComputeTried = false;
+		ComputeFailed = false;
+	}
+
 	inline bool EnsureAlbedoCopy(IDirect3DDevice9* d, UINT w, UINT h, D3DFORMAT fmt) {
 		if (CopyTex && CopySurf && CopyW == w && CopyH == h && CopyFmt == fmt) return true;
 		ReleaseCopy();

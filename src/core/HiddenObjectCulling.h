@@ -175,6 +175,33 @@ namespace HiddenObjectCulling {
 	}
 	inline void EndWorld() { Active = false; LampPass = false; Pending = nullptr; }
 
+	// Pre-BeginPass skip in RenderPassImmediatelyHook (0x00B994F0) so skipping a hidden object's lamp pass
+	// never leaves non-volatile constants un-uploaded inside RenderPassStandardHook / RenderPassSkinnedHook.
+	inline bool ShouldSkipEarly(const void* pass, UInt32 passId, bool world) {
+		if (!Active || !world || !pass) return false;
+		const UInt16 e = (UInt16)passId;
+		if (!((e >= 0x132 && e <= 0x13C && e != 0x137) || (e >= 0x13E && e <= 0x148 && e != 0x143))) return false;
+		const UInt8* geometry = *(const UInt8* const*)pass;
+		if (!geometry) return false;
+		StateCacheSlot& cs = StateCacheOf(geometry);
+		State* sp = (cs.geo == geometry) ? cs.state : nullptr;
+		if (!sp) {
+			auto it = States.find(geometry);
+			if (it == States.end()) return false;
+			sp = &it->second;
+			cs = { geometry, sp };
+		}
+		State& s = *sp;
+		if (s.frame == FrameNo && s.hidden) {
+			s.lastSeen = FrameNo;
+			if (s.passes < 0xFFFF) s.passes++;
+			BeatSeries::Add(BeatSeries::LampPassesHidden);
+			if (GpuTimer::Enabled) StatSkipped += 1;
+			return true;
+		}
+		return false;
+	}
+
 	// Before an object's pass in the world scene. True: skip the pass (a later pass of a hidden object). Otherwise the
 	// draw goes ahead; when it has to be measured, an occlusion query has begun and After() ends it.
 	inline bool Before(const void* pass, bool world) {

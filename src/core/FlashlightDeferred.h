@@ -42,6 +42,15 @@ namespace FlashlightDeferred {
 	}
 	inline unsigned CanRunFrame = 0;
 	inline bool CanRunValid = false, CanRunCached = false;
+	inline void ReleaseResources() {
+		if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+		if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
+		DxvkCompute::Drop(ComputePipeline);
+		DxvkCompute::Drop(ComputeUbo);
+		ComputeTried = false;
+		ComputeFailed = false;
+	}
+
 	inline bool ComputeCanRun() {
 		if (ComputeFailed) return false;
 		if (LeanHooks::On && TheFrameRateManager && LeanHooks::OnFrameThread()) {
@@ -351,8 +360,10 @@ namespace FlashlightDeferred {
 			Logger::Log("UNOFFICIAL FlashlightDeferred: Vulkan compute path ready (Compute\\FlashlightDeferred.spv)");
 		}
 		if (!ComputeRt0DummySurf) {
-			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) ||
-				FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf))) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &ComputeRt0DummyTex, NULL)) || !ComputeRt0DummyTex ||
+				FAILED(ComputeRt0DummyTex->GetSurfaceLevel(0, &ComputeRt0DummySurf)) || !ComputeRt0DummySurf) {
+				if (ComputeRt0DummySurf) { ComputeRt0DummySurf->Release(); ComputeRt0DummySurf = nullptr; }
+				if (ComputeRt0DummyTex) { ComputeRt0DummyTex->Release(); ComputeRt0DummyTex = nullptr; }
 				ComputeFailed = true;
 				return false;
 			}

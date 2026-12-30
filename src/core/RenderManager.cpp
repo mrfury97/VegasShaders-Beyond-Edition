@@ -354,15 +354,17 @@ void RenderManager::Initialize() {
 	IsSaveGameScreenShot = false;
 
 	IDirect3D9* d3d = NULL;
-	device->GetDirect3D(&d3d);
-	D3DDISPLAYMODE displayMode;
-	d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &displayMode);
-	RESZ = d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, displayMode.Format, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, (D3DFORMAT)MAKEFOURCC('R','E','S','Z')) == D3D_OK;
-	D3DADAPTER_IDENTIFIER9 adapter = {};
-	if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &adapter)))
-		Logger::Log("Graphics adapter as reported to the game: %s (vendor %04lX, device %04lX)", adapter.Description, adapter.VendorId, adapter.DeviceId);
-	LogWindowsDisplayAdapters(adapter.Description);
-	d3d->Release();
+	RESZ = false;
+	if (device && SUCCEEDED(device->GetDirect3D(&d3d)) && d3d) {
+		D3DDISPLAYMODE displayMode = {};
+		if (SUCCEEDED(d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &displayMode)))
+			RESZ = d3d->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, displayMode.Format, D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE, (D3DFORMAT)MAKEFOURCC('R','E','S','Z')) == D3D_OK;
+		D3DADAPTER_IDENTIFIER9 adapter = {};
+		if (SUCCEEDED(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &adapter)))
+			Logger::Log("Graphics adapter as reported to the game: %s (vendor %04lX, device %04lX)", adapter.Description, adapter.VendorId, adapter.DeviceId);
+		LogWindowsDisplayAdapters(adapter.Description);
+		d3d->Release();
+	}
 
 	// The depth resolve path follows what the D3D9 layer offers, not the GPU brand: AMD and Intel drivers
 	// offer RESZ; NVAPI works only with NVIDIA's own D3D9 driver. (This used to log "AMD/Intel detected" for

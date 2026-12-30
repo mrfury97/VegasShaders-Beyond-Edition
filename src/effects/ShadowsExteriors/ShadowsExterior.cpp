@@ -936,6 +936,48 @@ static void MakeCascadeSurfaces(ShadowsExteriorEffect& fx, ULONG cascadeSize, UL
 	fx.Constants.ShadowBlur.x = 1.0f / (float)atlasSize;
 }
 
+void ShadowsExteriorEffect::OnDeviceLost() {
+	auto drop = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+	drop(ShadowAtlasDepthSurface);
+	drop(ShadowAtlasSurfaceMSAA);
+	drop(ShadowAtlasVertexBuffer);
+	drop(ShadowMapOrthoDepthSurface);
+	drop(Textures.ShadowCubeMapDepthSurface);
+	for (int i = 0; i < ShadowCubeMapsMax; i++) {
+		ReleaseCubeMap(i, false);
+		ReleaseCubeMap(i, true);
+	}
+	drop(CharacterMapSurface);
+	drop(CharacterMapTexture);
+	drop(CharacterMapDepthSurface);
+	CharacterMapSizeCreated = 0;
+	for (int i = 0; i < CharacterNpcMax; i++) {
+		drop(CharacterNpcSurface[i]);
+		drop(CharacterNpcTexture[i]);
+	}
+	drop(CharacterNpcDepthSurface);
+	CharacterNpcSizeCreated = 0;
+	CharacterNpcCountCreated = 0;
+	CharacterNpcLive = 0;
+	drop(ShadowDynamicDepthSurface);
+	ShadowDynamicSize = 0;
+	ShadowDynamicNeedsClear = true;
+	DeferredFadeFailed = false;
+	DeferredDynamicFailed = false;
+}
+
+void ShadowsExteriorEffect::OnDeviceReset() {
+	const ULONG cascadeSize = Settings.ShadowMaps.CascadeResolution;
+	const ULONG atlasSize = cascadeSize * 2;
+	MakeCascadeSurfaces(*this, cascadeSize, atlasSize);
+	const ULONG orthoSize = Settings.OrthoMap.Resolution;
+	if (!ShadowMapOrthoDepthSurface)
+		TheRenderManager->device->CreateDepthStencilSurface(orthoSize, orthoSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &ShadowMapOrthoDepthSurface, NULL);
+	const ULONG cubeSize = Settings.Interiors.ShadowCubeMapSize;
+	if (!Textures.ShadowCubeMapDepthSurface)
+		TheRenderManager->device->CreateDepthStencilSurface(cubeSize, cubeSize, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &Textures.ShadowCubeMapDepthSurface, NULL);
+}
+
 void ShadowsExteriorEffect::RegisterTextures() {
 	TerrainShadows.RegisterTextures();	// UNOFFICIAL 2026-10-19
 	RtSunShadows::RegisterForwardTexture();	// UNOFFICIAL 2026-11-13 ForwardLookup: TESR_RtSunForward (nothing unless compiled in)

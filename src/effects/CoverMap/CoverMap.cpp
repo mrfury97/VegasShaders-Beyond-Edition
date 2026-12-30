@@ -227,6 +227,15 @@ bool CoverMapEffect::EnsureMap(IDirect3DDevice9* Device) {
 	return false;
 }
 
+void CoverMapEffect::OnDeviceLost() {
+	ReleaseMap();
+	DxvkCompute::Drop(extUpdate.Pipeline); extUpdate.Tried = false;
+	DxvkCompute::Drop(extDebug.Pipeline); extDebug.Tried = false;
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0;
+	mapFailed = false;
+	mapValid = false;
+}
+
 void CoverMapEffect::ReleaseMap() {
 	for (int i = 0; i < 2; i++) {
 		if (mapSurface[i]) { mapSurface[i]->Release(); mapSurface[i] = nullptr; }

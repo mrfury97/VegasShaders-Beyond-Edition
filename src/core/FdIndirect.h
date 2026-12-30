@@ -120,8 +120,10 @@ namespace FdIndirect {
 			}
 		}
 		if (!NormalsDummySurf) {
-			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &NormalsDummyTex, NULL)) ||
-				FAILED(NormalsDummyTex->GetSurfaceLevel(0, &NormalsDummySurf))) {
+			if (FAILED(d->CreateTexture(1, 1, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &NormalsDummyTex, NULL)) || !NormalsDummyTex ||
+				FAILED(NormalsDummyTex->GetSurfaceLevel(0, &NormalsDummySurf)) || !NormalsDummySurf) {
+				if (NormalsDummySurf) { NormalsDummySurf->Release(); NormalsDummySurf = nullptr; }
+				if (NormalsDummyTex) { NormalsDummyTex->Release(); NormalsDummyTex = nullptr; }
 				NormalsCompFailed = true;
 				return false;
 			}
@@ -290,5 +292,24 @@ namespace FdIndirect {
 		ALMade = true;
 		if (metalSplit && gain != ALLoggedGain) { ALLoggedGain = gain; Logger::Log("UNOFFICIAL DeferredALAlbedo: AmbientLight's bounce takes the G-buffer's albedo x (1 - metal) x %.2f (DeferredALAlbedoGain)", gain); }
 		return ALAlbedoTarget.Texture;
+	}
+
+	inline void ReleaseResources() {
+		Normals.Release();
+		Normals.Failed = false;
+		if (NormalsPS) { NormalsPS->Release(); NormalsPS = nullptr; }
+		NormalsPSFailed = false;
+		if (NormalsDummySurf) { NormalsDummySurf->Release(); NormalsDummySurf = nullptr; }
+		if (NormalsDummyTex) { NormalsDummyTex->Release(); NormalsDummyTex = nullptr; }
+		DxvkCompute::Drop(NormalsCompPipe);
+		DxvkCompute::Drop(NormalsCompUbo);
+		NormalsCompTried = false;
+		NormalsCompFailed = false;
+		NormalsMade = false;
+		ALAlbedoTarget.Release();
+		ALAlbedoTarget.Failed = false;
+		if (ALPS) { ALPS->Release(); ALPS = nullptr; }
+		ALPSFailed = false;
+		ALMade = false;
 	}
 }

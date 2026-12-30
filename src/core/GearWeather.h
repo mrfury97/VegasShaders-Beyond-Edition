@@ -369,11 +369,21 @@ namespace GearWeather {
 	inline void BeginTagging(NiNode* weaponNode) { Tagging = Live && Pass; PartCount = 0; WeaponNode = weaponNode; NearestPart = -1.0f; }
 	inline void EndTagging() { Tagging = false; }
 
+	inline void ReleaseResources() {
+		for (int k = 0; k < 2; k++) {
+			if (Copy[k]) { Copy[k]->Release(); Copy[k] = nullptr; }
+			if (CopyTex[k]) { CopyTex[k]->Release(); CopyTex[k] = nullptr; }
+		}
+		CopyMade = {};
+		PassFailed = false;
+	}
+
 	inline bool EnsureCopies(IDirect3DDevice9* d, const D3DSURFACE_DESC& t) {
 		if (CopyTex[0] && CopyMade.Width == t.Width && CopyMade.Height == t.Height && CopyMade.Format == t.Format) return true;
-		for (int k = 0; k < 2; k++) { if (Copy[k]) { Copy[k]->Release(); Copy[k] = nullptr; } if (CopyTex[k]) { CopyTex[k]->Release(); CopyTex[k] = nullptr; } }
+		ReleaseResources();
 		for (int k = 0; k < 2; k++)
-			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex[k], NULL)) || FAILED(CopyTex[k]->GetSurfaceLevel(0, &Copy[k]))) {
+			if (FAILED(d->CreateTexture(t.Width, t.Height, 1, D3DUSAGE_RENDERTARGET, t.Format, D3DPOOL_DEFAULT, &CopyTex[k], NULL)) || !CopyTex[k] || FAILED(CopyTex[k]->GetSurfaceLevel(0, &Copy[k]))) {
+				ReleaseResources();
 				Logger::Log("[ERROR] UNOFFICIAL GearWeather: could not make the G-buffer copies (%ux%u): no weather on the gear", t.Width, t.Height);
 				PassFailed = true;
 				return false;

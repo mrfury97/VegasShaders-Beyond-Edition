@@ -33,6 +33,7 @@ public:
 	static IDirect3DTexture9* GetPostReShadeTexture();
 	static void DisablePostReShadeCapture();
 	static void ReleasePostReShadeResources();
+	static void ReleaseDeviceResources();
 	static void SetHostOverlayHwnd(HWND hwnd);
 
 	static inline bool Loaded = false;	// a ReShade module is in the process (found at renderer start)

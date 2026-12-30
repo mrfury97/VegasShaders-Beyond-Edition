@@ -311,6 +311,8 @@ public:
 	int			PickCharacterNpcs(Character** out, int max, float maxDistance, NiNode* skip);	// the nearest people (head within maxDistance of the camera), nearest first
 
 	void		clearShadowsBuffer();
+	void		OnDeviceLost();
+	void		OnDeviceReset();
 	bool		ShouldRender() override;
 	// UNOFFICIAL 2026-10-25 (NVR DXVK): the shadow apply's pass as src\hlsl\NewVegas\Compute\ShadowsExteriors.frag (EffectRecord::ExtRender)
 	bool		ExtSupportsRenderRect() const override { return true; }

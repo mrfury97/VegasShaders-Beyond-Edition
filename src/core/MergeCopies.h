@@ -78,6 +78,7 @@ namespace MergeCopies {
 	// GrassFirst::MainListHook, right after PassSort's scope: plans the groups of the world's main list and times the hook (F10 on).
 	void ListBegin(void* accumulator, bool main, bool world, bool excluded);
 	void ListEnd();
+	void ReleaseResources();
 	struct ListScope {
 		bool on;
 		ListScope(void* accumulator, UInt32 first, UInt32 last, SInt32 group, bool world, bool excluded) : on(first == 1 && last == 0x25B && group < 0 && world) {

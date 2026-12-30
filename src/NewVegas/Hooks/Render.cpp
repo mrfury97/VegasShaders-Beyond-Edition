@@ -1080,7 +1080,7 @@ void __fastcall RenderHook(Main* This, UInt32 edx, BSRenderedTexture* RenderedTe
 	PrepareSceneCameras();
 	TerrainErosion::Update();   // [Shaders.Terrain.Erosion]
 
-	AssetBank::Tick(TheRenderManager->device);	// UNOFFICIAL 2026-12-06 1.10-assetbank: poll 64-bit helper completions & sync semaphores
+	if (!ImGuiManager::IsDeviceLost()) AssetBank::Tick(TheRenderManager->device);	// UNOFFICIAL 2026-12-06 1.10-assetbank: poll 64-bit helper completions & sync semaphores
 	TextureOffload::BeginFrame(TheRenderManager->device, TheFrameRateManager ? (uint32_t)TheFrameRateManager->FrameNumber : 0u);
 	RmaosDraw::Upload();	// UNOFFICIAL _rmaos maps: the files read since last frame, made into textures (a few a frame)
 
@@ -3284,6 +3284,30 @@ namespace RmaosDraw {
 		Send(values, on ? map->Texture : (IDirect3DTexture9*)envMask);
 	}
 
+	// Pre-BeginPass check for RenderPassImmediatelyHook (0x00B994F0) so skipping 0x244-0x24B (including 0x248)
+	// never leaves non-volatile constants un-uploaded inside RenderPassStandardHook / RenderPassSkinnedHook.
+	static bool ShouldSkipEnvPassEarly(const PointShadowForward::RenderPassView* pass) {
+		if (!pass || pass->passEnum < 0x244 || pass->passEnum > 0x24B) return false;
+		EnsureChecked();
+		if (!Compiled) return false;
+		PBRShaders* pbr = TheShaderManager ? TheShaderManager->Shaders.PBR : nullptr;
+		if (!pbr || !pbr->RmaosSettings.On) return false;
+		NiGeometry* geo = pass->geometry;
+		BSShaderProperty* prop = geo ? (BSShaderProperty*)geo->GetProperty(NiProperty::PropertyType::kType_Shade) : nullptr;
+		if (!prop) return false;
+		const UInt32 flags = EyeMesh::Flags(prop);
+		if ((flags & ((1u << BSSP_EYE_ENVIRONMENT_MAPPING) | (1u << BSSP_WINDOW_ENVIRONMENT_MAPPING))) != 0) return false;
+		const UInt32 vtable = *(UInt32*)prop;
+		if ((vtable != 0x10AE0D0 && vtable != 0x10B9910) || (prop->ulFlags[0] & BSShaderProperty::Landscape)) return false;
+		BSShaderPPLightingProperty* lighting = (BSShaderPPLightingProperty*)prop;
+		const NiSourceTexture* diffuse = lighting->ppTextures[0] ? lighting->ppTextures[0][0] : nullptr;
+		if (!diffuse || !diffuse->ddsPath1 || !diffuse->ddsPath1[0]) return false;
+		auto known = ByTexture.find(diffuse);
+		if (known == ByTexture.end()) return false;
+		Map* map = known->second.Found;
+		return map && map->Texture != nullptr;
+	}
+
 	// UNOFFICIAL 2026-11-27: legacy additive env-map ("chrome") passes (0x244-0x24B) double-reflect and wash out authored _rmaos PBR surfaces
 	// now that _rmaos dielectrics + metals evaluate unified roughness-filtered IBL on the base pass. Skip on _rmaos assets except eyes/windows.
 	static bool ShouldSkipEnvPass(const PointShadowForward::RenderPassView* pass) {
@@ -3973,6 +3997,8 @@ namespace HandBlood {
 //    alpha-tested edges (the far wire 12-20/255, grass blades ~0.1% of the frame) whatever the settings (two states alternating
 //    with the shot's place), and the old lists put every on shot next to its off shot. With on and off two places apart (list
 //    grassfirst-p) on/off = off/off: wire max 4-8 vs 4-8, speckle +0.001 pt (d30 noon x2, night, dusk), frame -1.07 ms at d30.
+static bool ShouldSkipWaterDepthPass(const void* pass);
+
 namespace GrassFirst {
 	static const UInt32 kMainListCallSite = 0x00B65BED, kGrassCallSite = 0x00B65C2B, kRenderBatches = 0x00B63770;
 	static const UInt32 kRenderPassImmediately = 0x00B994F0, kEndPass = 0x00B988E0;
@@ -4930,8 +4956,35 @@ namespace GrassFirst {
 		}
 		// Must cull BEFORE BSBatchRenderer::RenderPassImmediately (0x00B994F0) calls BeginPass + SetShadersHook
 		// and ShadowLightShader::DisableNonVolatileConstantsForPass; skipping inside RenderPassStandardHook (0x00B98E80)
-		// leaves non-volatile constants never-uploaded and then disabled for the entire rest of the 0x248/0x95 batch.
-		if (ShaderSplit::CurrentContext == ShaderSplit::World) {
+		// or RenderPassSkinnedHook (0x00B99110) leaves non-volatile constants never-uploaded and then disabled for the entire rest of the 0x248/0x95 batch.
+		const bool isWorld = (ShaderSplit::CurrentContext == ShaderSplit::World);
+		if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && ShouldSkipWaterDepthPass(pass)) return;
+#if NVR_TEST_TOOLS
+		if (CasterView::Skip(pass, isWorld)) { if (MainListProf::InBatches) MainListProf::SkippedSum++; return; }
+#endif
+		if (DeferredRenderer::Skip(pass, isWorld || DeferredRenderer::ViewModelRoot != nullptr)) { if (MainListProf::InBatches) MainListProf::SkippedSum++; return; }
+		if (DeferredTransparents::Skip(pass, isWorld)) { if (MainListProf::InBatches) MainListProf::SkippedSum++; return; }
+		if (FoldFog::Skip(pass, isWorld)) { if (MainListProf::InBatches) MainListProf::SkippedSum++; return; }
+		if (FoldHighlights::Skip(pass, isWorld)) {
+#if NVR_TEST_TOOLS
+			LampsInOnePass::Census::NoteSkipped(pass);
+#endif
+			if (MainListProf::InBatches) MainListProf::SkippedSum++;
+			return;
+		}
+		if (RmaosDraw::ShouldSkipEnvPassEarly((const PointShadowForward::RenderPassView*)pass)) {
+			if (MainListProf::InBatches) MainListProf::SkippedSum++;
+			return;
+		}
+		if (HiddenObjectCulling::ShouldSkipEarly(pass, passId, isWorld)) {
+			if (MainListProf::InBatches) MainListProf::SkippedSum++;
+			return;
+		}
+		if (LampScissor::ShouldSkipEarly((const PointShadowForward::RenderPassView*)pass, passId, isWorld)) {
+			if (MainListProf::InBatches) MainListProf::SkippedSum++;
+			return;
+		}
+		if (isWorld) {
 			const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)pass;
 			if (rpv && rpv->geometry && rpv->geometry->m_pcName && TheRenderManager) {
 				const uint8_t* hud = *reinterpret_cast<const uint8_t* const*>(0x011D96C0u);
@@ -5343,8 +5396,9 @@ void __fastcall SetShadersHook(BSShader* This, UInt32 edx, UInt32 PassIndex) {
 	const bool profiling = ShaderSplit::FrameProfiled;
 	const double bindStart = profiling ? CpuTimer::NowMs() : 0.0;
 	void* geometrySlot = *(void**)0x011F91E0;
-	NiGeometry* Geometry = *(NiGeometry**)geometrySlot;
+	NiGeometry* Geometry = geometrySlot ? *(NiGeometry**)geometrySlot : nullptr;
 	NiD3DPass* Pass = *reinterpret_cast<NiD3DPass**>(0x0126F74C);
+	if (!Pass) { SetShaders(This, PassIndex); return; }
 	NiD3DVertexShaderEx* VertexShader = static_cast<NiD3DVertexShaderEx*>(Pass->VertexShader);
 	NiD3DPixelShaderEx* PixelShader = static_cast<NiD3DPixelShaderEx*>(Pass->PixelShader);
 	NiDX9RenderState* renderState = TheRenderManager->renderState;
@@ -6740,6 +6794,12 @@ static bool IsWaterDepthPassOutsideFrustum(NiGeometry* geo) {
 	return false;
 }
 
+static bool ShouldSkipWaterDepthPass(const void* pass) {
+	if (!gSkipWaterPlanarThisFrame || !gWaterDepthCull.valid || !pass) return false;
+	const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)pass;
+	return rpv->geometry && IsWaterDepthPassOutsideFrustum(rpv->geometry);
+}
+
 // Preserve masked EnvMap / LiveCube detail on first-person weapons authored with SF_SPECULAR=0 and SF_ENVIRONMENT_MAPPING=1
 // (no _rmaos map): their base pass has no METAL/SPECULAR bit in GBufferV2 and holds all steel wear/scratches in the _s env mask.
 // Suppress ReplaceForward (c36.x) and WithMetal dimming (c34.x) during their 0x244-0x24B env-map pass so EnvTemplate renders intact.
@@ -6793,30 +6853,19 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	HookTimer::Scope _htStd(HookTimer::kRenderPassStandardHook);
 	OnePassDepth::HookSeen = true;
 	if (OnePassDepth::InDepth) { DepthOnlyStandard(Pass, Arg2, Arg3, Arg4); return; }	// UNOFFICIAL LampsDepthFirst, step 1
-	if (ShaderSplit::CurrentContext == ShaderSplit::Reflections && gSkipWaterPlanarThisFrame && gWaterDepthCull.valid) {
-		const PointShadowForward::RenderPassView* rpv = (const PointShadowForward::RenderPassView*)Pass;
-		if (rpv && rpv->geometry && IsWaterDepthPassOutsideFrustum(rpv->geometry)) return;
-	}
 	TerrainProbe::Note((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL 2026-10-17 terrain study, diagnostic
 #if NVR_TEST_TOOLS
 	LampsInOnePass::Census::Note(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL, diagnostic (F10 only)
 	if (ShaderSplit::CurrentContext == ShaderSplit::World || ShaderSplit::CurrentContext == ShaderSplit::FirstPerson)	// UNOFFICIAL, diagnostic: PbrPopLog
 		PbrPop::PopLog::Note((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson ? 1 : 0);
-	if (CasterView::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL 2026-10-28, diagnostic: CasterView
 #endif
-	if (DeferredRenderer::Skip(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot))) return;	// UNOFFICIAL 2026-11-14 full deferred renderer: the lamp pass adds this light
-	if (DeferredTransparents::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL 2026-11-15 forward+ lit the object's lamps already
-	if (FoldFog::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL FoldFog: the object's lit pass fogged
-	if (FoldHighlights::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) {	// UNOFFICIAL FoldHighlights: drawn with the object's lamps
-#if NVR_TEST_TOOLS
-		LampsInOnePass::Census::NoteSkipped(Pass);	// diagnostic (F10 only)
-#endif
-		return;
-	}
+	// All geometry/pass skips (WaterDepthCull, CasterView, DeferredRenderer, DeferredTransparents, FoldFog, FoldHighlights,
+	// RmaosDraw::ShouldSkipEnvPassEarly, HiddenObjectCulling::ShouldSkipEarly, LampScissor::ShouldSkipEarly) run in
+	// RenderPassImmediatelyHook (0x00B994F0) before BeginPass/DisableNonVolatileConstantsForPass.
 	PassSums::BeforePass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World, TheRenderManager->device);	// UNOFFICIAL ExactPassSums
 	ClothWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL cloth wind
 	PlantWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-10-20 plant wind (cleaned by ClothWind::AfterDraw)
-	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
+	(void)HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// occlusion query setup only; lamp-pass skips handled in 0x00B994F0
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, false);
 	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
@@ -6825,7 +6874,6 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
 	}
 	RmaosDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL _rmaos maps
-	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); ClothWind::AfterDraw(TheRenderManager->device); return; }
 	NiGeometry* passGeo = ((const PointShadowForward::RenderPassView*)Pass)->geometry;
 	int hangsSkeleton = (passGeo && passGeo->skinInstance) ? 1 : -1;
 	auto getHangsOnSkeleton = [&]() -> bool {
@@ -6848,14 +6896,7 @@ void __cdecl RenderPassStandardHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32
 	// (2026-11-27 equip-weather: not a rigid mesh on a skeleton's bones: the dust's patches are fixed in the world too and slid over a carried weapon)
 	DustDraw::ForDraw(TheRenderManager->device, DustDraw::Compiled && ShaderSplit::CurrentContext == ShaderSplit::World && !getHangsOnSkeleton());	// 2026-11-04: a static mesh in the world scene takes dust
 	ForwardShadowsForPass(Pass, ruleHint, hangsSkeleton, materialStaged);
-	if (LampScissor::Before((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World, false) == LampScissor::Skip) {
-		HiddenObjectCulling::Abandon();	// (a lamp-only pass is never an object's first pass in practice; if it was, its query is not used)
-		RmaosDraw::AfterObject();
-		ClothWind::AfterDraw(TheRenderManager->device);
-		FlashlightLamp::AfterPass();	// UNOFFICIAL 2026-11-04
-		EnvLightFade::AfterPass();
-		return;
-	}
+	(void)LampScissor::Before((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::World, false);	// scissor clip only; offscreen lamp skips handled in 0x00B994F0
 	ClothWind::PassGeometry = ((const PointShadowForward::RenderPassView*)Pass)->geometry;	// UNOFFICIAL 2026-10-19 cloth: SetShadersHook notes this object
 #if NVR_TEST_TOOLS
 	CasterView::BeforeDraw(TheRenderManager->device, Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL 2026-10-28, diagnostic
@@ -7025,21 +7066,12 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 	LampsInOnePass::Census::Note(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// UNOFFICIAL, diagnostic (F10 only)
 	if (ShaderSplit::CurrentContext == ShaderSplit::World || ShaderSplit::CurrentContext == ShaderSplit::FirstPerson)	// UNOFFICIAL, diagnostic: PbrPopLog
 		PbrPop::PopLog::Note((const PointShadowForward::RenderPassView*)Pass, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson ? 1 : 0);
-	if (CasterView::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL 2026-10-28, diagnostic: CasterView
 #endif
-	if (DeferredRenderer::Skip(Pass, (ShaderSplit::CurrentContext == ShaderSplit::World || DeferredRenderer::ViewModelRoot))) return;	// UNOFFICIAL 2026-11-14 full deferred renderer: the lamp pass adds this light
-	if (DeferredTransparents::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL 2026-11-15 forward+ lit the object's lamps already
-	if (FoldFog::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) return;	// UNOFFICIAL FoldFog: the object's lit pass fogged
-	if (FoldHighlights::Skip(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) {	// UNOFFICIAL FoldHighlights: drawn with the object's lamps
-#if NVR_TEST_TOOLS
-		LampsInOnePass::Census::NoteSkipped(Pass);	// diagnostic (F10 only)
-#endif
-		return;
-	}
+	// All geometry/pass skips run in RenderPassImmediatelyHook (0x00B994F0) before BeginPass/DisableNonVolatileConstantsForPass.
 	PassSums::BeforePass(Pass, ShaderSplit::CurrentContext == ShaderSplit::World, TheRenderManager->device);	// UNOFFICIAL ExactPassSums
 	ClothWind::ForGeometry(TheRenderManager->device, ((const PointShadowForward::RenderPassView*)Pass)->geometry, false, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL cloth wind
 	PipboyFit::ForGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry, ShaderSplit::CurrentContext == ShaderSplit::FirstPerson);	// UNOFFICIAL 2026-11-03 PipboyFit
-	if (HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World)) { PipboyFit::AfterDraw(); ClothWind::AfterDraw(TheRenderManager->device); return; }	// UNOFFICIAL HiddenObjectCulling
+	(void)HiddenObjectCulling::Before(Pass, ShaderSplit::CurrentContext == ShaderSplit::World);	// occlusion query setup only; skips handled in 0x00B994F0
 	if (ShaderSplit::CurrentContext == ShaderSplit::World) { BeatSeries::Add(BeatSeries::WorldPasses); if (HiddenObjectCulling::BoundLamp) BeatSeries::Add(BeatSeries::LampPasses); }	// UNOFFICIAL 2026-11-11 BeatSeries (the pass is drawn)
 	ReflectionProbe::OnObject(Pass, true);
 	const int ruleHint = MaterialRulesDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL material rules (2026-11-30 LeanHooks: its rule, for ForwardShadowsForPass)
@@ -7048,7 +7080,6 @@ void __cdecl RenderPassSkinnedHook(void* Pass, UInt32 Arg2, UInt32 Arg3, UInt32 
 			pbr->SetFirstPersonWeapon(TheRenderManager->device, IsFirstPersonWeaponGeometry(((const PointShadowForward::RenderPassView*)Pass)->geometry));
 	}
 	RmaosDraw::ForObject((const PointShadowForward::RenderPassView*)Pass);	// UNOFFICIAL _rmaos maps
-	if (RmaosDraw::ShouldSkipEnvPass((const PointShadowForward::RenderPassView*)Pass)) { RmaosDraw::AfterObject(); PipboyFit::AfterDraw(); ClothWind::AfterDraw(TheRenderManager->device); return; }
 	bool materialStaged = false;
 	if (ShaderSplit::CurrentContext == ShaderSplit::World || (ShaderSplit::CurrentContext == ShaderSplit::FirstPerson && CapturedNormals::VmSpan)) {
 		float matW = 0.0f;
@@ -8582,7 +8613,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 			ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
 		}
 		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
-		if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup) {
+		if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup &&
+			TheRenderManager->currentRTGroup->RenderTargets[0] && TheRenderManager->currentRTGroup->RenderTargets[0]->data) {
 			IDirect3DSurface9* outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
 			if (outputSurface) {
 				TheShaderManager->RenderMenuSafePostEffects(outputSurface);
@@ -8617,7 +8649,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 			ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
 		}
 		if (bloom) bloom->Constants.ExtraData.x = bloomFlag;
-		if (TheRenderManager->currentRTGroup) {
+		if (TheRenderManager->currentRTGroup &&
+			TheRenderManager->currentRTGroup->RenderTargets[0] && TheRenderManager->currentRTGroup->RenderTargets[0]->data) {
 			IDirect3DSurface9* outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
 			if (outputSurface) {
 				IDirect3DDevice9* device = TheRenderManager->device;
@@ -8726,7 +8759,8 @@ void __cdecl ProcessImageSpaceShadersHook(NiDX9Renderer* Renderer, BSRenderedTex
 		ProcessImageSpaceShaders(Renderer, SourceTarget, DestinationTarget);
 	}
 
-	if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup) {
+	if (DestinationTarget == nullptr && TheRenderManager->currentRTGroup &&
+		TheRenderManager->currentRTGroup->RenderTargets[0] && TheRenderManager->currentRTGroup->RenderTargets[0]->data) {
 		outputSurface = TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface;
 		if (!mainSettings.RenderPreTonemapping) {
 			TheShaderManager->RenderEffectsPreTonemapping(outputSurface);

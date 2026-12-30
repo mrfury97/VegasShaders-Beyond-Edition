@@ -552,6 +552,15 @@ namespace HdrOutput {
 		}
 	}
 
+	// Release D3DPOOL_DEFAULT gain target and DXVK pipeline on device lost / reset / shutdown.
+	inline void ReleaseResources() {
+		DxvkCompute::Drop(S.GainSurface);
+		DxvkCompute::Drop(S.Gain);
+		DxvkCompute::Drop(S.GainPipeline);
+		S.GainWidth = S.GainHeight = 0;
+		S.GainTried = false;
+	}
+
 	// The gain pass (HdrGain.frag) into an R16F texture of the SDR picture's size. Sdr: the tonemapper's output (the game target
 	// at the start of NVR's post chain).
 	inline void RenderGain(IDirect3DDevice9* Device, IDirect3DSurface9* Sdr) {
@@ -560,8 +569,13 @@ namespace HdrOutput {
 		if (FAILED(Sdr->GetDesc(&desc))) return;
 		if (!S.Gain || S.GainWidth != desc.Width || S.GainHeight != desc.Height) {
 			DxvkCompute::Drop(S.GainSurface); DxvkCompute::Drop(S.Gain);
-			if (FAILED(Device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R16F, D3DPOOL_DEFAULT, &S.Gain, nullptr)) || !S.Gain) { Reason("could not create the gain texture: SDR picture only"); return; }
-			S.Gain->GetSurfaceLevel(0, &S.GainSurface);
+			if (FAILED(Device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R16F, D3DPOOL_DEFAULT, &S.Gain, nullptr)) || !S.Gain ||
+				FAILED(S.Gain->GetSurfaceLevel(0, &S.GainSurface)) || !S.GainSurface) {
+				DxvkCompute::Drop(S.GainSurface); DxvkCompute::Drop(S.Gain);
+				S.GainWidth = S.GainHeight = 0;
+				Reason("could not create the gain texture: SDR picture only");
+				return;
+			}
 			S.GainWidth = desc.Width; S.GainHeight = desc.Height;
 		}
 		if (!S.GainTried) {

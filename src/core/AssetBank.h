@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "NvrDxvkExt.h"
+#include "RtVideoMemory.h"
 #include "../NewVegas/nvse/Game.h"
 #include "Paths.h"
 #include "../../tools/nvr-rt-helper/NvrAssetProtocol.h"
@@ -299,11 +300,45 @@ namespace AssetBank {
 	inline bool GetVramBudget(uint64_t& outBudgetBytes, uint64_t& outUsageBytes) {
 		outBudgetBytes = 0ull;
 		outUsageBytes  = 0ull;
-		if (!detail::Asset2) return false;
 		const uint64_t nowMs = GetTickCount64();
 		if (!detail::CachedBudgetMs || (nowMs - detail::CachedBudgetMs) >= 100ull) {
 			UINT64 b = 0, u = 0;
-			if (FAILED(detail::Asset2->GetVramBudget(&b, &u))) return false;
+			bool ok = false;
+			if (detail::Asset2) {
+				ok = SUCCEEDED(detail::Asset2->GetVramBudget(&b, &u)) && b > 0ull;
+			}
+			if (!ok) {
+				// Fallback to DXGI 1.4 local video memory query when Asset2 is unavailable.
+				static IDXGIAdapter3* fallbackAdapter = nullptr;
+				static bool fallbackLooked = false;
+				if (!fallbackLooked) {
+					fallbackLooked = true;
+					typedef HRESULT(WINAPI* CreateFactoryFn)(REFIID, void**);
+					if (HMODULE dxgi = GetModuleHandleA("dxgi.dll")) {
+						if (auto create = (CreateFactoryFn)GetProcAddress(dxgi, "CreateDXGIFactory1")) {
+							IDXGIFactory1* fac = nullptr;
+							if (SUCCEEDED(create(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
+								IDXGIAdapter1* ad = nullptr;
+								if (SUCCEEDED(fac->EnumAdapters1(0, &ad)) && ad) {
+									if (FAILED(ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&fallbackAdapter)))
+										fallbackAdapter = nullptr;
+									ad->Release();
+								}
+								fac->Release();
+							}
+						}
+					}
+				}
+				if (fallbackAdapter) {
+					DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+					if (SUCCEEDED(fallbackAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget > 0ull) {
+						b = info.Budget;
+						u = info.CurrentUsage;
+						ok = true;
+					}
+				}
+			}
+			if (!ok) return false;
 			detail::CachedBudgetBytes = b;
 			detail::CachedUsageBytes  = u;
 			detail::CachedBudgetMs    = nowMs;
@@ -358,14 +393,28 @@ namespace AssetBank {
 	inline VramGovernorState GetVramGovernor() {
 		uint64_t b = 0ull, u = 0ull;
 		const bool hasGame = GetVramBudget(b, u);
-		VramGovernorState gameSt = hasGame ? ClassifyVramPressure(b, u) : VramGovernorState{};
+		VramGovernorState best = hasGame ? ClassifyVramPressure(b, u) : VramGovernorState{};
 		HelperTelemetry ht = {};
-		VramGovernorState helperSt = {};
-		if (GetHelperTelemetry(ht) && ht.vramBudgetBytes > 0ull)
-			helperSt = ClassifyVramPressure(ht.vramBudgetBytes, ht.vramUsageBytes);
-		if (helperSt.valid && (!gameSt.valid || helperSt.usageFrac > gameSt.usageFrac))
-			return helperSt;
-		return gameSt;
+		if (GetHelperTelemetry(ht) && ht.vramBudgetBytes > 0ull) {
+			const VramGovernorState helperSt = ClassifyVramPressure(ht.vramBudgetBytes, ht.vramUsageBytes);
+			if (helperSt.valid && (!best.valid || helperSt.usageFrac > best.usageFrac))
+				best = helperSt;
+		}
+		// 32-bit process VAS pressure: throttle streaming/offload before hitting the 4 GB VA ceiling even on 16+ GB GPUs.
+		MEMORYSTATUSEX ms = {};
+		ms.dwLength = sizeof(ms);
+		if (GlobalMemoryStatusEx(&ms) && ms.ullTotalVirtual > 0ull) {
+			const uint64_t availVa = (uint64_t)ms.ullAvailVirtual;
+			VramPressure vaP = VramPressure::Normal;
+			if (availVa < (300ull << 20))      vaP = VramPressure::OverBudget;
+			else if (availVa < (500ull << 20)) vaP = VramPressure::Critical;
+			else if (availVa < (900ull << 20)) vaP = VramPressure::Elevated;
+			if (vaP > best.pressure) {
+				best.pressure = vaP;
+				best.valid = true;
+			}
+		}
+		return best;
 	}
 
 	inline void RegisterShutdownCallback(void (*fn)()) {
@@ -1071,12 +1120,12 @@ namespace AssetBank {
 				NVR_EXT_VRAM_STATS dxvkSt = {};
 				const bool hasDxvkSt = GetDxvkMemoryStats(dxvkSt);
 
-				// Under Critical/OverBudget pressure, free any lingering empty DXVK chunks (fast, no defrag stall)
-				if (hasDxvkSt && gov.valid && gov.pressure >= VramPressure::Critical && dxvkSt.DeviceLocalEmptyChunks > 0u
-					&& (nowMs - detail::LastPressureTrimMs) >= 30000ull) {
+				// Under Critical/OverBudget pressure, free empty DXVK chunks and purge Gamebryo caches (30 s cooldown prevents hitches).
+				if (gov.valid && gov.pressure >= VramPressure::Critical && (nowMs - detail::LastPressureTrimMs) >= 30000ull &&
+					((hasDxvkSt && dxvkSt.DeviceLocalEmptyChunks > 0u) || gov.pressure >= VramPressure::OverBudget)) {
 					detail::LastPressureTrimMs = nowMs;
-					TrimDxvkMemory(NVR_EXT_TRIM_FREE_EMPTY, "pressure", false);
-					GetDxvkMemoryStats(dxvkSt);
+					TrimDxvkMemory(NVR_EXT_TRIM_FREE_EMPTY, "pressure", true);
+					if (hasDxvkSt) GetDxvkMemoryStats(dxvkSt);
 				}
 
 				const double mb = 1.0 / (1024.0 * 1024.0);

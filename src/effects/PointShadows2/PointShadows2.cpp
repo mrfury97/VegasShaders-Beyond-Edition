@@ -67,6 +67,13 @@ namespace {
 	}
 }
 
+void PointShadows2Effect::OnDeviceLost() {
+	if (copySurface) { copySurface->Release(); copySurface = nullptr; }
+	if (copyTexture) { copyTexture->Release(); copyTexture = nullptr; }
+	DxvkCompute::Drop(extPass.Pipeline); extPass.Tried = false;
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0;
+}
+
 // UNOFFICIAL 2026-10-25 (NVR DXVK): the technique's one pass into ShadowPassSurface, as RenderEffectToRT calls it. The pass reads the
 // buffer's copy: the point and cube lookups as the .fx does them, the constants as the constant table holds them this frame.
 bool PointShadows2Effect::ExtRender(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget, IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget, IDirect3DSurface9* SourceBuffer) {

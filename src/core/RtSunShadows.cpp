@@ -955,6 +955,7 @@ namespace RtSunShadows {
 	void UpdateForward(bool Exterior, bool LookupsRun) {
 		for (D3DXVECTOR4& v : forwardConstants) v = D3DXVECTOR4(0.0f, 0.0f, 0.0f, 0.0f);
 		if (!forwardCompiled) return;
+		if (!forwardTexture) RegisterForwardTexture();
 		ReadSettings();
 		const UInt32 now = TheFrameRateManager ? TheFrameRateManager->FrameNumber : 0;
 		if (!Exterior || !LookupsRun || !ForwardActive() || !forwardTraced.valid || now - forwardTraced.frame > 2u) return;
@@ -1009,9 +1010,18 @@ namespace RtSunShadows {
 	}
 
 	void ReleaseResources() {
+		if (TheTextureManager) {
+			if (visibilityTexture || visibilitySurface) TheTextureManager->ForgetTarget("TESR_RtSunShadow", visibilityTexture, visibilitySurface);
+			if (hitTexture || hitSurface) TheTextureManager->ForgetTarget("TESR_RtSunBlocker", hitTexture, hitSurface);
+			if (forwardTexture || forwardSurface) TheTextureManager->ForgetTarget("TESR_RtSunForward", forwardTexture, forwardSurface);
+		}
+		DxvkCompute::Drop(visibilitySurface); DxvkCompute::Drop(visibilityTexture);
+		DxvkCompute::Drop(hitSurface); DxvkCompute::Drop(hitTexture);
+		DxvkCompute::Drop(forwardSurface); DxvkCompute::Drop(forwardTexture);
+		textureWidth = textureHeight = 0;
 		DxvkCompute::Drop(denoisedSurface);
 		DxvkCompute::Drop(denoisedTexture);
-		signalTexture = nullptr;
+		signalTexture = nullptr;	// borrowed alias to visibilityTexture or denoisedTexture
 		DxvkCompute::Drop(penumbraSurface);
 		DxvkCompute::Drop(penumbraTexture);
 		DxvkCompute::Drop(penumbraPipeline);

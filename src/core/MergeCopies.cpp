@@ -648,6 +648,12 @@ namespace {
 	}
 }
 
+void ReleaseResources() {
+	if (Ring) { Ring->Release(); Ring = nullptr; }
+	RingNext = 0;
+	RingBroken = false;
+}
+
 bool BeginFrame(IDirect3DDevice9* d) {
 	Mode = TheSettingManager->GetSettingI("Main.Main.Performance", "MergeCopies");
 	if (Mode < 0 || Mode > 2) Mode = 0;

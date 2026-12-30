@@ -101,6 +101,22 @@ namespace DeferredWetness {
 	// Once a frame (Render.cpp, with DeferredSun::BeginFrame).
 	inline void BeginFrame() { FilmLive = false; LampFilmDrawn = false; FallbackDrawn = false; }
 
+	// Release all D3DPOOL_DEFAULT render targets on device lost / reset / shutdown.
+	inline void ReleaseResources() {
+		auto release = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
+		release(FilmSurface); release(FilmTexture);
+		release(AlbedoCopySurface); release(AlbedoCopy);
+		release(MaterialCopySurface); release(MaterialCopy);
+		release(FrameCopySurface); release(FrameCopy);
+		Made = {};
+		FrameCopyMade = {};
+		TargetsFailed = false;
+		FilmLive = false;
+		LampFilmDrawn = false;
+		FallbackDrawn = false;
+		Done = false;
+	}
+
 	// (2026-11-20 step 3) the film target holds this frame's film: the pass's (inside the sun pass) and / or the fallback's (in the effect chain,
 	// before the Wetness Effects screen pass). The Reflections effect and the screen pass read it from then on.
 	// (review 2026-11-20) not when the G-buffer does not line up with the effects' frame this frame (CapturedNormals::Data.x 0: EffectChain.cpp

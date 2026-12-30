@@ -91,16 +91,17 @@ namespace PassSums {
 		return None;
 	}
 
-	inline void Release() {
-		for (IUnknown** p : { (IUnknown**)&AccMS, (IUnknown**)&Acc, (IUnknown**)&AccTex, (IUnknown**)&Copy, (IUnknown**)&CopyTex })
-			if (*p) { (*p)->Release(); *p = nullptr; }
-		Made = {};
-	}
-
 	inline void ReleaseIncrements() {
 		if (IncSurf) { IncSurf->Release(); IncSurf = nullptr; }
 		if (IncTex) { IncTex->Release(); IncTex = nullptr; }
 		IncMade = {};
+	}
+
+	inline void Release() {
+		for (IUnknown** p : { (IUnknown**)&AccMS, (IUnknown**)&Acc, (IUnknown**)&AccTex, (IUnknown**)&Copy, (IUnknown**)&CopyTex })
+			if (*p) { (*p)->Release(); *p = nullptr; }
+		Made = {};
+		ReleaseIncrements();
 	}
 
 	inline bool MakeIncrements(IDirect3DDevice9* device, const D3DSURFACE_DESC& d) {

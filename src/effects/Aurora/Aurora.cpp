@@ -226,14 +226,17 @@ void AuroraEffect::ReleaseStateBlocks() {
 	reflectNoted = false;
 }
 
-void AuroraEffect::OnDeviceLost(bool shutdown) {
+void AuroraEffect::OnDeviceLost(bool /*shutdown*/) {
 	ReleaseStateBlocks();
-	if (shutdown) {
-		if (Textures.BufferSurface) { Textures.BufferSurface->Release(); Textures.BufferSurface = nullptr; }
-		if (Textures.BufferTexture) { Textures.BufferTexture->Release(); Textures.BufferTexture = nullptr; }
-		bufWidth = 0;
-		bufHeight = 0;
-	}
+	if (TheTextureManager && (Textures.BufferTexture || Textures.BufferSurface))
+		TheTextureManager->ForgetTarget("TESR_AuroraBuffer", Textures.BufferTexture, Textures.BufferSurface);
+	if (Textures.BufferSurface) { Textures.BufferSurface->Release(); Textures.BufferSurface = nullptr; }
+	if (Textures.BufferTexture) { Textures.BufferTexture->Release(); Textures.BufferTexture = nullptr; }
+	bufWidth = 0;
+	bufHeight = 0;
+	DxvkCompute::Drop(extMarch.Pipeline); extMarch.Tried = false;
+	DxvkCompute::Drop(extComposite.Pipeline); extComposite.Tried = false;
+	DxvkCompute::Drop(extUniforms.Buffer); extUniforms.Size = 0;
 	buffersFrame = UINT_MAX;
 	worldSkyFrame = UINT_MAX;
 	reflectDrawnFrame = UINT_MAX;

@@ -54,6 +54,7 @@ class FrameChain {
 public:
 	bool					Begin(IDirect3DSurface9* gameTarget); // false: chain unavailable, legacy behaviour
 	void					End();
+	void					ReleaseResources();	// release all D3DPOOL_DEFAULT chain pairs on device lost/reset
 	bool					IsActive() const { return Active; }
 	// True when an effect's (RenderTarget, RenderedSurface) pair is the chain's. Every effect that
 	// renders through the chain asks this first, which is also where a pending direct-to-target final
@@ -87,11 +88,14 @@ private:
 		UINT				Width = 0, Height = 0;
 		IDirect3DTexture9*	Texture[2] = {};
 		IDirect3DSurface9*	Surface[2] = {};
+		UInt64				LastUsedSeq = 0;
 	};
 	bool					EnsureTexture(Pair& pair, int slot);
+	void					ReleasePair(Pair& pair);
 	void					Publish();
 
 	Pair					Pairs[2];
+	UInt64					UseSeq = 0;
 	IDirect3DTexture9*		Tex[2] = {};	// working buffers for the active chain
 	IDirect3DSurface9*		Surf[2] = {};
 	IDirect3DTexture9*		GameTexture = nullptr; // container of the game target, when used as Tex[0]
@@ -126,7 +130,9 @@ public:
 	bool					PostUpscaleNeedsDepth(bool beforeLuma);
 	void					CreateFrameVertex(UInt32 width, UInt32 height, IDirect3DVertexBuffer9** vertexBuffer, float scaleX = 1.0f, float scaleY = 1.0f);
 	void					InitializeConstants();	// the screen-size constants, no weather yet
-	void					UpdateConstants();		// the per-frame game state and constants
+	void					UpdateConstants();
+	void					OnDeviceLost();
+	void					OnDeviceReset();		// the per-frame game state and constants
 	// UNOFFICIAL 2026-11-12 [Main.Main.Scope] OwnCamera (core/ScopeCamera.h; Render.cpp ScopeScene): round another camera's scene (a
 	// picture-in-picture scope), the camera-dependent constants are that camera's; End puts every one back exactly. Begin is false
 	// (nothing changed) when the camera cannot be used or a scene is already open.

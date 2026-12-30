@@ -4108,6 +4108,9 @@ void ShadowManager::OnDeviceLost() {
 	for (const ShadowPool::Cube& c : ShadowPool::Cubes) StaticCubeSerials.erase(c.texture);
 	ShadowPool::Release();
 	ShadowPool::Failed = false;
+	ShadowAtlas::Release();
+	if (TheShaderManager && TheShaderManager->Effects.ShadowsExteriors)
+		TheShaderManager->Effects.ShadowsExteriors->OnDeviceLost();
 }
 
 // RenderReflectionCubeAlone / RenderReflectionCubeFace -> ShadowCharacterAndRefl.cpp

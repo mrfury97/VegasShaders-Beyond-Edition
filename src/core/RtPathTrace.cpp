@@ -2355,6 +2355,13 @@ namespace RtPathTrace {
 	}
 
 	void ReleaseResources() {
+		if (TheTextureManager) {
+			if (displayTexture || displaySurface) TheTextureManager->ForgetTarget("NVR_RtPathTrace", displayTexture, displaySurface);
+			if (albedoTexture || albedoSurface) TheTextureManager->ForgetTarget("NVR_RtPathTraceAlbedo", albedoTexture, albedoSurface);
+		}
+		DxvkCompute::Drop(displaySurface); DxvkCompute::Drop(displayTexture);
+		DxvkCompute::Drop(albedoSurface); DxvkCompute::Drop(albedoTexture);
+		textureWidth = textureHeight = 0;
 		DxvkCompute::Drop(lampTexture);
 		DxvkCompute::Drop(denoisedSurface); DxvkCompute::Drop(denoisedTexture);
 		DxvkCompute::Drop(specSurface); DxvkCompute::Drop(specTexture);

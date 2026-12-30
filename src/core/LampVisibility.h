@@ -113,12 +113,20 @@ namespace LampVisibility {
 		return ok;
 	}
 
+	inline void ReleaseResources() {
+		if (TargetSurface) { TargetSurface->Release(); TargetSurface = nullptr; }
+		if (Target) { Target->Release(); Target = nullptr; }
+		if (PS) { PS->Release(); PS = nullptr; }
+		Failed = false;
+	}
+
 	// ShaderManager::RenderEffectsPreTonemapping, after the depth combine: one query'd pass per wanted lamp.
 	inline void Render(IDirect3DDevice9* d, IDirect3DTexture9* depth) {
 		if (!On || Failed || !depth || Wanted.empty()) return;
 		if (!Target) {
-			if (FAILED(d->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &Target, NULL)) || FAILED(Target->GetSurfaceLevel(0, &TargetSurface))) {
+			if (FAILED(d->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &Target, NULL)) || !Target || FAILED(Target->GetSurfaceLevel(0, &TargetSurface))) {
 				Logger::Log("[ERROR] VisibleRanking: could not make its %dx%d target: off for the session", W, H);
+				if (TargetSurface) { TargetSurface->Release(); TargetSurface = nullptr; }
 				if (Target) { Target->Release(); Target = nullptr; }
 				Failed = true;
 				return;

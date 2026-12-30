@@ -65,6 +65,27 @@
 #include "Occlusion.h"
 #include "DxvkLoader.h"
 #include "LeanHooks.h"	// UNOFFICIAL 2026-11-30 LeanHooks (engine-cpu-2x perframe): Render's empty-draw skip
+#include "ConstantFilter.h"
+#include "DeferredWetness.h"
+#include "DeferredFog.h"
+#include "FlashlightDeferred.h"
+#include "GearWeather.h"
+#include "LampVisibility.h"
+#include "LinearScene.h"
+#include "FdIndirect.h"
+#include "HdrOutput.h"
+#include "OrthoProbe.h"
+#include "MergeCopies.h"
+#include "GunFX.h"
+#include "GlassMask.h"
+#include "HudRainWorld.h"
+#include "ObjectMotion.h"
+#include "PassSums.h"
+#include "ReactiveMask.h"
+#include "GrassMaskedAlbedo.h"
+#include "../effects/CoverMap/CoverMap.h"
+#include "../effects/GpuParticles/GpuParticles.h"
+#include "../effects/PointShadows2/PointShadows2.h"
 
 // The settings overlay (ImGui on the game's D3D9 device). Layout, top to bottom: a menu bar (File / View / Tools and the
 // global switches), the sidebar of sections next to the page of the selected section, and a one-line status bar. Input
@@ -420,6 +441,8 @@ void ImGuiManager::Initialize() {
 	HookMouseOnce();
 
 	gOverlay.ready = true;
+	ConstantFilter::BeforeResetObserver = &ImGuiManager::OnBeforeDeviceReset;
+	ConstantFilter::AfterResetObserver = &ImGuiManager::OnAfterDeviceReset;
 	Logger::Log("ImGuiManager: Initialized");
 	CompileProgress::Finish();	// UNOFFICIAL 2026-11-20: startup shader compilation finished; close progress overlay if shown
 	ShaderRecord::LogCompileTimes();	// UNOFFICIAL 2026-11-11: the start's slowest shader compiles (log only; docs/next/SHADER-COMPILE-TIMES-2026-11-11.md)
@@ -431,9 +454,8 @@ static void ReleaseDeviceResources(bool shutdown) {
 		DistantLandTerrain::OnDeviceLost();
 		DistantLandProto::ReleaseDefaultPool();
 		MaterialSSSProto::ReleaseDefaultPool();
-	} else {
-		MaterialEditor::OnDeviceLost();
 	}
+	MaterialEditor::OnDeviceLost();
 	Occlusion::ReleaseResources();
 	GpuDrivenWorld::ReleaseResources();
 	AssetBank::Shutdown();
@@ -443,6 +465,24 @@ static void ReleaseDeviceResources(bool shutdown) {
 	DeferredLamps::ReleaseResources();
 	DeferredSkin::ReleaseResources();
 	DeferredFirstPerson::ReleaseResources();
+	DeferredWetness::ReleaseResources();
+	DeferredFog::Release();
+	FlashlightDeferred::ReleaseResources();
+	GearWeather::ReleaseResources();
+	LampVisibility::ReleaseResources();
+	LinearScene::ReleaseResources();
+	FdIndirect::ReleaseResources();
+	HdrOutput::ReleaseResources();
+	OrthoProbe::ReleaseResources();
+	MergeCopies::ReleaseResources();
+	GunFX::ReleaseResources();
+	GpuParticles::ReleaseResources();
+	GlassMask::Release();
+	HudRainWorld::ReleaseResources();
+	ObjectMotion::Release();
+	PassSums::Release();
+	ReactiveMask::Release();
+	GrassMaskedAlbedo::Release();
 	ManyLamps::ReleaseResources();
 	NewGrass::ReleaseResources();
 	RtPathTrace::ReleaseResources();
@@ -455,8 +495,10 @@ static void ReleaseDeviceResources(bool shutdown) {
 	PuddleMap::ReleaseCrop();
 	if (Upscaler::IUpscaler* dlss = Upscaler::Dlss()) dlss->ReleaseResources();
 	FrameGen::ReleaseDeviceResources();
-	ReShadeIntegration::ReleasePostReShadeResources();
+	ReShadeIntegration::ReleaseDeviceResources();
+	if (TheCoverMap) TheCoverMap->OnDeviceLost();
 	if (TheShaderManager) {
+		TheShaderManager->OnDeviceLost();
 		if (TheShaderManager->Effects.Aurora) TheShaderManager->Effects.Aurora->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.VolumetricClouds) TheShaderManager->Effects.VolumetricClouds->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.Rain) TheShaderManager->Effects.Rain->OnDeviceLost();
@@ -465,12 +507,37 @@ static void ReleaseDeviceResources(bool shutdown) {
 		if (TheShaderManager->Effects.Reflections) TheShaderManager->Effects.Reflections->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.AmbientLight) TheShaderManager->Effects.AmbientLight->OnDeviceLost(shutdown);
 		if (TheShaderManager->Effects.Exposure) TheShaderManager->Effects.Exposure->OnDeviceLost();
+		if (TheShaderManager->Effects.PointShadows2) TheShaderManager->Effects.PointShadows2->OnDeviceLost();
+	}
+	if (TheTextureManager) TheTextureManager->OnDeviceLost();
+}
+
+bool ImGuiManager::IsDeviceLost() { return gOverlay.deviceLost; }
+
+void ImGuiManager::OnBeforeDeviceReset() {
+	if (!gOverlay.deviceLost) {
+		if (gOverlay.ready) ImGui_ImplDX9_InvalidateDeviceObjects();
+		ReleaseDeviceResources(false);
+		RtCore::Restart("device lost");
+	}
+	gOverlay.deviceLost = true;
+}
+
+void ImGuiManager::OnAfterDeviceReset(bool succeeded) {
+	if (succeeded && gOverlay.deviceLost) {
+		if (TheTextureManager) TheTextureManager->OnDeviceReset();
+		if (TheShaderManager) TheShaderManager->OnDeviceReset();
+		if (gOverlay.ready) ImGui_ImplDX9_CreateDeviceObjects();
+		gOverlay.deviceLost = false;
+		HookMouseOnce();
 	}
 }
 
 void ImGuiManager::EnsureMouseHook() { HookMouseOnce(); }
 
 void ImGuiManager::Shutdown() {
+	ConstantFilter::BeforeResetObserver = nullptr;
+	ConstantFilter::AfterResetObserver = nullptr;
 	FrameGen::Shutdown();
 	FrameWarp::Shutdown();
 	ReleaseDeviceResources(true);
@@ -703,18 +770,11 @@ static void FeedMouseAndStepKeys() {
 static bool FollowDeviceState() {
 	const HRESULT state = TheRenderManager->device->TestCooperativeLevel();
 	if (state == D3DERR_DEVICELOST || state == D3DERR_DEVICENOTRESET) {
-		if (!gOverlay.deviceLost) {
-			ImGui_ImplDX9_InvalidateDeviceObjects();
-			ReleaseDeviceResources(false);
-			if (RtCore::Running()) RtCore::Restart("device lost");
-		}
-		gOverlay.deviceLost = true;
+		ImGuiManager::OnBeforeDeviceReset();
 		return false;
 	}
 	if (gOverlay.deviceLost && state == D3D_OK) {
-		ImGui_ImplDX9_CreateDeviceObjects();
-		gOverlay.deviceLost = false;
-		HookMouseOnce();
+		ImGuiManager::OnAfterDeviceReset(true);
 	}
 	return state == D3D_OK;
 }

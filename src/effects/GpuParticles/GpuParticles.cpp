@@ -56,6 +56,17 @@ bool GpuParticles::Wanted() {
 	return (state.isRainy || state.isSnow) && state.isExterior && !state.isUnderwater;
 }
 
+void GpuParticles::ReleaseResources() {
+	DxvkCompute::Drop(ParticleBuffer);
+	DxvkCompute::Drop(FrameBuffer);
+	DxvkCompute::Drop(SimPipeline);
+	DxvkCompute::Drop(DrawPipeline);
+	DxvkCompute::Drop(Geometry);
+	BufferCount = 0;
+	Tried = false;
+	Reset = true;
+}
+
 bool GpuParticles::Ready() {
 	if (Off) return false;
 	if (!Tried) {

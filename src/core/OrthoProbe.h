@@ -67,9 +67,20 @@ namespace OrthoProbe {
 			D3DSURFACE_DESC desc; IdSurface->GetDesc(&desc);
 			if (desc.Width != size) { IdSurface->Release(); IdTexture->Release(); IdSurface = nullptr; IdTexture = nullptr; }
 		}
-		if (!IdTexture && SUCCEEDED(device->CreateTexture(size, size, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &IdTexture, NULL)))
-			IdTexture->GetSurfaceLevel(0, &IdSurface);
+		if (!IdTexture) {
+			if (FAILED(device->CreateTexture(size, size, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &IdTexture, NULL)) || !IdTexture ||
+				FAILED(IdTexture->GetSurfaceLevel(0, &IdSurface)) || !IdSurface) {
+				if (IdSurface) { IdSurface->Release(); IdSurface = nullptr; }
+				if (IdTexture) { IdTexture->Release(); IdTexture = nullptr; }
+			}
+		}
 		return IdShader && IdSurface;
+	}
+
+	inline void ReleaseResources() {
+		if (IdSurface) { IdSurface->Release(); IdSurface = nullptr; }
+		if (IdTexture) { IdTexture->Release(); IdTexture = nullptr; }
+		if (IdShader) { IdShader->Release(); IdShader = nullptr; }
 	}
 
 	// Reads a float render target (R32F or G32R32F: first channel) into rows of floats.

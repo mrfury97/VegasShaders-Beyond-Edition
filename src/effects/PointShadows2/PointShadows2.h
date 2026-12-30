@@ -20,5 +20,6 @@ public:
 	ExtUniformBuffer	extUniforms;
 	IDirect3DTexture9*	copyTexture = nullptr;	// the buffer as the pass starts: made at first use, remade when its size changes
 	IDirect3DSurface9*	copySurface = nullptr;
+	void				OnDeviceLost();
 
 };

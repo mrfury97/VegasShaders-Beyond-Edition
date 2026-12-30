@@ -644,6 +644,13 @@ void VolumetricFogEffect::RegisterTextures() {
 void VolumetricFogEffect::OnDeviceLost(bool /*shutdown*/) {
 	if (lampTexture) { lampTexture->Release(); lampTexture = nullptr; }
 	lampShadowTexture = nullptr;
+	static const char* kFogNames[2] = { "NVR_FogBuffer0", "NVR_FogBuffer1" };
+	for (int i = 0; i < 2; i++) {
+		if (TheTextureManager && (fogTexture[i] || fogSurface[i]))
+			TheTextureManager->ForgetTarget(kFogNames[i], fogTexture[i], fogSurface[i]);
+		if (fogSurface[i]) { fogSurface[i]->Release(); fogSurface[i] = nullptr; }
+		if (fogTexture[i]) { fogTexture[i]->Release(); fogTexture[i] = nullptr; }
+	}
 }
 
 /*
